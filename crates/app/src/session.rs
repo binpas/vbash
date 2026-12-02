@@ -660,11 +660,16 @@ mod tests {
         for path in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "vbash")) {
             let text = std::fs::read_to_string(&path).unwrap();
             let patch = Patch::from_json(&text, |kind| registry.get(kind)).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            // Loading drops cables, bindings and scene values that do not resolve; the examples have none.
+            // Loading drops cables, bindings, scene values and params that do not resolve; the examples have none.
             let json: serde_json::Value = serde_json::from_str(&text).unwrap();
             let len = |key: &str| json[key].as_array().map_or(0, Vec::len);
             assert_eq!((patch.modules.len(), patch.cables.len(), patch.midi.len(), patch.osc.len()),
                 (len("modules"), len("cables"), len("midi"), len("osc")), "{}", path.display());
+            for (module, wire) in patch.modules.iter().zip(json["modules"].as_array().unwrap()) {
+                for name in wire["params"].as_object().unwrap().keys() {
+                    assert!(module.def.slot_index(name).is_some(), "{}: {} has no param {name}", path.display(), module.kind);
+                }
+            }
             for scene in json["scenes"].as_array().into_iter().flatten() {
                 let k = scene["slot"].as_u64().unwrap() as usize - 1;
                 let values = scene["values"].as_object().unwrap().values().map(|v| v.as_object().unwrap().len()).sum::<usize>();
@@ -672,6 +677,6 @@ mod tests {
             }
             loaded += 1;
         }
-        assert_eq!(loaded, 10);
+        assert_eq!(loaded, 13);
     }
 }

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "movie", "params": { "fit": 2.0 }, "settings": { "path": "" } },
+    { "id": 2, "kind": "vhs", "params": { "smear": 0.4, "chroma": 0.6, "shift": 0.004, "saturation": 1.2, "wobble": 0.2, "tracking": 0.15, "noise": 0.1, "scanlines": 0.15 }, "settings": {} },
+    { "id": 3, "kind": "rutt_etra", "params": { "lines": 140.0, "points": 480.0, "displace": 0.22, "tilt_x": 0.12, "tilt_x.amount": 0.4, "zoom": 1.1, "width": 1.6, "color": 0.0, "brightness": 1.3 }, "settings": {} },
+    { "id": 4, "kind": "blur", "params": { "radius": 0.3, "mode": 1.0, "amount": 1.0, "threshold": 0.3 }, "settings": {} },
+    { "id": 5, "kind": "model", "params": { "shape": 2.0, "rotate_x": 0.18, "spin": 0.12, "scale": 0.6, "scale.amount": 0.15, "x": 1.1, "y": 0.55, "light": 0.95 }, "settings": {} },
+    { "id": 6, "kind": "keyer", "params": { "threshold": 0.05, "softness": 0.05 }, "settings": {} },
+    { "id": 7, "kind": "crt", "params": { "curvature": 0.3, "mask_strength": 0.45, "scanlines": 0.4, "glow": 0.35, "persistence": 0.35, "vignette": 0.5 }, "settings": {} },
+    { "id": 8, "kind": "output", "params": {}, "settings": {} },
+    { "id": 9, "kind": "audio", "params": { "release": 0.2, "pulse": 0.25 }, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 2, "port": "in" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "in" } },
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 3, "port": "z" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "in" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 5, "port": "texture" } },
+    { "from": { "module": 5, "port": "depth" }, "to": { "module": 6, "port": "key" } },
+    { "from": { "module": 5, "port": "out" }, "to": { "module": 6, "port": "fg" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 6, "port": "bg" } },
+    { "from": { "module": 6, "port": "out" }, "to": { "module": 7, "port": "in" } },
+    { "from": { "module": 7, "port": "out" }, "to": { "module": 8, "port": "in" } },
+    { "from": { "module": 9, "port": "low" }, "to": { "module": 3, "port": "tilt_x" } },
+    { "from": { "module": 9, "port": "pulse" }, "to": { "module": 5, "port": "scale" } }
+  ],
+  "midi": []
+}

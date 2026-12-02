@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "movie", "params": { "fit": 2.0 }, "settings": { "path": "" } },
+    { "id": 2, "kind": "isf_glitch_shifter", "params": { "glitch_size": 0.12, "glitch_horizontal": 0.1, "glitch_horizontal.amount": 0.6 }, "settings": {} },
+    { "id": 3, "kind": "feedback", "params": { "amount": 0.93, "zoom": 1.02, "rotate": 0.004, "hue": 0.02, "mode": 2.0, "threshold": 0.35 }, "settings": {} },
+    { "id": 4, "kind": "isf_chromatic_aberration", "params": { "amount": 0.02, "amount.amount": 0.4, "falloff": 1.5 }, "settings": {} },
+    { "id": 5, "kind": "vhs", "params": { "smear": 0.35, "chroma": 0.7, "shift": 0.005, "saturation": 1.25, "wobble": 0.2, "tracking": 0.2, "noise": 0.12, "scanlines": 0.2, "lines": 288.0 }, "settings": {} },
+    { "id": 6, "kind": "crt", "params": { "curvature": 0.2, "mask_strength": 0.35, "scanlines": 0.35, "glow": 0.4, "persistence": 0.25, "vignette": 0.45 }, "settings": {} },
+    { "id": 7, "kind": "output", "params": {}, "settings": {} },
+    { "id": 8, "kind": "audio", "params": { "release": 0.12, "low_trim": 3.0, "pulse": 0.15 }, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 2, "port": "in" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "in" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "in" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "in" } },
+    { "from": { "module": 5, "port": "out" }, "to": { "module": 6, "port": "in" } },
+    { "from": { "module": 6, "port": "out" }, "to": { "module": 7, "port": "in" } },
+    { "from": { "module": 8, "port": "pulse" }, "to": { "module": 2, "port": "glitch_horizontal" } },
+    { "from": { "module": 8, "port": "low" }, "to": { "module": 4, "port": "amount" } }
+  ],
+  "midi": [],
+  "scenes": [
+    { "slot": 1, "values": { "3": { "amount": 0.85, "zoom": 1.01, "rotate": 0.0, "hue": 0.01, "threshold": 0.5 }, "5": { "tracking": 0.1, "noise": 0.08 }, "2": { "glitch_size": 0.05 } } },
+    { "slot": 2, "values": { "3": { "amount": 0.97, "zoom": 1.045, "rotate": 0.012, "hue": 0.05, "threshold": 0.2 }, "5": { "tracking": 0.45, "noise": 0.25 }, "2": { "glitch_size": 0.25 } } }
+  ],
+  "morph_seconds": 2.0
+}

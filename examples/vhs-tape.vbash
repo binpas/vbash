@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "movie", "params": { "fit": 2.0 }, "settings": { "path": "" } },
+    { "id": 2, "kind": "delay", "params": { "frames": 4.0 }, "settings": {} },
+    { "id": 3, "kind": "mixer", "params": { "gain_a": 0.85, "gain_b": 0.3 }, "settings": {} },
+    { "id": 4, "kind": "vhs", "params": { "smear": 0.5, "chroma": 0.8, "shift": 0.006, "saturation": 1.1, "wobble": 0.3, "wobble.amount": 0.6, "tracking": 0.15, "tracking.amount": 0.8, "noise": 0.2, "scanlines": 0.25, "lines": 240.0 }, "settings": {} },
+    { "id": 5, "kind": "text", "params": { "size": 64.0, "x": -0.36, "y": 0.4, "align": 0.0, "spacing": 1.1 }, "settings": { "text": "PLAY\nSP" } },
+    { "id": 6, "kind": "keyer", "params": { "threshold": 0.4, "softness": 0.2 }, "settings": {} },
+    { "id": 7, "kind": "crt", "params": { "curvature": 0.25, "mask": 1.0, "mask_strength": 0.4, "scanlines": 0.45, "glow": 0.3, "glow.amount": 0.5, "persistence": 0.3, "vignette": 0.5, "lines": 480.0 }, "settings": {} },
+    { "id": 8, "kind": "blur", "params": { "radius": 0.25, "mode": 1.0, "amount": 0.6, "threshold": 0.6 }, "settings": {} },
+    { "id": 9, "kind": "output", "params": {}, "settings": {} },
+    { "id": 10, "kind": "audio", "params": { "release": 0.15, "pulse": 0.12 }, "settings": {} },
+    { "id": 11, "kind": "lfo", "params": { "rate": 0.35, "shape": 4.0 }, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 2, "port": "in" } },
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 3, "port": "a" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "b" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "in" } },
+    { "from": { "module": 5, "port": "mask" }, "to": { "module": 6, "port": "key" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 6, "port": "bg" } },
+    { "from": { "module": 6, "port": "out" }, "to": { "module": 7, "port": "in" } },
+    { "from": { "module": 7, "port": "out" }, "to": { "module": 8, "port": "in" } },
+    { "from": { "module": 8, "port": "out" }, "to": { "module": 9, "port": "in" } },
+    { "from": { "module": 10, "port": "pulse" }, "to": { "module": 4, "port": "tracking" } },
+    { "from": { "module": 10, "port": "low" }, "to": { "module": 7, "port": "glow" } },
+    { "from": { "module": 11, "port": "out" }, "to": { "module": 4, "port": "wobble" } }
+  ],
+  "midi": []
+}

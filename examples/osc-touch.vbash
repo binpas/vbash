@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "ramps", "params": { "zoom": 1.2 }, "settings": {} },
+    { "id": 2, "kind": "oscillator", "params": { "freq": 6.0, "speed": 0.3 }, "settings": {} },
+    { "id": 3, "kind": "colorize", "params": { "spread": 1.2, "hue": 0.1 }, "settings": {} },
+    { "id": 4, "kind": "feedback", "params": { "amount": 0.9, "zoom": 1.02, "rotate.amount": 0.5 }, "settings": {} },
+    { "id": 5, "kind": "output", "params": {}, "settings": {} },
+    { "id": 6, "kind": "osc", "params": {}, "settings": { "address": "/1/fader3" } }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "h" }, "to": { "module": 2, "port": "phase" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "in" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "in" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "in" } },
+    { "from": { "module": 6, "port": "value" }, "to": { "module": 4, "port": "rotate" } }
+  ],
+  "midi": [],
+  "osc": [
+    { "address": "/1/fader1", "module": 2, "param": "freq" },
+    { "address": "/1/fader2", "module": 3, "param": "hue" },
+    { "address": "/1/push1", "module": 0, "param": "scene.1" },
+    { "address": "/1/push2", "module": 0, "param": "scene.2" },
+    { "address": "/1/rotary1", "module": 0, "param": "morph" }
+  ],
+  "scenes": [
+    { "slot": 1, "values": { "2": { "freq": 6.0, "speed": 0.3 }, "3": { "hue": 0.1 }, "4": { "amount": 0.9 } } },
+    { "slot": 2, "values": { "2": { "freq": 20.0, "speed": -1.0 }, "3": { "hue": 0.55 }, "4": { "amount": 0.6 } } }
+  ],
+  "morph_seconds": 1.5
+}

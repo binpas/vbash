@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "oscillator", "params": { "freq": 10.0, "speed": 0.4 }, "settings": {} },
+    { "id": 2, "kind": "model", "params": { "shape": 2, "rotate_x": 0.15, "spin": 0.15, "scale": 0.9 }, "settings": {} },
+    { "id": 3, "kind": "text", "params": { "size": 180, "y": -0.3 }, "settings": { "text": "vbash" } },
+    { "id": 4, "kind": "keyer", "params": { "threshold": 0.5, "softness": 0.1 }, "settings": {} },
+    { "id": 5, "kind": "output", "params": {}, "settings": {} },
+    { "id": 6, "kind": "lfo", "params": { "rate": 0.25, "shape": 2 }, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 2, "port": "texture" } },
+    { "from": { "module": 3, "port": "mask" }, "to": { "module": 4, "port": "key" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "fg" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 4, "port": "bg" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "in" } },
+    { "from": { "module": 6, "port": "out" }, "to": { "module": 3, "port": "reveal" } }
+  ],
+  "midi": []
+}

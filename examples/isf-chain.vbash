@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "isf_worley_cells", "params": {}, "settings": {} },
+    { "id": 2, "kind": "isf_kaleidoscope", "params": {}, "settings": {} },
+    { "id": 3, "kind": "isf_bad_tv", "params": {}, "settings": {} },
+    { "id": 4, "kind": "output", "params": {}, "settings": {} },
+    { "id": 5, "kind": "audio", "params": {}, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 2, "port": "in" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "in" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "in" } },
+    { "from": { "module": 5, "port": "low" }, "to": { "module": 2, "port": "angle" } }
+  ],
+  "midi": []
+}

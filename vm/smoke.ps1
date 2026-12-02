@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # The GitHub smoke test, run inside the logged-in desktop session (vm/smoke.sh starts it there): launches vbash
-# with fresh settings and, unless -WarmGStreamer, an empty GStreamer registry as on a new CI runner; waits up to
-# 60 s for the window; keeps it open -HoldSeconds for a screenshot. Results go to C:\vbash\smoke.log.
-param([string]$Exe = 'C:\vbash\target\release\vbash.exe', [switch]$WarmGStreamer, [int]$HoldSeconds = 10)
+# with fresh settings and, unless -WarmGStreamer, an empty GStreamer registry as on a new CI runner, opening -Patch
+# if given; waits up to 60 s for the window; keeps it open -HoldSeconds for a screenshot. Results go to C:\vbash\smoke.log.
+param([string]$Exe = 'C:\vbash\target\release\vbash.exe', [switch]$WarmGStreamer, [int]$HoldSeconds = 10, [string]$Patch = '')
 $log = 'C:\vbash\smoke.log'
 Remove-Item $log, 'C:\vbash\smoke.done' -ErrorAction SilentlyContinue
 function Say($line) { $line | Tee-Object -FilePath $log -Append }
@@ -15,7 +15,8 @@ try {
     }
     $stderr = 'C:\vbash\smoke-stderr.txt'
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $app = Start-Process -FilePath $Exe -PassThru -RedirectStandardError $stderr
+    $app = if ($Patch) { Start-Process -FilePath $Exe -ArgumentList "`"$Patch`"" -PassThru -RedirectStandardError $stderr }
+        else { Start-Process -FilePath $Exe -PassThru -RedirectStandardError $stderr }
     while ($clock.Elapsed.TotalSeconds -lt 60) {
         $app.Refresh()
         if ($app.HasExited) { throw "vbash exited at startup: $($app.ExitCode)" }

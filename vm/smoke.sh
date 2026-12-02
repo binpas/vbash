@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Runs the GitHub smoke test on the VM's desktop: vm/smoke.sh [--warm] [--exe 'C:\path\vbash.exe']
+# Runs the GitHub smoke test on the VM's desktop: vm/smoke.sh [--warm] [--exe 'C:\path\vbash.exe'] [--patch NAME]
 # Starts from an empty GStreamer registry like a new CI runner; --warm keeps the VM's cached one. The default exe
-# is the last vm/build.sh output. Prints the result and saves a screenshot of the window to build/vm-smoke.png.
+# is the last vm/build.sh output; --patch opens examples/NAME.vbash from the built commit. Prints the result and
+# saves a screenshot of the window to build/vm-smoke.png.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 cd "$VM_HERE/.."
@@ -12,7 +13,8 @@ while [ $# -gt 0 ]; do
     case $1 in
         --warm) flags+=' -WarmGStreamer' ;;
         --exe) flags+=" -Exe $2"; shift ;;
-        *) echo "usage: vm/smoke.sh [--warm] [--exe 'C:\\path\\vbash.exe']" >&2; exit 2 ;;
+        --patch) flags+=" -Patch C:\\vbash\\src\\examples\\$2.vbash"; shift ;;
+        *) echo "usage: vm/smoke.sh [--warm] [--exe 'C:\\path\\vbash.exe'] [--patch NAME]" >&2; exit 2 ;;
     esac
     shift
 done

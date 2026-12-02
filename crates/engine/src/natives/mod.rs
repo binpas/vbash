@@ -195,11 +195,12 @@ pub fn control(native: Native, settings: &BTreeMap<String, String>) -> Option<(B
     }
 }
 
-pub fn source(native: Native, settings: &BTreeMap<String, String>) -> Option<Box<dyn SourceModule>> {
+/// A source module; Movie modules send their sound to `movie_audio`.
+pub fn source(native: Native, settings: &BTreeMap<String, String>, movie_audio: &audio::MovieAudio) -> Option<Box<dyn SourceModule>> {
     let get = |key: &str| settings.get(key).cloned().unwrap_or_default();
     match native {
         Native::Camera => Some(Box::new(media::Camera::new(&get("device")))),
-        Native::Movie => Some(Box::new(media::Movie::new(&get("path")))),
+        Native::Movie => Some(Box::new(media::Movie::new(&get("path"), movie_audio.clone()))),
         _ => None,
     }
 }

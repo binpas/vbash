@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The audio input: a cpal stream into a lock-free ring, analysed once per
-//! frame, and the Audio module that turns the analysis into control values.
+//! The audio input: a cpal stream into a lock-free ring, or the sound of a
+//! playing Movie module, analysed once per frame, and the Audio module that
+//! turns the analysis into control values.
 //!
 //! Each stream lives on its own thread: starting a PulseAudio capture blocks
 //! for about two seconds, which must not stall the picture.
 
-use std::sync::{mpsc, Arc};
+use std::{
+    sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use realfft::{RealFftPlanner, RealToComplex};
@@ -20,16 +24,70 @@ pub const NO_DEVICE: &str = "No audio input device";
 /// The device setting that listens to what the computer plays.
 pub const SYSTEM_OUTPUT: &str = "System output";
 const NO_MONITOR: &str = "Cannot listen to the system output here; choose an input";
+/// The device setting that listens to the sound of a playing Movie module.
+pub const MOVIE: &str = "Movie";
+/// The rate Movie modules deliver their sound at.
+pub const MOVIE_RATE: u32 = 48000;
+/// Without movie sound for this long, the input hears silence, so levels fall instead of freezing.
+const MOVIE_GAP: Duration = Duration::from_millis(100);
 
 fn device_name(device: &cpal::Device) -> String {
     device.description().map(|d| d.name().to_owned()).unwrap_or_default()
 }
 
-/// The device choices: the system output, then every input.
+/// The device choices: the system output, a movie's sound, then every input.
 pub fn list_audio_inputs() -> Vec<String> {
     let host = cpal::default_host();
     let inputs = host.input_devices().map(|devices| devices.map(|d| device_name(&d)).collect::<Vec<_>>()).unwrap_or_default();
-    std::iter::once(SYSTEM_OUTPUT.to_owned()).chain(inputs).collect()
+    [SYSTEM_OUTPUT.to_owned(), MOVIE.to_owned()].into_iter().chain(inputs).collect()
+}
+
+/// Where Movie modules send their sound while the audio input is [`MOVIE`]. The first movie to send
+/// owns it until it is released, so two soundtracks never mix.
+#[derive(Clone, Default)]
+pub struct MovieAudio(Arc<Mutex<MovieTap>>);
+
+#[derive(Default)]
+struct MovieTap {
+    producer: Option<rtrb::Producer<[f32; 2]>>,
+    owner: Option<u64>,
+}
+
+impl MovieAudio {
+    /// A new id for a movie that sends sound.
+    pub fn next_id() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Sends interleaved stereo samples at [`MOVIE_RATE`] from movie `id`; another movie's sound is dropped
+    /// until that one is released. Without a [`MOVIE`] input listening, nothing happens.
+    pub fn send(&self, id: u64, mut samples: impl Iterator<Item = f32>) {
+        let Ok(mut tap) = self.0.lock() else { return };
+        if *tap.owner.get_or_insert(id) != id { return; }
+        let Some(producer) = &mut tap.producer else { return };
+        while let (Some(left), Some(right)) = (samples.next(), samples.next()) { let _ = producer.push([left, right]); }
+    }
+
+    /// The movie stopped sending: another one may take over.
+    pub fn release(&self, id: u64) {
+        if let Ok(mut tap) = self.0.lock() { if tap.owner == Some(id) { tap.owner = None; } }
+    }
+
+    fn connect(&self) -> rtrb::Consumer<[f32; 2]> {
+        let (producer, consumer) = rtrb::RingBuffer::new(RING);
+        if let Ok(mut tap) = self.0.lock() { tap.producer = Some(producer); }
+        consumer
+    }
+}
+
+/// Keeps a [`MOVIE`] input connected; dropping it stops the movies' sound from queueing.
+struct MovieListener(MovieAudio);
+
+impl Drop for MovieListener {
+    fn drop(&mut self) {
+        if let Ok(mut tap) = self.0.0.lock() { tap.producer = None; }
+    }
 }
 
 /// A started audio input. Dropping it stops its stream.
@@ -42,7 +100,10 @@ pub struct AudioInput {
     /// The newest stereo frames for shaders, circular; `wave_head` is the oldest.
     wave: Vec<[f32; 2]>,
     wave_head: usize,
-    _stop: mpsc::Sender<()>,
+    /// For movie sound: when samples last arrived, so pauses read as silence.
+    last_data: Option<Instant>,
+    /// Keeps the stream (or the movie connection) alive.
+    _keep: Box<dyn Send>,
 }
 
 /// What the stream thread hands over once the stream runs.
@@ -103,8 +164,12 @@ fn start(name: &str) -> Result<(cpal::Stream, u32, rtrb::Consumer<[f32; 2]>), St
 }
 
 impl AudioSource {
-    /// Starts opening `device` on its own thread.
-    pub fn open(device: &str) -> Self {
+    /// Starts opening `device` on its own thread; [`MOVIE`] listens to `movie` at once.
+    pub fn open(device: &str, movie: &MovieAudio) -> Self {
+        if device == MOVIE {
+            return Self::Open(AudioInput::new(device.to_owned(), MOVIE_RATE, movie.connect(), Some(Instant::now()),
+                Box::new(MovieListener(movie.clone()))));
+        }
         let (sender, started) = mpsc::channel();
         let name = device.to_owned();
         let spawned = std::thread::Builder::new().name("vbash-audio".into()).spawn(move || {
@@ -138,8 +203,7 @@ impl AudioSource {
         };
         let device = std::mem::take(device);
         *self = match result {
-            Ok(Started { sample_rate, frames, stop }) => Self::Open(AudioInput { device, sample_rate, frames,
-                analyzer: Analyzer::new(sample_rate as f32), wave: vec![[0.0; 2]; WAVE], wave_head: 0, _stop: stop }),
+            Ok(Started { sample_rate, frames, stop }) => Self::Open(AudioInput::new(device, sample_rate, frames, None, Box::new(stop))),
             Err(error) => Self::Failed { device, error },
         };
     }
@@ -172,19 +236,34 @@ pub const WAVE: usize = 1024;
 pub const SPECTRUM: usize = 1024;
 
 impl AudioInput {
+    fn new(device: String, sample_rate: u32, frames: rtrb::Consumer<[f32; 2]>, last_data: Option<Instant>, keep: Box<dyn Send>) -> Self {
+        Self { device, sample_rate, frames, analyzer: Analyzer::new(sample_rate as f32), wave: vec![[0.0; 2]; WAVE], wave_head: 0,
+            last_data, _keep: keep }
+    }
+
     /// Drains the ring and analyses the newest 2048 samples. With `record`,
     /// the drained frames are appended to it as interleaved stereo.
     pub fn analyze(&mut self, mut record: Option<&mut Vec<f32>>) -> AudioLevels {
         let available = self.frames.slots();
+        let mut take = |left: f32, right: f32| {
+            self.analyzer.push_sample(0.5 * (left + right));
+            self.wave[self.wave_head] = [left, right];
+            self.wave_head = (self.wave_head + 1) % WAVE;
+            if let Some(record) = record.as_deref_mut() { record.extend([left, right]); }
+        };
         if let Ok(chunk) = self.frames.read_chunk(available) {
             let (a, b) = chunk.as_slices();
-            for &[left, right] in a.iter().chain(b) {
-                self.analyzer.push_sample(0.5 * (left + right));
-                self.wave[self.wave_head] = [left, right];
-                self.wave_head = (self.wave_head + 1) % WAVE;
-                if let Some(record) = record.as_deref_mut() { record.extend([left, right]); }
-            }
+            for &[left, right] in a.iter().chain(b) { take(left, right); }
             chunk.commit_all();
+        }
+        // A paused, ended or removed movie sends nothing: after a short gap, hear a frame of silence.
+        if let Some(last) = &mut self.last_data {
+            let now = Instant::now();
+            if available > 0 {
+                *last = now;
+            } else if now.duration_since(*last) > MOVIE_GAP {
+                for _ in 0..self.sample_rate / 60 { take(0.0, 0.0); }
+            }
         }
         self.analyzer.analyze()
     }
@@ -515,5 +594,33 @@ mod tests {
         let peak = (0..SPECTRUM).max_by(|&a, &b| spectrum[a].total_cmp(&spectrum[b])).unwrap();
         let hz = 20.0 * 1000_f32.powf(peak as f32 / (SPECTRUM - 1) as f32);
         assert!((hz - 1000.0).abs() < 50.0, "peak at {hz} Hz");
+    }
+
+    /// The loudest of the nine bands.
+    fn loudest(levels: &AudioLevels) -> usize { (0..BANDS).max_by(|&a, &b| levels.bands[a].total_cmp(&levels.bands[b])).unwrap() }
+
+    #[test]
+    fn movie_sound_comes_from_one_movie_at_a_time_and_falls_silent() {
+        let hub = MovieAudio::default();
+        let tone = |hz: f32| (0..4096).flat_map(move |n| {
+            let s = 0.8 * (std::f32::consts::TAU * hz * n as f32 / MOVIE_RATE as f32).sin();
+            [s, s]
+        });
+        let (first, second) = (MovieAudio::next_id(), MovieAudio::next_id());
+        // Sound sent before anyone listens is dropped, but the first movie already owns the input.
+        hub.send(first, tone(1000.0));
+        let mut input = AudioSource::open(MOVIE, &hub).wait().unwrap();
+        hub.send(first, tone(100.0));
+        hub.send(second, tone(1000.0));
+        assert_eq!(loudest(&input.analyze(None)), 1);
+        // Once the first movie is gone, the second one is heard.
+        hub.release(first);
+        hub.send(second, tone(1000.0));
+        assert_eq!(loudest(&input.analyze(None)), 4);
+        // Without sound for a moment (a paused movie), the input hears silence.
+        std::thread::sleep(MOVIE_GAP + Duration::from_millis(20));
+        let mut levels = input.analyze(None);
+        for _ in 0..3 { levels = input.analyze(None); }
+        assert!(levels.level < 1e-4, "{levels:?}");
     }
 }

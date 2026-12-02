@@ -21,7 +21,7 @@ use crate::{
     gpu::{begin_pass, clear, f16_bits, next_serial, render_pipeline, sampler_entry, texture_entry, Fit, Gpu, OutputTex, Target, FIELD},
     natives::{
         self,
-        audio::{AudioInput, AudioSource, Beat, Follower, SPECTRUM, SYSTEM_OUTPUT, WAVE},
+        audio::{AudioInput, AudioSource, Beat, Follower, MovieAudio, SPECTRUM, SYSTEM_OUTPUT, WAVE},
         midi::MidiEvent, osc::OscMessage, AudioLevels, ControlModule, FrameTime, SourceModule,
     },
     readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
@@ -298,6 +298,8 @@ pub struct Renderer {
     /// 1×1 swatches of control outputs, for previews.
     swatches: HashMap<PortKey, OutputTex>,
     audio: Option<AudioSource>,
+    /// Where Movie modules send their sound, for the Movie audio input.
+    movie_audio: MovieAudio,
     /// The main output: the lowest-id Output module, black without one. The preview and recordings show it.
     main: OutputTex,
     /// The other Output modules' images.
@@ -337,7 +339,8 @@ impl Renderer {
         let readback = [ReadbackSet::new(&gpu.device), ReadbackSet::new(&gpu.device)];
         let now = Instant::now();
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
-            prev: HashMap::new(), swatches: HashMap::new(), audio: None, main, outputs: Vec::new(), atlas, main_preview, readback,
+            prev: HashMap::new(), swatches: HashMap::new(), audio: None, movie_audio: MovieAudio::default(), main, outputs: Vec::new(),
+            atlas, main_preview, readback,
             full_readback: false, recorder: None, recorded_sound: Vec::new(), midi: Vec::new(), osc: Vec::new(),
             events: Arc::default(), frame: 0, start: now,
             audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, feed: AudioFeed::default(),
@@ -390,7 +393,9 @@ impl Renderer {
             EngineMsg::SetFormat(format) => self.set_format(format),
             EngineMsg::FullReadback(on) => self.full_readback = on,
             EngineMsg::SetAudioDevice(device) => {
-                if self.audio.as_ref().is_some_and(|source| source.device() != device) { self.audio = Some(AudioSource::open(&device)); }
+                if self.audio.as_ref().is_some_and(|source| source.device() != device) {
+                    self.audio = Some(AudioSource::open(&device, &self.movie_audio));
+                }
                 self.audio_device = device;
             }
             EngineMsg::StartRecording(path) => self.start_recording(path),
@@ -480,7 +485,7 @@ impl Renderer {
                     (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, result)
                 }
                 Some(native @ (Native::Camera | Native::Movie)) => {
-                    let module = natives::source(native, &m.settings_with_defaults()).expect("a source native");
+                    let module = natives::source(native, &m.settings_with_defaults(), &self.movie_audio).expect("a source native");
                     let out = OutputTex::field(&self.gpu.device, size);
                     clear(&mut encoder, &out.view, 0.0);
                     (Instance::Source { module, out }, Ok(()))
@@ -524,7 +529,7 @@ impl Renderer {
         if !patch.modules.iter().any(|m| m.def.audio) {
             self.audio = None;
         } else if self.audio.as_ref().map(AudioSource::device) != Some(self.audio_device.as_str()) {
-            self.audio = Some(AudioSource::open(&self.audio_device));
+            self.audio = Some(AudioSource::open(&self.audio_device, &self.movie_audio));
         }
         self.patch = patch;
         self.gpu.queue.submit([encoder.finish()]);

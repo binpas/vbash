@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Movie playback and recording on this machine's GStreamer. Needs the fixture
-//! `build/test.mp4`:
-//! `gst-launch-1.0 videotestsrc num-buffers=120 ! x264enc ! mp4mux ! filesink location=build/test.mp4`
+//! `build/test.mp4`, with a 100 Hz soundtrack:
+//! `gst-launch-1.0 videotestsrc num-buffers=120 ! x264enc ! mp4mux name=m ! filesink location=build/test.mp4 audiotestsrc num-buffers=200 freq=100 ! audioconvert ! avenc_aac ! m.`
 
 use std::{path::PathBuf, process::Command, sync::Arc, time::{Duration, Instant}};
 
 use vbash_core::patch::{Edit, Patch};
-use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format};
+use vbash_engine::{natives::audio::MOVIE, registry::Registry, Engine, EngineEvent, EngineMsg, Format};
 
 fn build_dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build") }
 
@@ -38,6 +38,27 @@ fn movie_plays() {
             if let EngineEvent::ModuleError { message, .. } = event { panic!("{message}"); }
         }
         if bundle.outputs.first().is_some_and(|(_, main)| main.pixels().any(|p| p.0[..3] != [0, 0, 0])) { break; }
+    }
+}
+
+#[test]
+#[ignore = "needs build/test.mp4 with sound and GStreamer plugins"]
+fn movie_sound_is_an_audio_input() {
+    let fixture = build_dir().join("test.mp4");
+    assert!(fixture.exists(), "missing {}", fixture.display());
+    let engine = Engine::spawn(Format { width: 64, height: 36, fps: 30 }).unwrap();
+    engine.send(EngineMsg::SetAudioDevice(MOVIE.into()));
+    let mut patch = movie_patch(fixture.to_str().unwrap());
+    patch.apply(Edit::Add { kind: Registry::builtins().get("audio").unwrap(), position: None }).unwrap();
+    let audio = patch.modules.last().unwrap().id;
+    engine.send(EngineMsg::Load(Arc::new(patch)));
+    // The Audio module's level swatch lights up once the movie's tone arrives.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(Instant::now() < deadline, "the Audio module heard nothing from the movie within 3 s");
+        let bundle = engine.frames().recv_blocking().unwrap();
+        let level = bundle.previews.iter().find(|((id, out), _)| (*id, *out) == (audio, 0)).map(|(_, tile)| tile.get_pixel(80, 45)[0]);
+        if level.is_some_and(|l| l > 50) { break; }
     }
 }
 

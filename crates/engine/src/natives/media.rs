@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Camera and movie sources through GStreamer appsinks, and still images.
+//! Camera and movie sources through GStreamer appsinks, and still images. A
+//! movie's sound goes to the engine's [`MovieAudio`] for the Movie audio input.
 
 use std::path::Path;
 
@@ -9,7 +10,7 @@ use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
 
-use super::SourceModule;
+use super::{audio::{MovieAudio, MOVIE_RATE}, SourceModule};
 use crate::gpu::{clear, Fit, Gpu, OutputTex};
 
 /// The display names of the video capture devices.
@@ -136,17 +137,38 @@ enum Media {
 /// Slots: speed, fit.
 pub struct Movie {
     media: Media,
+    audio: MovieAudio,
+    /// This movie's id for [`MovieAudio`].
+    id: u64,
 }
 
 const STILLS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
+/// The movie's audio sink: its sound as interleaved stereo float at [`MOVIE_RATE`], sent to `audio`.
+fn sound_sink(audio: MovieAudio, id: u64) -> Result<gst::Element, String> {
+    let bin = gst::parse::bin_from_description("audioconvert ! audioresample ! appsink name=sound", true).map_err(|e| e.to_string())?;
+    let sink = bin.by_name("sound").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sound sink")?;
+    sink.set_caps(Some(&gst::Caps::builder("audio/x-raw").field("format", "F32LE").field("layout", "interleaved")
+        .field("channels", 2i32).field("rate", MOVIE_RATE as i32).build()));
+    sink.set_sync(true);
+    sink.set_callbacks(gst_app::AppSinkCallbacks::builder().new_sample(move |sink| {
+        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+        if let Some(map) = sample.buffer().and_then(|b| b.map_readable().ok()) {
+            audio.send(id, map.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+        }
+        Ok(gst::FlowSuccess::Ok)
+    }).build());
+    Ok(bin.upcast())
+}
+
 impl Movie {
-    pub fn new(path: &str) -> Self {
-        let media = if path.is_empty() { Media::Empty } else { Self::open(Path::new(path)).unwrap_or_else(Media::Failed) };
-        Self { media }
+    pub fn new(path: &str, audio: MovieAudio) -> Self {
+        let id = MovieAudio::next_id();
+        let media = if path.is_empty() { Media::Empty } else { Self::open(Path::new(path), &audio, id).unwrap_or_else(Media::Failed) };
+        Self { media, audio, id }
     }
 
-    fn open(path: &Path) -> Result<Media, String> {
+    fn open(path: &Path, audio: &MovieAudio, id: u64) -> Result<Media, String> {
         let extension = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
         if STILLS.contains(&extension.as_str()) {
             let image = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -154,13 +176,20 @@ impl Movie {
         }
         let uri = gst::glib::filename_to_uri(path, None).map_err(|e| e.to_string())?;
         let sink = rgba_sink(true);
-        let audio = gst::ElementFactory::make("fakesink").build().map_err(|e| e.to_string())?;
         let playbin = gst::ElementFactory::make("playbin3")
             .property("uri", uri.as_str())
             .property("video-sink", &sink)
-            .property("audio-sink", &audio)
+            .property("audio-sink", &sound_sink(audio.clone(), id)?)
             .build().map_err(|e| e.to_string())?;
         Ok(Media::Movie { video: Video::start(playbin, sink)?, rate: 1.0, paused: false })
+    }
+}
+
+impl Drop for Movie {
+    /// Stops the pipeline first, so no late sample claims the movie sound again.
+    fn drop(&mut self) {
+        self.media = Media::Empty;
+        self.audio.release(self.id);
     }
 }
 

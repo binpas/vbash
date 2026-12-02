@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Controls shared by the views: a dropdown choice and a rotary knob that
+//! send commands to the session.
+
+use std::{cell::Cell, rc::Rc};
+
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::{
+    anchored, canvas, deferred, div, fill, point, prelude::*, px, AnyElement, Bounds, ClickEvent, Context, DragMoveEvent,
+    FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollEvent, SharedString, Window,
+};
+use gpui_kit::component::{
+    button::{Button, ButtonVariants},
+    ActiveTheme, Selectable, Sizable,
+};
+
+use super::palette;
+use crate::session::Command;
+
+/// A view that shows at most one open choice menu at a time.
+pub(super) trait ChoiceOwner: 'static + Sized {
+    fn open_choice(&mut self) -> &mut Option<SharedString>;
+}
+
+/// A view whose controls send commands to the session.
+pub(super) trait Owner: ChoiceOwner {
+    fn send(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>);
+    /// Asks for a movie or still file for a Movie module.
+    fn pick_movie(&mut self, module: vbash_core::patch::ModuleId, window: &mut Window, cx: &mut Context<Self>);
+}
+
+/// A click handler that sends the command `make` builds.
+pub(super) fn sender<V: Owner>(cx: &Context<V>, make: impl Fn() -> Command + 'static)
+    -> impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static
+{
+    let view = cx.entity().downgrade();
+    move |_, window, cx| { let _ = view.update(cx, |this, cx| this.send(make(), window, cx)); }
+}
+
+/// A dropdown button. Its menu lists `options`; picking one calls `pick` with its index.
+pub(super) struct Choice {
+    id: SharedString,
+    current: SharedString,
+    options: Vec<SharedString>,
+}
+
+impl Choice {
+    pub fn new(id: impl Into<SharedString>, current: impl Into<SharedString>, options: Vec<SharedString>) -> Self {
+        Self { id: id.into(), current: current.into(), options }
+    }
+
+    /// `open` is the owner's open choice.
+    pub fn render<V: ChoiceOwner>(
+        self,
+        open: &Option<SharedString>,
+        cx: &Context<V>,
+        pick: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
+    ) -> AnyElement {
+        let Self { id, current, options } = self;
+        let open = open.as_ref() == Some(&id);
+        let toggle = {
+            let id = id.clone();
+            cx.listener(move |this: &mut V, _: &ClickEvent, _, cx| {
+                let slot = this.open_choice();
+                *slot = if slot.as_ref() == Some(&id) { None } else { Some(id.clone()) };
+                cx.notify();
+            })
+        };
+        let button = Button::new(id.clone()).label(current).dropdown_caret(true).small().selected(open).on_click(toggle);
+        let mut root = div().relative().child(button);
+        if open {
+            let pick = Rc::new(pick);
+            let close = cx.listener(|this: &mut V, _: &MouseDownEvent, _, cx| {
+                *this.open_choice() = None;
+                cx.notify();
+            });
+            let list = div().id(SharedString::from(format!("{id}-menu"))).flex().flex_col().p_1().gap_0p5()
+                .max_h(px(320.)).overflow_y_scroll().bg(cx.theme().popover).border_1().border_color(cx.theme().border)
+                .rounded_md().shadow_md().on_mouse_down_out(close)
+                .children(options.into_iter().enumerate().map(|(k, label)| {
+                    let pick = pick.clone();
+                    Button::new(SharedString::from(format!("{id}-option-{k}"))).label(label).ghost().small()
+                        .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| {
+                            *this.open_choice() = None;
+                            pick(this, k, window, cx);
+                            cx.notify();
+                        }))
+                }));
+            root = root.child(deferred(anchored().child(div().mt_1().child(list))).with_priority(1));
+        }
+        root.into_any_element()
+    }
+}
+
+/// Where a knob drag started, and the value it last sent.
+#[derive(Clone, Copy)]
+struct DragStart { y: Pixels, value: f64, sent: f64 }
+
+/// The drag payload of one knob; its cell tells knobs apart.
+#[derive(Clone)]
+struct KnobDrag(Rc<Cell<Option<DragStart>>>);
+
+impl Render for KnobDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { gpui_kit::Empty }
+}
+
+/// Pixels of vertical drag that sweep the whole range.
+const KNOB_TRAVEL: f32 = 200.0;
+/// The dial sweeps 270 degrees clockwise from the lower left (screen angles, y down).
+const KNOB_START: f32 = 135.0;
+const KNOB_SWEEP: f32 = 270.0;
+
+/// A knob's range; `step` 0 means continuous.
+#[derive(Clone, Copy)]
+struct KnobRange { min: f64, max: f64, step: f64 }
+
+impl KnobRange {
+    fn snap(self, value: f64) -> f64 {
+        let value = if self.step > 0.0 { self.min + ((value - self.min) / self.step).round() * self.step } else { value };
+        value.clamp(self.min, self.max)
+    }
+
+    /// One arrow-key or wheel step: the knob's step, at least 1% of the range.
+    fn nudge(self, value: f64, direction: f64) -> f64 {
+        self.snap(value + direction * self.step.max((self.max - self.min) / 100.0))
+    }
+
+    fn fraction(self, value: f64) -> f32 {
+        if self.max > self.min { ((value - self.min) / (self.max - self.min)).clamp(0.0, 1.0) as f32 } else { 0.0 }
+    }
+}
+
+/// MIDI learn state of one knob.
+pub(super) struct KnobLearn {
+    /// While learning: the command a press sends instead of turning the knob.
+    pub pick: Option<Command>,
+    /// The knob is the learn target.
+    pub target: bool,
+    /// The bound controller number.
+    pub cc: Option<u8>,
+}
+
+/// A rotary control: an arc around the dial shows the value. Drag up or down to
+/// turn it (Shift for fine steps); when focused, the arrow keys and the wheel step it.
+pub(super) struct Knob {
+    range: KnobRange,
+    format: Rc<dyn Fn(f64) -> String>,
+    command: Rc<dyn Fn(f64) -> Command>,
+    drag: Rc<Cell<Option<DragStart>>>,
+    focus: FocusHandle,
+    diameter: f32,
+    width: f32,
+}
+
+impl Knob {
+    pub fn new(cx: &mut gpui_kit::App, min: f64, max: f64, step: f64, format: impl Fn(f64) -> String + 'static,
+        command: impl Fn(f64) -> Command + 'static) -> Self
+    {
+        Self { range: KnobRange { min, max, step }, format: Rc::new(format), command: Rc::new(command), drag: Rc::default(),
+            focus: cx.focus_handle(), diameter: 46.0, width: 84.0 }
+    }
+
+    /// A small knob, for CV amounts under a jack.
+    pub fn compact(mut self) -> Self {
+        self.diameter = 26.0;
+        self.width = 48.0;
+        self
+    }
+
+    /// `id` names the dial for tests; `label` sits above it and the value text below.
+    pub fn render<V: Owner>(&self, id: impl Into<SharedString>, label: impl Into<SharedString>, value: f64, learn: KnobLearn,
+        window: &Window, cx: &mut Context<V>) -> impl IntoElement
+    {
+        let theme = cx.theme();
+        let range = self.range;
+        let fraction = range.fraction(value);
+        // Tints of the text colour read on both the page and card backgrounds.
+        let colors = DialColors {
+            track: theme.foreground.opacity(0.18),
+            value: theme.primary,
+            pointer: palette::orange(theme),
+            body: theme.foreground.opacity(0.08),
+        };
+        let ring = if learn.target || self.focus.is_focused(window) { theme.ring } else { gpui_kit::transparent_black() };
+        let value_color = palette::orange(theme);
+        let mut dial = div().id(id.into()).test_support().track_focus(&self.focus).size(px(self.diameter)).flex_none()
+            .child(canvas(|_, _, _| (), move |bounds, (), window, _| paint_dial(bounds, fraction, colors, window)).size_full());
+        if let Some(pick) = learn.pick {
+            dial = dial.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut V, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.send(pick.clone(), window, cx);
+            }));
+        } else {
+            let (command, drag) = (self.command.clone(), self.drag.clone());
+            let start = self.drag.clone();
+            let focus = self.focus.clone();
+            let (up, down) = (range.nudge(value, 1.0), range.nudge(value, -1.0));
+            let wheel_command = self.command.clone();
+            let key_command = self.command.clone();
+            let key_focus = self.focus.clone();
+            dial = dial
+                .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
+                    window.focus(&focus, cx);
+                    start.set(Some(DragStart { y: event.position.y, value, sent: value }));
+                })
+                .on_drag(KnobDrag(self.drag.clone()), |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .on_drag_move(cx.listener(move |this: &mut V, event: &DragMoveEvent<KnobDrag>, window, cx| {
+                    if !Rc::ptr_eq(&event.drag(cx).0, &drag) { return; }
+                    let Some(mut start) = drag.get() else { return };
+                    let travel = if event.event.modifiers.shift { KNOB_TRAVEL * 10.0 } else { KNOB_TRAVEL };
+                    let moved = f64::from(f32::from(start.y - event.event.position.y) / travel);
+                    let next = range.snap(start.value + moved * (range.max - range.min));
+                    if next == start.sent { return; }
+                    start.sent = next;
+                    drag.set(Some(start));
+                    this.send(command(next), window, cx);
+                }))
+                .on_scroll(cx.listener(move |this: &mut V, event: &ScrollEvent, window, cx| {
+                    if !key_focus.is_focused(window) { return; }
+                    let dy = f32::from(event.delta.pixel_delta(px(16.)).y);
+                    if dy == 0.0 { return; }
+                    cx.stop_propagation();
+                    this.send(wheel_command(if dy > 0.0 { up } else { down }), window, cx);
+                }))
+                .on_key_down(cx.listener(move |this: &mut V, event: &KeyDownEvent, window, cx| {
+                    let next = match event.keystroke.key.as_str() { "up" | "right" => up, "down" | "left" => down, _ => return };
+                    cx.stop_propagation();
+                    this.send(key_command(next), window, cx);
+                }));
+        }
+        let theme = cx.theme();
+        div().w(px(self.width)).flex().flex_col().items_center().gap_0p5()
+            .child(div().w_full().text_xs().text_center().truncate().text_color(theme.muted_foreground).child(label.into()))
+            .when_some(learn.cc, |knob, cc| knob.child(div().text_xs().text_color(theme.ring).child(format!("CC{cc}"))))
+            .child(div().p_0p5().rounded_full().border_1().border_color(ring).child(dial))
+            .child(div().w_full().text_xs().text_center().truncate().text_color(value_color).child((self.format)(value)))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DialColors { track: Hsla, value: Hsla, pointer: Hsla, body: Hsla }
+
+/// The point at `degrees` (clockwise from +x, y down) on a circle.
+fn polar(center: Point<Pixels>, radius: f32, degrees: f32) -> Point<Pixels> {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    point(center.x + px(radius * cos), center.y + px(radius * sin))
+}
+
+fn paint_arc(center: Point<Pixels>, radius: f32, from: f32, to: f32, width: f32, color: Hsla, window: &mut Window) {
+    if to - from < 0.5 { return; }
+    let mut path = PathBuilder::stroke(px(width));
+    path.move_to(polar(center, radius, from));
+    path.arc_to(point(px(radius), px(radius)), px(0.), to - from > 180.0, true, polar(center, radius, to));
+    if let Ok(path) = path.build() { window.paint_path(path, color); }
+}
+
+fn paint_dial(bounds: Bounds<Pixels>, fraction: f32, colors: DialColors, window: &mut Window) {
+    let center = bounds.center();
+    let outer = f32::from(bounds.size.width.min(bounds.size.height)) / 2.0 - 3.0;
+    let width = if outer > 16.0 { 4.0 } else { 3.0 };
+    let end = KNOB_START + KNOB_SWEEP * fraction;
+    paint_arc(center, outer, KNOB_START, KNOB_START + KNOB_SWEEP, width, colors.track, window);
+    paint_arc(center, outer, KNOB_START, end, width, colors.value, window);
+    let body = outer - width - 2.0;
+    let corner = Bounds { origin: point(center.x - px(body), center.y - px(body)), size: gpui_kit::size(px(2.0 * body), px(2.0 * body)) };
+    window.paint_quad(fill(corner, colors.body).corner_radii(px(body)));
+    let mut pointer = PathBuilder::stroke(px(2.5));
+    pointer.move_to(polar(center, body * 0.3, end));
+    pointer.line_to(polar(center, body * 0.9, end));
+    if let Ok(path) = pointer.build() { window.paint_path(path, colors.pointer); }
+}
+
+/// A small labelled button.
+pub(super) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Button {
+    Button::new(id.into()).label(label).small()
+}
+
+/// A section heading.
+pub(super) fn heading(text: impl Into<SharedString>) -> impl IntoElement {
+    div().text_lg().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(text.into())
+}
+
+/// Secondary text.
+pub(super) fn dim(text: impl Into<SharedString>, cx: &gpui_kit::App) -> impl IntoElement {
+    div().text_sm().text_color(cx.theme().muted_foreground).child(text.into())
+}

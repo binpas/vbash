@@ -1,0 +1,469 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Module definitions: ports, params, history, and the `//!` TOML header of a
+//! WGSL shader module.
+
+use serde::Deserialize;
+
+/// What a jack carries: a mono or RGB voltage field, or one control value per frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortKind { Mono, Rgb, Control }
+
+impl PortKind {
+    pub fn label(self) -> &'static str {
+        match self { Self::Mono => "mono", Self::Rgb => "rgb", Self::Control => "control" }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortDef {
+    pub name: String,
+    pub kind: PortKind,
+    /// The value an unpatched input reads.
+    pub default: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scale { Linear, Log }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParamDef {
+    pub name: String,
+    pub label: String,
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub scale: Scale,
+    pub integer: bool,
+    pub choices: Vec<String>,
+    /// The param has a CV jack and an amount slot.
+    pub cv: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HistorySource { Input(String), Output(String) }
+
+/// A ring of past frames of one input or output.
+#[derive(Clone, Debug, PartialEq)]
+pub struct History {
+    pub source: HistorySource,
+    pub frames: u32,
+}
+
+/// A string setting of a native module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingDef {
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Native { Lfo, Audio, Camera, Movie, Output }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    /// The full WGSL file text.
+    Shader(String),
+    Native(Native),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Category { Source, Generator, Processor, Color, Key, Feedback, Control, Output }
+
+impl Category {
+    pub const ALL: [Category; 8] = [Self::Source, Self::Generator, Self::Processor, Self::Color, Self::Key,
+        Self::Feedback, Self::Control, Self::Output];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Generator => "generator",
+            Self::Processor => "processor",
+            Self::Color => "color",
+            Self::Key => "key",
+            Self::Feedback => "feedback",
+            Self::Control => "control",
+            Self::Output => "output",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Sources",
+            Self::Generator => "Generators",
+            Self::Processor => "Processors",
+            Self::Color => "Color",
+            Self::Key => "Keyers",
+            Self::Feedback => "Feedback",
+            Self::Control => "Control",
+            Self::Output => "Output",
+        }
+    }
+
+    fn parse(id: &str) -> Option<Self> { Self::ALL.into_iter().find(|c| c.id() == id) }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModuleDef {
+    pub id: String,
+    pub name: String,
+    pub category: Category,
+    pub description: String,
+    pub inputs: Vec<PortDef>,
+    pub params: Vec<ParamDef>,
+    pub outputs: Vec<PortDef>,
+    pub history: Option<History>,
+    pub settings: Vec<SettingDef>,
+    pub body: Body,
+    /// Bumped on every hot reload, so the engine rebuilds the instance.
+    pub revision: u64,
+}
+
+/// The range and stepping of one param slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SlotSpec<'a> {
+    pub min: f32,
+    pub max: f32,
+    pub default: f32,
+    pub scale: Scale,
+    pub integer: bool,
+    pub choices: &'a [String],
+}
+
+impl SlotSpec<'_> {
+    /// Clamps to the range and rounds integer slots.
+    pub fn clamp(&self, value: f32) -> f32 {
+        let value = if value.is_finite() { value } else { self.default };
+        let value = value.clamp(self.min, self.max);
+        if self.integer { value.round() } else { value }
+    }
+
+    /// Maps 0..1 onto the range: exponentially for log slots.
+    pub fn from_unit(&self, unit: f32) -> f32 {
+        let unit = unit.clamp(0.0, 1.0);
+        let value = match self.scale {
+            Scale::Linear => self.min + unit * (self.max - self.min),
+            Scale::Log => self.min * (self.max / self.min).powf(unit),
+        };
+        self.clamp(value)
+    }
+
+    /// The inverse of [`SlotSpec::from_unit`].
+    pub fn to_unit(&self, value: f32) -> f32 {
+        let unit = match self.scale {
+            Scale::Linear => (value - self.min) / (self.max - self.min),
+            Scale::Log => (value / self.min).ln() / (self.max / self.min).ln(),
+        };
+        if unit.is_finite() { unit.clamp(0.0, 1.0) } else { 0.0 }
+    }
+}
+
+/// The amount slot of a CV param: how much the CV jack moves the param.
+const AMOUNT: SlotSpec<'static> = SlotSpec { min: -1.0, max: 1.0, default: 1.0, scale: Scale::Linear, integer: false, choices: &[] };
+
+impl ModuleDef {
+    pub fn is_shader(&self) -> bool { matches!(self.body, Body::Shader(_)) }
+
+    pub fn native(&self) -> Option<Native> {
+        match self.body { Body::Native(native) => Some(native), Body::Shader(_) => None }
+    }
+
+    /// The params with a CV jack, in param order, with their param index.
+    pub fn cv_params(&self) -> impl Iterator<Item = (usize, &ParamDef)> {
+        self.params.iter().enumerate().filter(|(_, p)| p.cv)
+    }
+
+    /// Every input jack: the inputs, then one CV jack per CV param.
+    pub fn input_jacks(&self) -> impl Iterator<Item = (&str, PortKind)> {
+        let cv_kind = if self.is_shader() { PortKind::Mono } else { PortKind::Control };
+        self.inputs.iter().map(|p| (p.name.as_str(), p.kind))
+            .chain(self.cv_params().map(move |(_, p)| (p.name.as_str(), cv_kind)))
+    }
+
+    pub fn input_jack_count(&self) -> usize { self.inputs.len() + self.cv_params().count() }
+
+    pub fn input_jack(&self, jack: usize) -> Option<(&str, PortKind)> { self.input_jacks().nth(jack) }
+
+    pub fn input_jack_index(&self, name: &str) -> Option<usize> { self.input_jacks().position(|(n, _)| n == name) }
+
+    pub fn output_index(&self, name: &str) -> Option<usize> { self.outputs.iter().position(|p| p.name == name) }
+
+    /// The knob slots, then one amount slot per CV param.
+    pub fn slot_count(&self) -> usize { self.params.len() + self.cv_params().count() }
+
+    pub fn slot_spec(&self, slot: usize) -> SlotSpec<'_> {
+        match self.params.get(slot) {
+            Some(p) => SlotSpec { min: p.min, max: p.max, default: p.default, scale: p.scale, integer: p.integer, choices: &p.choices },
+            None => AMOUNT,
+        }
+    }
+
+    /// The param a slot belongs to, and whether it is the CV amount slot.
+    pub fn slot_param(&self, slot: usize) -> Option<(&ParamDef, bool)> {
+        if let Some(p) = self.params.get(slot) { return Some((p, false)); }
+        self.cv_params().nth(slot - self.params.len()).map(|(_, p)| (p, true))
+    }
+
+    /// The file key of a slot: the param name, or `<name>.amount`.
+    pub fn slot_name(&self, slot: usize) -> Option<String> {
+        self.slot_param(slot).map(|(p, amount)| if amount { format!("{}.amount", p.name) } else { p.name.clone() })
+    }
+
+    pub fn slot_index(&self, key: &str) -> Option<usize> {
+        if let Some(name) = key.strip_suffix(".amount") {
+            return self.cv_params().position(|(_, p)| p.name == name).map(|k| self.params.len() + k);
+        }
+        self.params.iter().position(|p| p.name == key)
+    }
+
+    /// The amount slot of the param with index `param`, if it has CV.
+    pub fn amount_slot(&self, param: usize) -> Option<usize> {
+        self.cv_params().position(|(k, _)| k == param).map(|k| self.params.len() + k)
+    }
+
+    pub fn default_values(&self) -> Vec<f32> { (0..self.slot_count()).map(|s| self.slot_spec(s).default).collect() }
+}
+
+// --- The shader header -------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    id: String,
+    name: String,
+    category: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    history: Option<HistoryHeader>,
+    #[serde(default)]
+    inputs: Vec<PortHeader>,
+    #[serde(default)]
+    params: Vec<ParamHeader>,
+    #[serde(default)]
+    outputs: Vec<PortHeader>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryHeader {
+    input: Option<String>,
+    output: Option<String>,
+    frames: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PortHeader {
+    name: String,
+    kind: String,
+    #[serde(default)]
+    default: f32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParamHeader {
+    name: String,
+    label: Option<String>,
+    min: Option<f32>,
+    max: Option<f32>,
+    default: Option<f32>,
+    #[serde(default)]
+    scale: Option<String>,
+    #[serde(default)]
+    integer: bool,
+    #[serde(default)]
+    choices: Vec<String>,
+    #[serde(default)]
+    cv: bool,
+}
+
+pub const MAX_OUTPUTS: usize = 4;
+pub const MAX_INPUT_JACKS: usize = 14;
+pub const MAX_PARAMS: usize = 32;
+pub const MAX_HISTORY: u32 = 30;
+
+fn valid_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && name.len() <= 24
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !name.starts_with("vb_")
+}
+
+fn port_kind(kind: &str) -> Result<PortKind, String> {
+    match kind {
+        "mono" => Ok(PortKind::Mono),
+        "rgb" => Ok(PortKind::Rgb),
+        "control" => Err("shader modules cannot use the control kind".into()),
+        other => Err(format!("unknown port kind '{other}'")),
+    }
+}
+
+fn port(p: PortHeader) -> Result<PortDef, String> {
+    Ok(PortDef { kind: port_kind(&p.kind)?, name: p.name, default: p.default })
+}
+
+fn param(p: ParamHeader) -> Result<ParamDef, String> {
+    let n = &p.name;
+    let choice = !p.choices.is_empty();
+    if choice && p.cv { return Err(format!("param '{n}': a choice param cannot have cv")); }
+    let (min, max) = if choice {
+        (0.0, (p.choices.len() - 1) as f32)
+    } else {
+        (p.min.ok_or(format!("param '{n}' needs min"))?, p.max.ok_or(format!("param '{n}' needs max"))?)
+    };
+    let scale = match p.scale.as_deref() {
+        None | Some("linear") => Scale::Linear,
+        Some("log") => Scale::Log,
+        Some(other) => return Err(format!("param '{n}': unknown scale '{other}'")),
+    };
+    if !(min < max) { return Err(format!("param '{n}': min must be less than max")); }
+    if scale == Scale::Log && min <= 0.0 { return Err(format!("param '{n}': a log scale needs min > 0")); }
+    let default = p.default.unwrap_or(min);
+    if !(min..=max).contains(&default) { return Err(format!("param '{n}': default is out of range")); }
+    Ok(ParamDef { label: p.label.unwrap_or_else(|| n.clone()), name: p.name, min, max, default, scale,
+        integer: p.integer || choice, choices: p.choices, cv: p.cv })
+}
+
+/// The `//!` block, after any leading plain `//` comments such as the licence line.
+fn header_text(source: &str) -> String {
+    source.lines().skip_while(|line| line.starts_with("//") && !line.starts_with("//!"))
+        .map_while(|line| line.strip_prefix("//!"))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line))
+        .collect::<Vec<_>>().join("\n")
+}
+
+fn build(source: &str) -> Result<ModuleDef, String> {
+    let header: Header = toml::from_str(&header_text(source)).map_err(|e| format!("header: {}", e.message()))?;
+    let category = Category::parse(&header.category).ok_or(format!("unknown category '{}'", header.category))?;
+    let inputs = header.inputs.into_iter().map(port).collect::<Result<Vec<_>, _>>()?;
+    let outputs = header.outputs.into_iter().map(port).collect::<Result<Vec<_>, _>>()?;
+    let params = header.params.into_iter().map(param).collect::<Result<Vec<_>, _>>()?;
+    if !valid_name(&header.id) { return Err(format!("invalid id '{}'", header.id)); }
+    for name in inputs.iter().map(|p| &p.name).chain(params.iter().map(|p| &p.name)).chain(outputs.iter().map(|p| &p.name)) {
+        if !valid_name(name) { return Err(format!("invalid name '{name}'")); }
+    }
+    let mut names: Vec<_> = inputs.iter().map(|p| &p.name).chain(params.iter().map(|p| &p.name)).collect();
+    names.sort();
+    if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) { return Err(format!("duplicate input or param name '{}'", w[0])); }
+    let mut names: Vec<_> = outputs.iter().map(|p| &p.name).collect();
+    names.sort();
+    if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) { return Err(format!("duplicate output name '{}'", w[0])); }
+    if outputs.is_empty() || outputs.len() > MAX_OUTPUTS { return Err(format!("a module needs 1 to {MAX_OUTPUTS} outputs")); }
+    if inputs.len() + params.iter().filter(|p| p.cv).count() > MAX_INPUT_JACKS {
+        return Err(format!("at most {MAX_INPUT_JACKS} inputs and cv params"));
+    }
+    if params.len() > MAX_PARAMS { return Err(format!("at most {MAX_PARAMS} params")); }
+    let history = header.history.map(|h| {
+        let source = match (h.input, h.output) {
+            (Some(name), None) if inputs.iter().any(|p| p.name == name) => HistorySource::Input(name),
+            (None, Some(name)) if outputs.iter().any(|p| p.name == name) => HistorySource::Output(name),
+            (Some(name), None) => return Err(format!("history input '{name}' does not exist")),
+            (None, Some(name)) => return Err(format!("history output '{name}' does not exist")),
+            _ => return Err("history needs exactly one of input or output".into()),
+        };
+        if !(1..=MAX_HISTORY).contains(&h.frames) { return Err(format!("history frames must be 1 to {MAX_HISTORY}")); }
+        Ok(History { source, frames: h.frames })
+    }).transpose()?;
+    Ok(ModuleDef { id: header.id, name: header.name, category, description: header.description, inputs, params, outputs,
+        history, settings: Vec::new(), body: Body::Shader(source.to_owned()), revision: 0 })
+}
+
+/// Parses the `//!` header of a shader module file.
+pub fn parse_shader(file_name: &str, source: &str) -> Result<ModuleDef, String> {
+    build(source).map_err(|e| format!("{file_name}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: &str = "//! id = \"blend\"
+//! name = \"Blend\"
+//! category = \"processor\"
+//! description = \"Mixes two inputs.\"
+//! history = { output = \"out\", frames = 2 }
+//! [[inputs]]
+//! name = \"a\"
+//! kind = \"rgb\"
+//! [[inputs]]
+//! name = \"b\"
+//! kind = \"mono\"
+//! default = 1
+//! [[params]]
+//! name = \"mix\"
+//! label = \"Mix\"
+//! min = 0
+//! max = 1
+//! default = 0.5
+//! cv = true
+//! [[params]]
+//! name = \"mode\"
+//! choices = [\"one\", \"two\"]
+//! [[outputs]]
+//! name = \"out\"
+//! kind = \"rgb\"
+fn module(uv: vec2f) -> Out { var o: Out; return o; }
+";
+
+    fn with(replace: &str, by: &str) -> Result<ModuleDef, String> {
+        assert!(VALID.contains(replace), "{replace}");
+        parse_shader("t.wgsl", &VALID.replacen(replace, by, 1))
+    }
+
+    fn rejects(replace: &str, by: &str, message: &str) {
+        let error = with(replace, by).expect_err(message);
+        assert!(error.starts_with("t.wgsl: "), "{error}");
+        assert!(error.contains(message), "{error} does not contain {message}");
+    }
+
+    #[test]
+    fn valid_header_parses() {
+        let def = parse_shader("t.wgsl", VALID).unwrap();
+        assert_eq!(def.id, "blend");
+        assert_eq!(def.category, Category::Processor);
+        assert_eq!(def.inputs[1], PortDef { name: "b".into(), kind: PortKind::Mono, default: 1.0 });
+        assert_eq!(def.params[1].max, 1.0);
+        assert!(def.params[1].integer);
+        assert_eq!(def.history, Some(History { source: HistorySource::Output("out".into()), frames: 2 }));
+        assert_eq!(def.input_jacks().collect::<Vec<_>>(), [("a", PortKind::Rgb), ("b", PortKind::Mono), ("mix", PortKind::Mono)]);
+        assert_eq!(def.slot_count(), 3);
+        assert_eq!(def.slot_name(2).as_deref(), Some("mix.amount"));
+        assert_eq!(def.slot_index("mix.amount"), Some(2));
+        assert_eq!(def.slot_spec(2).default, 1.0);
+        assert_eq!(def.default_values(), [0.5, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn rules_reject() {
+        rejects("name = \"a\"", "name = \"A\"", "invalid name 'A'");
+        rejects("name = \"a\"", "name = \"vb_a\"", "invalid name 'vb_a'");
+        rejects("name = \"a\"", "name = \"abcdefghijklmnopqrstuvwxy\"", "invalid name");
+        rejects("name = \"a\"", "name = \"mix\"", "duplicate input or param name 'mix'");
+        rejects("history = { output = \"out\", frames = 2 }", "history = { output = \"nope\", frames = 2 }",
+            "history output 'nope' does not exist");
+        rejects("history = { output = \"out\", frames = 2 }", "history = { input = \"out\", frames = 2 }",
+            "history input 'out' does not exist");
+        rejects("frames = 2", "frames = 31", "history frames must be 1 to 30");
+        rejects("frames = 2", "frames = 0", "history frames must be 1 to 30");
+        rejects("kind = \"rgb\"\n//! [[inputs]]", "kind = \"control\"\n//! [[inputs]]", "shader modules cannot use the control kind");
+        rejects("min = 0\n//! max = 1", "min = 1\n//! max = 1", "min must be less than max");
+        rejects("min = 0\n//! max = 1\n//! default = 0.5", "min = 0\n//! max = 1\n//! default = 0.5\n//! scale = \"log\"",
+            "a log scale needs min > 0");
+        rejects("default = 0.5", "default = 2", "default is out of range");
+        rejects("choices = [\"one\", \"two\"]", "choices = [\"one\", \"two\"]\n//! cv = true", "a choice param cannot have cv");
+        rejects("description", "colour = 1\n//! description", "unknown field");
+        let outputs = (0..5).map(|k| format!("//! [[outputs]]\n//! name = \"o{k}\"\n//! kind = \"mono\"\n")).collect::<String>();
+        rejects("//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n", &outputs, "a module needs 1 to 4 outputs");
+        rejects("//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n", "", "a module needs 1 to 4 outputs");
+        let inputs = (0..13).map(|k| format!("//! [[inputs]]\n//! name = \"i{k}\"\n//! kind = \"mono\"\n")).collect::<String>();
+        rejects("//! [[params]]", &format!("{inputs}//! [[params]]"), "at most 14 inputs and cv params");
+        let params = (0..31).map(|k| format!("//! [[params]]\n//! name = \"p{k}\"\n//! min = 0\n//! max = 1\n")).collect::<String>();
+        rejects("//! [[outputs]]", &format!("{params}//! [[outputs]]"), "at most 32 params");
+        rejects("//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n",
+            "//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n//! [[outputs]]\n//! name = \"out\"\n//! kind = \"mono\"\n",
+            "duplicate output name 'out'");
+    }
+}

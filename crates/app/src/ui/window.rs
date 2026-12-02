@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The main window: toolbar, module library, patch board, main preview, and
+//! the loops that feed it engine frames, MIDI and module file changes.
+
+use std::{cell::RefCell, mem, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant}};
+
+use gpui_kit::{
+    div, img, prelude::*, px, rgb, size, AnyElement, AnyWindowHandle, App, Bounds, Context, DisplayId, FocusHandle, ObjectFit,
+    SharedString,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+};
+use gpui_kit::component::{button::ButtonVariants, ActiveTheme, Selectable};
+use vbash_core::{def::{ModuleDef, Native}, patch::{Edit, ModuleId}};
+use vbash_engine::{FrameBundle, Format, Stats, MAIN_PREVIEW};
+
+use super::{
+    controls::{button, dim, sender, Choice, ChoiceOwner, Owner},
+    images::{convert, PreviewImages},
+    output_window::OutputWindow,
+    patch_view::{module_info, Devices, ModuleLibrary, PatchView},
+    CancelLearn, APP_ID,
+};
+use crate::{midi::Midi, session::{Command, Session}, watch::watch};
+
+const RESOLUTIONS: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (3840, 2160)];
+const RATES: [u32; 2] = [30, 60];
+
+pub(super) struct VbashWindow {
+    pub(super) session: Session,
+    images: PreviewImages,
+    patch_view: PatchView,
+    library: ModuleLibrary,
+    /// The module kind the info panel describes.
+    pointed: Rc<RefCell<Option<String>>>,
+    open_choice: Option<SharedString>,
+    focus: FocusHandle,
+    output: Option<(AnyWindowHandle, WeakEntity<OutputWindow>)>,
+    /// The display the output window goes fullscreen on; `None` opens a plain window.
+    output_display: Option<DisplayId>,
+    devices: Option<Devices>,
+    stats: Stats,
+    recording_since: Option<Instant>,
+    midi: Option<Midi>,
+    _watcher: Option<notify::RecommendedWatcher>,
+    title: String,
+    choosing: bool,
+}
+
+impl ChoiceOwner for VbashWindow {
+    fn open_choice(&mut self) -> &mut Option<SharedString> { &mut self.open_choice }
+}
+
+impl Owner for VbashWindow {
+    fn send(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if let Command::Edit(Edit::Add { kind, .. }) = &cmd {
+            if matches!(kind.native(), Some(Native::Camera | Native::Audio)) { self.devices = None; }
+        }
+        if let Err(error) = self.session.apply(cmd) { self.session.status = error; }
+        self.follow_up(window, cx);
+    }
+
+    fn pick_movie(&mut self, module: ModuleId, window: &mut Window, cx: &mut Context<Self>) {
+        if mem::replace(&mut self.choosing, true) { return; }
+        let dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open movie or image");
+        cx.spawn_in(window, async move |this, cx| {
+            let file = dialog.pick_file().await.map(|f| f.path().to_string_lossy().into_owned());
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.choosing = false;
+                if let Some(value) = file { this.send(Command::Edit(Edit::SetSetting { module, key: "path".into(), value }), window, cx); }
+            });
+        }).detach();
+    }
+}
+
+fn format_choice(format: Format) -> String { format!("{}×{}", format.width, format.height) }
+
+impl VbashWindow {
+    pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        // Dropping the engine finishes a running recording.
+        cx.on_app_quit(|this, _| {
+            this.session.engine.take();
+            async {}
+        }).detach();
+        let pointed: Rc<RefCell<Option<String>>> = Rc::default();
+        let patch_view = PatchView::new(pointed.clone());
+        let library = ModuleLibrary::new(pointed.clone());
+        let mut this = Self { session, images: PreviewImages::default(), patch_view, library, pointed, open_choice: None, focus,
+            output: None, output_display: None, devices: None, stats: Stats::default(), recording_since: None, midi: None,
+            _watcher: None, title: String::new(), choosing: false };
+        this.follow_up(window, cx);
+        this
+    }
+
+    /// Starts the engine frame, MIDI and module watcher loops.
+    pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(engine) = &self.session.engine {
+            let frames = engine.frames();
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(bundle) = frames.recv().await {
+                    if this.update_in(cx, |this, window, cx| this.on_bundle(bundle, window, cx)).is_err() { break; }
+                }
+            }).detach();
+        }
+        let (midi, ccs) = Midi::start();
+        self.midi = Some(midi);
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok((channel, cc, value)) = ccs.recv().await {
+                let sent = this.update_in(cx, |this, window, cx| this.send(Command::Midi { channel, cc, value }, window, cx));
+                if sent.is_err() { break; }
+            }
+        }).detach();
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            if this.update(cx, |this, _| { if let Some(midi) = &mut this.midi { midi.rescan(); } }).is_err() { break; }
+        }).detach();
+        if let Some((watcher, changes)) = watch(&self.session.modules_dir) {
+            self._watcher = Some(watcher);
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(first) = changes.recv().await {
+                    cx.background_executor().timer(Duration::from_millis(250)).await;
+                    let mut paths = vec![first];
+                    while let Ok(path) = changes.try_recv() { paths.push(path); }
+                    paths.sort();
+                    paths.dedup();
+                    if this.update_in(cx, |this, window, cx| this.send(Command::ModulesChanged(paths), window, cx)).is_err() { break; }
+                }
+            }).detach();
+        }
+    }
+
+    fn on_bundle(&mut self, bundle: FrameBundle, window: &mut Window, cx: &mut Context<Self>) {
+        let FrameBundle { main, main_preview, previews, stats, events } = bundle;
+        let patch = &self.session.patch;
+        self.images.update(previews, main_preview, |id| patch.module(id).is_some());
+        if let (Some(main), Some((_, view))) = (main, &self.output) {
+            let image = convert(main);
+            let _ = view.update(cx, |output, cx| output.show(image, cx));
+        }
+        self.stats = stats;
+        for event in events { self.session.engine_event(event); }
+        self.follow_up(window, cx);
+    }
+
+    fn follow_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.session.title();
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+        match (self.session.recording, self.recording_since) {
+            (true, None) => self.recording_since = Some(Instant::now()),
+            (false, Some(_)) => self.recording_since = None,
+            _ => (),
+        }
+        match (self.session.output_open, &self.output) {
+            (true, None) => self.open_output(cx),
+            (false, Some(_)) => self.close_output(cx),
+            _ => (),
+        }
+        cx.notify();
+    }
+
+    fn open_output(&mut self, cx: &mut Context<Self>) {
+        let main = cx.entity().downgrade();
+        let display = self.output_display.and_then(|id| cx.find_display(id));
+        // The new window renders at once, so open it after this update.
+        App::defer(cx, move |cx| {
+            let titlebar = Some(TitlebarOptions { title: Some("vbash output".into()), ..Default::default() });
+            let options = match display {
+                Some(display) => WindowOptions { titlebar, display_id: Some(display.id()),
+                    window_bounds: Some(WindowBounds::Fullscreen(display.bounds())), app_id: Some(APP_ID.into()), ..Default::default() },
+                None => WindowOptions { titlebar,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(960.), px(540.)), cx))),
+                    app_id: Some(APP_ID.into()), ..Default::default() },
+            };
+            let closing = main.clone();
+            let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+                window.on_window_should_close(cx, move |_, cx| {
+                    let _ = closing.update(cx, |this, cx| this.output_closed(cx));
+                    true
+                });
+                cx.new(|cx| OutputWindow::new(window, cx))
+            });
+            let _ = main.update(cx, |this, cx| {
+                match opened {
+                    Ok((handle, view)) => this.output = Some((handle, view.downgrade())),
+                    Err(error) => {
+                        this.session.status = format!("Cannot open the output window: {error}");
+                        if this.session.output_open { let _ = this.session.apply(Command::ToggleOutput); }
+                    }
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    fn close_output(&mut self, cx: &mut Context<Self>) {
+        if let Some((handle, _)) = self.output.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    /// The user closed the output window.
+    fn output_closed(&mut self, cx: &mut Context<Self>) {
+        self.output = None;
+        if self.session.output_open { let _ = self.session.apply(Command::ToggleOutput); }
+        cx.notify();
+    }
+
+    fn reopen_output(&mut self, display: Option<DisplayId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.output_display = display;
+        if self.session.output_open {
+            self.close_output(cx);
+            self.follow_up(window, cx);
+        } else {
+            self.send(Command::ToggleOutput, window, cx);
+        }
+    }
+
+    fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if mem::replace(&mut self.choosing, true) { return; }
+        let dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open patch").add_filter("vbash patch", &["vbash"]);
+        cx.spawn_in(window, async move |this, cx| {
+            let file = dialog.pick_file().await.map(|f| f.path().to_path_buf());
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.choosing = false;
+                if let Some(path) = file { this.send(Command::Open(path), window, cx); }
+            });
+        }).detach();
+    }
+
+    fn save_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if mem::replace(&mut self.choosing, true) { return; }
+        let name = self.session.path.as_deref().and_then(|p| p.file_name()).map_or("Untitled.vbash".into(), |n| n.to_string_lossy().into_owned());
+        let dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Save patch").add_filter("vbash patch", &["vbash"])
+            .set_file_name(name);
+        cx.spawn_in(window, async move |this, cx| {
+            let file: Option<PathBuf> = dialog.save_file().await.map(|f| f.path().to_path_buf());
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.choosing = false;
+                if let Some(path) = file { this.send(Command::SaveAs(path), window, cx); }
+            });
+        }).detach();
+    }
+
+    fn toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let session = &self.session;
+        let format = session.format;
+        let resolutions = RESOLUTIONS.iter().map(|&(w, h)| SharedString::from(format!("{w}×{h}"))).collect();
+        let resolution = Choice::new("resolution", format_choice(format), resolutions)
+            .render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| {
+                let (width, height) = RESOLUTIONS[k];
+                let format = Format { width, height, ..this.session.format };
+                this.send(Command::SetFormat(format), window, cx);
+            });
+        let rates = RATES.iter().map(|r| SharedString::from(format!("{r} fps"))).collect();
+        let rate = Choice::new("fps", format!("{} fps", format.fps), rates).render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| {
+            let format = Format { fps: RATES[k], ..this.session.format };
+            this.send(Command::SetFormat(format), window, cx);
+        });
+        let displays = cx.displays();
+        let mut targets = vec![SharedString::from("Window")];
+        targets.extend(displays.iter().enumerate().map(|(k, d)| {
+            let bounds = d.bounds();
+            SharedString::from(format!("Display {} ({}×{})", k + 1, f32::from(bounds.size.width), f32::from(bounds.size.height)))
+        }));
+        let ids: Vec<DisplayId> = displays.iter().map(|d| d.id()).collect();
+        let current = self.output_display.and_then(|id| ids.iter().position(|d| *d == id)).map_or(0, |k| k + 1);
+        let target = Choice::new("output-display", targets[current].clone(), targets)
+            .render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| {
+                this.reopen_output(k.checked_sub(1).map(|k| ids[k]), window, cx);
+            });
+        let recording = session.recording;
+        let elapsed = self.recording_since.map_or(0, |t| t.elapsed().as_secs());
+        let record_label = if recording { format!("● {:02}:{:02}", elapsed / 60, elapsed % 60) } else { "Record".into() };
+        let mut record = button("record", record_label).selected(recording).on_click(sender(cx, || Command::ToggleRecording));
+        if recording { record = record.danger(); }
+        let learning = session.learning;
+        let learn_text = session.learn.and_then(|(module, slot)| {
+            let module = session.patch.module(module)?;
+            let (param, amount) = module.def.slot_param(usize::from(slot))?;
+            Some(format!("Learning {}.{}{} — move a control", module.def.name, param.label, if amount { " amount" } else { "" }))
+        });
+        let stats = format!("{:.0} fps · {:.1} ms", self.stats.fps, self.stats.frame_ms);
+        div().flex().flex_wrap().items_center().gap_2()
+            .child(button("file-new", "New").on_click(sender(cx, || Command::New)))
+            .child(button("file-open", "Open…").on_click(cx.listener(|this: &mut Self, _, window, cx| this.open_dialog(window, cx))))
+            .child(button("file-save", "Save").on_click(cx.listener(|this: &mut Self, _, window, cx| {
+                if this.session.path.is_some() { this.send(Command::Save, window, cx) } else { this.save_dialog(window, cx) }
+            })))
+            .child(button("file-save-as", "Save As…").on_click(cx.listener(|this: &mut Self, _, window, cx| this.save_dialog(window, cx))))
+            .child(div().w(px(12.)))
+            .child(resolution)
+            .child(rate)
+            .child(div().w(px(12.)))
+            .child(button("output-toggle", "Output").selected(session.output_open).on_click(sender(cx, || Command::ToggleOutput)))
+            .child(target)
+            .child(record)
+            .child(button("midi-learn", "MIDI Learn").selected(learning).on_click(sender(cx, move || Command::LearnMode(!learning))))
+            .children(learn_text.map(|text| div().flex().items_center().gap_2().child(div().text_sm().text_color(cx.theme().ring).child(text))
+                .child(button("learn-clear", "Clear").ghost().on_click(sender(cx, || Command::ClearBinding)))))
+            .child(div().flex_1())
+            .child(div().id("status").flex().gap_2().text_sm()
+                .child(div().text_color(cx.theme().muted_foreground).child(stats))
+                .child(div().max_w(px(520.)).truncate().child(session.status.clone())))
+            .into_any_element()
+    }
+
+    fn info_def(&self) -> Option<Arc<ModuleDef>> {
+        let kind = self.pointed.borrow().clone()?;
+        self.session.registry.get(&kind).or_else(|| self.session.patch.modules.iter().find(|m| m.kind == kind).map(|m| m.def.clone()))
+    }
+
+    fn devices(&mut self) -> &Devices {
+        let needed = self.session.patch.modules.iter().any(|m| matches!(m.def.native(), Some(Native::Camera | Native::Audio)));
+        if self.devices.is_none() && needed {
+            self.devices = Some(Devices { cameras: vbash_engine::list_cameras(), audio: vbash_engine::list_audio_inputs() });
+        }
+        self.devices.get_or_insert_with(Devices::default)
+    }
+}
+
+impl Render for VbashWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.images.drop_retired(window);
+        self.devices();
+        let toolbar = self.toolbar(cx);
+        let library = self.library.render(&self.session, cx);
+        let Self { session, images, patch_view, open_choice, devices, .. } = self;
+        let board = patch_view.render(session, images, open_choice, devices.as_ref().expect("filled above"), window, cx);
+        let main = images.main_preview();
+        let info = module_info(self.info_def(), cx);
+        let theme = cx.theme();
+        div().id("vbash-window").track_focus(&self.focus).key_context("VbashWindow")
+            .on_action(cx.listener(|this: &mut Self, _: &CancelLearn, window, cx| this.send(Command::LearnMode(false), window, cx)))
+            .size_full().flex().flex_col().gap_2().p_3()
+            .bg(theme.background).text_color(theme.foreground)
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().flex().gap_3()
+                .child(div().id("library").w(px(220.)).flex_none().overflow_y_scroll().child(library))
+                .child(div().flex_1().min_w_0().min_h_0().flex().child(board))
+                .child(div().w(px(MAIN_PREVIEW[0] as f32)).flex_none().flex().flex_col().gap_2()
+                    .child(div().id("main-preview").w(px(MAIN_PREVIEW[0] as f32)).h(px(MAIN_PREVIEW[1] as f32)).bg(rgb(0x000000))
+                        .children(main.map(|image| img(image).size_full().object_fit(ObjectFit::Contain))))
+                    .child(dim(if self.session.engine.is_some() { "Main output" } else { "No engine" }, cx))
+                    .child(info)))
+    }
+}

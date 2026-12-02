@@ -1,0 +1,638 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The engine thread: module instances, the frame loop, history rings,
+//! feedback copies, the main image, previews, readback and recording.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use vbash_core::{
+    def::{HistorySource, ModuleDef, Native, PortKind},
+    graph,
+    patch::{ModuleId, Patch},
+};
+
+use crate::{
+    block_on,
+    gpu::{begin_pass, clear, next_serial, render_pipeline, sampler_entry, texture_entry, Fit, Gpu, OutputTex, Target, FIELD},
+    natives::{self, audio::{AudioInput, NO_DEVICE}, ControlModule, FrameTime, SourceModule},
+    readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
+    record::Recorder,
+    shader::{self, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, UNIFORM_SLOTS},
+    EngineEvent, EngineMsg, Format, FrameBundle, PortKey, Stats,
+};
+
+const MAIN: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+const MAX_TILES: usize = (ATLAS[0] / TILE[0] * (ATLAS[1] / TILE[1])) as usize;
+
+/// A ring of past frames: a layer array, written one layer per frame.
+struct Ring {
+    texture: wgpu::Texture,
+    layers: Vec<wgpu::TextureView>,
+    array: wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    head: u32,
+    serial: u64,
+}
+
+impl Ring {
+    fn new(device: &wgpu::Device, size: [u32; 2], frames: u32) -> Self {
+        // Long rings store 8 bits a channel to save memory.
+        let format = if frames == 1 { FIELD } else { wgpu::TextureFormat::Rgba8Unorm };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("history"),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: frames },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let layers = (0..frames).map(|layer| texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2), base_array_layer: layer, array_layer_count: Some(1), ..Default::default()
+        })).collect();
+        let array = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default()
+        });
+        let serial = next_serial();
+        Self { texture, layers, array, format, head: 0, serial }
+    }
+
+    fn frames(&self) -> u32 { self.texture.depth_or_array_layers() }
+
+    fn clear_all(&self, encoder: &mut wgpu::CommandEncoder) {
+        for layer in &self.layers { clear(encoder, layer, 0.0); }
+    }
+}
+
+struct ShaderInst {
+    pipeline: Option<wgpu::RenderPipeline>,
+    textures: wgpu::BindGroupLayout,
+    uniforms: wgpu::Buffer,
+    group0: wgpu::BindGroup,
+    outputs: Vec<OutputTex>,
+    history: Option<Ring>,
+    cache: Option<(Vec<u64>, wgpu::BindGroup)>,
+}
+
+impl ShaderInst {
+    fn new(gpu: &Gpu, def: &ModuleDef, size: [u32; 2], encoder: &mut wgpu::CommandEncoder) -> (Self, Result<(), String>) {
+        let device = &gpu.device;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&def.id), source: wgpu::ShaderSource::Wgsl(shader::generate(def).into()),
+        });
+        let globals = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vb globals"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                sampler_entry(1),
+            ],
+        });
+        let mut entries: Vec<_> = (0..def.input_jack_count() as u32).map(|j| texture_entry(j, wgpu::TextureViewDimension::D2)).collect();
+        if def.history.is_some() { entries.push(texture_entry(HISTORY_BINDING, wgpu::TextureViewDimension::D2Array)); }
+        let textures = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("vb textures"), entries: &entries });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(&def.id), bind_group_layouts: &[Some(&globals), Some(&textures)], immediate_size: 0,
+        });
+        let formats = vec![FIELD; def.outputs.len()];
+        let pipeline = render_pipeline(device, &layout, &module, ("vb_vs", "vb_fs"), &formats, &def.id);
+        let result = match block_on(scope.pop()) {
+            Some(error) => Err(error.to_string()),
+            None => Ok(()),
+        };
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vb uniforms"), size: (UNIFORM_SLOTS * 16) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vb globals"),
+            layout: &globals,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&gpu.sampler) },
+            ],
+        });
+        let mut inst = Self { pipeline: result.is_ok().then_some(pipeline), textures, uniforms, group0, outputs: Vec::new(),
+            history: None, cache: None };
+        inst.resize(gpu, def, size, encoder);
+        (inst, result)
+    }
+
+    fn resize(&mut self, gpu: &Gpu, def: &ModuleDef, size: [u32; 2], encoder: &mut wgpu::CommandEncoder) {
+        self.outputs = def.outputs.iter().map(|_| OutputTex::field(&gpu.device, size)).collect();
+        for out in &self.outputs { clear(encoder, &out.view, 0.0); }
+        self.history = def.history.as_ref().map(|h| Ring::new(&gpu.device, size, h.frames));
+        if let Some(ring) = &self.history { ring.clear_all(encoder); }
+        self.cache = None;
+    }
+}
+
+enum Instance {
+    Shader(ShaderInst),
+    Control { module: Box<dyn ControlModule>, outputs: Vec<f32> },
+    Source { module: Box<dyn SourceModule>, out: OutputTex },
+    Output,
+}
+
+struct Slot {
+    kind: String,
+    revision: u64,
+    settings: BTreeMap<String, String>,
+    instance: Instance,
+    /// The error last reported, so each distinct message goes out once.
+    error: Option<String>,
+}
+
+impl Slot {
+    fn texture(&self, output: u8) -> Option<&OutputTex> {
+        match &self.instance {
+            Instance::Shader(s) => s.outputs.get(usize::from(output)),
+            Instance::Source { out, .. } if output == 0 => Some(out),
+            _ => None,
+        }
+    }
+
+    fn control(&self, output: u8) -> Option<f32> {
+        match &self.instance {
+            Instance::Control { outputs, .. } => outputs.get(usize::from(output)).copied(),
+            _ => None,
+        }
+    }
+
+    fn report(&mut self, id: ModuleId, result: Result<(), String>, events: &mut Vec<EngineEvent>) {
+        match result {
+            Err(message) if self.error.as_ref() != Some(&message) => {
+                self.error = Some(message.clone());
+                events.push(EngineEvent::ModuleError { module: id, message });
+            }
+            Ok(()) if self.error.take().is_some() => events.push(EngineEvent::ModuleOk { module: id }),
+            _ => (),
+        }
+    }
+}
+
+/// Where an input jack reads from.
+#[derive(Clone, Copy)]
+enum Feed {
+    Texture { from: PortKey, back: bool },
+    Control(PortKey),
+}
+
+pub struct Renderer {
+    gpu: Gpu,
+    format: Format,
+    patch: Patch,
+    order: Vec<ModuleId>,
+    feeds: HashMap<PortKey, Feed>,
+    slots: HashMap<ModuleId, Slot>,
+    /// Last frame's copies of back-edge outputs.
+    prev: HashMap<PortKey, OutputTex>,
+    /// 1×1 swatches of control outputs, for previews.
+    swatches: HashMap<PortKey, OutputTex>,
+    audio: Option<Result<AudioInput, String>>,
+    main: OutputTex,
+    atlas: OutputTex,
+    main_preview: OutputTex,
+    readback: [ReadbackSet; 2],
+    full_readback: bool,
+    recorder: Option<Recorder>,
+    events: Arc<Mutex<Vec<EngineEvent>>>,
+    frame: u64,
+    start: Instant,
+    last: Instant,
+    frame_times: Vec<Instant>,
+    frame_ms: f32,
+}
+
+fn main_texture(device: &wgpu::Device, size: [u32; 2]) -> OutputTex {
+    OutputTex::new(device, size, MAIN, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC, "main")
+}
+
+impl Renderer {
+    pub fn new(gpu: Gpu, format: Format) -> Self {
+        let size = [format.width, format.height];
+        let main = main_texture(&gpu.device, size);
+        let atlas = main_texture(&gpu.device, ATLAS);
+        let main_preview = main_texture(&gpu.device, MAIN_PREVIEW);
+        let readback = [ReadbackSet::new(&gpu.device), ReadbackSet::new(&gpu.device)];
+        let now = Instant::now();
+        Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
+            prev: HashMap::new(), swatches: HashMap::new(), audio: None, main, atlas, main_preview, readback,
+            full_readback: false, recorder: None, events: Arc::default(), frame: 0, start: now, last: now,
+            frame_times: Vec::new(), frame_ms: 0.0 }
+    }
+
+    fn size(&self) -> [u32; 2] { [self.format.width, self.format.height] }
+
+    fn push_event(&self, event: EngineEvent) {
+        if let Ok(mut events) = self.events.lock() { events.push(event); }
+    }
+
+    /// Runs until `Shutdown` or until the messages end.
+    pub fn run(mut self, messages: mpsc::Receiver<EngineMsg>, frames: async_channel::Sender<FrameBundle>) {
+        let mut deadline = Instant::now();
+        loop {
+            loop {
+                match messages.try_recv() {
+                    Ok(EngineMsg::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return self.shutdown(),
+                    Ok(message) => self.handle(message),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            let started = Instant::now();
+            self.render_frame(&frames);
+            self.frame_ms = started.elapsed().as_secs_f32() * 1000.0;
+            let period = Duration::from_secs_f64(1.0 / f64::from(self.format.fps.max(1)));
+            deadline += period;
+            let now = Instant::now();
+            if now > deadline + period {
+                deadline = now;
+            } else if deadline > now {
+                std::thread::sleep(deadline - now);
+            }
+        }
+    }
+
+    fn shutdown(mut self) {
+        if let Some(recorder) = self.recorder.take() { recorder.finish(); }
+    }
+
+    fn handle(&mut self, message: EngineMsg) {
+        match message {
+            EngineMsg::Load(patch) => self.load(Arc::unwrap_or_clone(patch)),
+            EngineMsg::SetParam { module, slot, value } => {
+                if let Some(m) = self.patch.modules.iter_mut().find(|m| m.id == module) {
+                    if let Some(v) = m.values.get_mut(usize::from(slot)) { *v = value; }
+                }
+            }
+            EngineMsg::SetFormat(format) => self.set_format(format),
+            EngineMsg::FullReadback(on) => self.full_readback = on,
+            EngineMsg::StartRecording(path) => self.start_recording(path),
+            EngineMsg::StopRecording => {
+                if let Some(recorder) = self.recorder.take() { recorder.stop(self.events.clone()); }
+            }
+            EngineMsg::Shutdown => (),
+        }
+    }
+
+    fn start_recording(&mut self, path: std::path::PathBuf) {
+        if let Some(old) = self.recorder.take() { old.stop(self.events.clone()); }
+        match Recorder::start(&path, self.format) {
+            Ok(recorder) => {
+                self.recorder = Some(recorder);
+                self.push_event(EngineEvent::Recording { path });
+            }
+            Err(error) => self.push_event(EngineEvent::RecordingStopped { path, error: Some(error) }),
+        }
+    }
+
+    fn set_format(&mut self, format: Format) {
+        let resized = [format.width, format.height] != self.size();
+        self.format = format;
+        if resized {
+            let size = self.size();
+            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+            for m in &self.patch.modules {
+                let Some(slot) = self.slots.get_mut(&m.id) else { continue };
+                match &mut slot.instance {
+                    Instance::Shader(s) => s.resize(&self.gpu, &m.def, size, &mut encoder),
+                    Instance::Source { out, .. } => {
+                        *out = OutputTex::field(&self.gpu.device, size);
+                        clear(&mut encoder, &out.view, 0.0);
+                    }
+                    _ => (),
+                }
+            }
+            for prev in self.prev.values_mut() {
+                *prev = OutputTex::field(&self.gpu.device, size);
+                clear(&mut encoder, &prev.view, 0.0);
+            }
+            self.main = main_texture(&self.gpu.device, size);
+            self.gpu.queue.submit([encoder.finish()]);
+        }
+        if let Some(recorder) = self.recorder.take() {
+            let path = recorder.path.with_file_name(format!("{}-{}x{}.mp4",
+                recorder.path.file_stem().and_then(|s| s.to_str()).unwrap_or("vbash"), format.width, format.height));
+            recorder.stop(self.events.clone());
+            self.start_recording(path);
+        }
+    }
+
+    fn load(&mut self, patch: Patch) {
+        let size = self.size();
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let mut events = Vec::new();
+        self.slots.retain(|id, _| patch.module(*id).is_some());
+        for m in &patch.modules {
+            let keep = self.slots.get(&m.id)
+                .is_some_and(|s| s.kind == m.kind && s.revision == m.def.revision && s.settings == m.settings);
+            if keep { continue; }
+            let (instance, result) = match m.def.native() {
+                None => {
+                    let (inst, result) = ShaderInst::new(&self.gpu, &m.def, size, &mut encoder);
+                    (Instance::Shader(inst), result)
+                }
+                Some(Native::Output) => (Instance::Output, Ok(())),
+                Some(native @ (Native::Lfo | Native::Audio)) => {
+                    let module = natives::control(native).expect("a control native");
+                    (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, Ok(()))
+                }
+                Some(native @ (Native::Camera | Native::Movie)) => {
+                    let module = natives::source(native, &m.settings).expect("a source native");
+                    let out = OutputTex::field(&self.gpu.device, size);
+                    clear(&mut encoder, &out.view, 0.0);
+                    (Instance::Source { module, out }, Ok(()))
+                }
+            };
+            let mut slot = Slot { kind: m.kind.clone(), revision: m.def.revision, settings: m.settings.clone(), instance,
+                // A placeholder error, so a good instance reports `ModuleOk` and clears stale errors.
+                error: Some(String::new()) };
+            slot.report(m.id, result, &mut events);
+            self.slots.insert(m.id, slot);
+        }
+        let plan = graph::plan(&patch);
+        self.feeds = patch.cables.iter().enumerate().map(|(k, c)| {
+            let feed = match patch.output_kind(c.from) {
+                Some(PortKind::Control) => Feed::Control(c.from),
+                _ => Feed::Texture { from: c.from, back: plan.back_edges.contains(&k) },
+            };
+            (c.to, feed)
+        }).collect();
+        let back_sources: Vec<PortKey> = self.feeds.values().filter_map(|f| match *f {
+            Feed::Texture { from, back: true } => Some(from),
+            _ => None,
+        }).collect();
+        self.prev.retain(|key, _| back_sources.contains(key));
+        for key in back_sources {
+            self.prev.entry(key).or_insert_with(|| {
+                let tex = OutputTex::field(&self.gpu.device, size);
+                clear(&mut encoder, &tex.view, 0.0);
+                tex
+            });
+        }
+        self.order = plan.order;
+        let audio_device = patch.modules.iter().find(|m| m.def.native() == Some(Native::Audio))
+            .map(|m| m.settings.get("device").cloned().unwrap_or_default());
+        match audio_device {
+            None => self.audio = None,
+            Some(device) => {
+                let current = match &self.audio { Some(Ok(input)) => Some(&input.device), _ => None };
+                if current != Some(&device) { self.audio = Some(AudioInput::open(&device)); }
+            }
+        }
+        self.patch = patch;
+        self.gpu.queue.submit([encoder.finish()]);
+        if let Ok(mut queue) = self.events.lock() { queue.extend(events); }
+    }
+
+    /// The view an input jack samples, or how it reads otherwise.
+    fn jack(&self, input: PortKey, default: f32) -> (f32, f32, Option<(wgpu::TextureView, u64)>) {
+        match self.feeds.get(&input) {
+            Some(Feed::Control(from)) => (2.0, self.control(*from), None),
+            Some(Feed::Texture { from, back }) => {
+                let tex = if *back { self.prev.get(from) } else { self.slots.get(&from.0).and_then(|s| s.texture(from.1)) };
+                match tex {
+                    Some(tex) => (1.0, 0.0, Some((tex.view.clone(), tex.serial))),
+                    None => (0.0, 0.0, None),
+                }
+            }
+            None => (0.0, default, None),
+        }
+    }
+
+    fn control(&self, from: PortKey) -> f32 {
+        self.slots.get(&from.0).and_then(|s| s.control(from.1)).unwrap_or(0.0)
+    }
+
+    fn render_frame(&mut self, frames: &async_channel::Sender<FrameBundle>) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
+        self.last = now;
+        let time = now.duration_since(self.start).as_secs_f64();
+        let size = self.size();
+        self.gpu.blitter.begin_frame();
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let mut events = Vec::new();
+        let audio = match &mut self.audio {
+            Some(Ok(input)) => Some(input.analyze()),
+            _ => None,
+        };
+        let audio_error = matches!(self.audio, Some(Err(_)));
+        let frame_time = FrameTime { dt, time, audio };
+        for k in 0..self.order.len() {
+            let id = self.order[k];
+            let Some(module) = self.patch.module(id) else { continue };
+            let def = module.def.clone();
+            let values = module.values.clone();
+            let Some(kind) = self.slots.get(&id).map(|s| match s.instance {
+                Instance::Shader(_) => 0, Instance::Control { .. } => 1, Instance::Source { .. } => 2, Instance::Output => 3,
+            }) else { continue };
+            match kind {
+                0 => self.run_shader(id, &def, &values, time, size, &mut encoder),
+                1 => {
+                    let inputs: Vec<Option<f32>> = (0..def.input_jack_count())
+                        .map(|j| match self.feeds.get(&(id, j as u8)) { Some(Feed::Control(from)) => Some(self.control(*from)), _ => None })
+                        .collect();
+                    let slot = self.slots.get_mut(&id).expect("slot exists");
+                    if let Instance::Control { module, outputs } = &mut slot.instance { module.process(&frame_time, &values, &inputs, outputs); }
+                    if def.native() == Some(Native::Audio) {
+                        slot.report(id, if audio_error { Err(NO_DEVICE.into()) } else { Ok(()) }, &mut events);
+                    }
+                }
+                2 => {
+                    let slot = self.slots.get_mut(&id).expect("slot exists");
+                    if let Instance::Source { module, out } = &mut slot.instance {
+                        let result = module.prepare(&self.gpu, &mut encoder, &values, out);
+                        if result.is_err() { clear(&mut encoder, &out.view, 0.0); }
+                        slot.report(id, result, &mut events);
+                    }
+                }
+                _ => (),
+            }
+        }
+        self.write_history(&mut encoder);
+        for (key, prev) in &self.prev {
+            if let Some(src) = self.slots.get(&key.0).and_then(|s| s.texture(key.1)) {
+                encoder.copy_texture_to_texture(src.texture.as_image_copy(), prev.texture.as_image_copy(), prev.texture.size());
+            }
+        }
+        self.draw_main(&mut encoder);
+        let previews = self.frame % 2 == 0;
+        let tiles = if previews { self.draw_previews(&mut encoder) } else { Vec::new() };
+        let set = (self.frame % 2) as usize;
+        let full = self.full_readback || self.recorder.is_some();
+        let copied = !self.readback[set].busy() && (previews || full);
+        if copied {
+            let request = Request {
+                frame: self.frame,
+                atlas: previews.then_some((&self.atlas.texture, tiles)),
+                preview: previews.then_some(&self.main_preview.texture),
+                main: full.then_some((&self.main.texture, size)),
+            };
+            self.readback[set].copy(&self.gpu.device, &mut encoder, request);
+        }
+        self.gpu.queue.submit([encoder.finish()]);
+        if copied { self.readback[set].map(); }
+        let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+        if let Ok(mut queue) = self.events.lock() { queue.extend(events); }
+        self.frame_times.push(now);
+        self.frame_times.retain(|t| now.duration_since(*t) < Duration::from_secs(1));
+        self.frame += 1;
+        self.collect(frames);
+    }
+
+    fn run_shader(&mut self, id: ModuleId, def: &ModuleDef, values: &[f32], time: f64, size: [u32; 2], encoder: &mut wgpu::CommandEncoder) {
+        let mut u = [[0.0f32; 4]; UNIFORM_SLOTS];
+        let (w, h) = (size[0] as f32, size[1] as f32);
+        u[0] = [w, h, (time % 3600.0) as f32, w / h];
+        let mut views = Vec::new();
+        for j in 0..def.input_jack_count() {
+            let default = def.inputs.get(j).map_or(0.0, |p| p.default);
+            let (mode, constant, view) = self.jack((id, j as u8), default);
+            u[JACK_SLOT + j] = [mode, constant, default, 0.0];
+            views.push(view.unwrap_or_else(|| (self.gpu.dummy.view.clone(), self.gpu.dummy.serial)));
+        }
+        for (i, p) in def.params.iter().enumerate() {
+            let amount = def.amount_slot(i).map_or(0.0, |s| values[s]);
+            u[PARAM_SLOT + i] = [values[i], amount, p.min, p.max];
+        }
+        let gpu = &self.gpu;
+        let Some(Slot { instance: Instance::Shader(inst), .. }) = self.slots.get_mut(&id) else { return };
+        if let Some(ring) = &inst.history { u[1] = [self.frame as f32, ring.head as f32, ring.frames() as f32, 0.0]; }
+        else { u[1] = [self.frame as f32, 0.0, 0.0, 0.0]; }
+        gpu.queue.write_buffer(&inst.uniforms, 0, bytemuck::cast_slice(&u));
+        let mut key: Vec<u64> = views.iter().map(|(_, serial)| *serial).collect();
+        if let Some(ring) = &inst.history { key.push(ring.serial); }
+        if inst.cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            let mut entries: Vec<_> = views.iter().enumerate().map(|(j, (view, _))| wgpu::BindGroupEntry {
+                binding: j as u32, resource: wgpu::BindingResource::TextureView(view),
+            }).collect();
+            if let Some(ring) = &inst.history {
+                entries.push(wgpu::BindGroupEntry { binding: HISTORY_BINDING, resource: wgpu::BindingResource::TextureView(&ring.array) });
+            }
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("vb textures"), layout: &inst.textures, entries: &entries });
+            inst.cache = Some((key, group));
+        }
+        let targets: Vec<&wgpu::TextureView> = inst.outputs.iter().map(|o| &o.view).collect();
+        let mut pass = begin_pass(encoder, &targets, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+        if let (Some(pipeline), Some((_, group))) = (&inst.pipeline, &inst.cache) {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &inst.group0, &[]);
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
+    /// Records this frame into every history ring.
+    fn write_history(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let mut writes = Vec::new();
+        for m in &self.patch.modules {
+            let Some((source, index, _)) = shader::history_source(&m.def) else { continue };
+            let Some(Slot { instance: Instance::Shader(inst), .. }) = self.slots.get(&m.id) else { continue };
+            let what = match source {
+                HistorySource::Output(_) => inst.outputs.get(index).map(|o| (1.0, 0.0, Some((o.view.clone(), o.size)))),
+                HistorySource::Input(_) => {
+                    let default = m.def.inputs.get(index).map_or(0.0, |p| p.default);
+                    let (mode, constant, view) = self.jack((m.id, index as u8), default);
+                    let size = self.size();
+                    Some((mode, constant, view.map(|(v, _)| (v, size))))
+                }
+            };
+            if let Some(what) = what { writes.push((m.id, what)); }
+        }
+        let gpu = &self.gpu;
+        for (id, (_, constant, view)) in writes {
+            let Some(Slot { instance: Instance::Shader(inst), .. }) = self.slots.get_mut(&id) else { continue };
+            let Some(ring) = &mut inst.history else { continue };
+            let layer = &ring.layers[ring.head as usize];
+            match view {
+                Some((view, size)) => {
+                    let target = Target { view: layer, format: ring.format, size: [ring.texture.width(), ring.texture.height()] };
+                    gpu.blitter.blit(encoder, &view, size, target, None, Fit::Stretch);
+                }
+                None => clear(encoder, layer, constant),
+            }
+            ring.head = (ring.head + 1) % ring.frames();
+        }
+    }
+
+    fn draw_main(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let output = self.patch.modules.iter().find(|m| m.def.native() == Some(Native::Output)).map(|m| m.id);
+        let (mode, constant, view) = output.map_or((0.0, 0.0, None), |id| self.jack((id, 0), 0.0));
+        match view {
+            Some((view, _)) if mode == 1.0 => self.gpu.blitter.blit(encoder, &view, self.size(), self.main.target(), None, Fit::Stretch),
+            _ => clear(encoder, &self.main.view, if mode == 2.0 { constant } else { 0.0 }),
+        }
+        self.gpu.blitter.blit(encoder, &self.main.view, self.main.size, self.main_preview.target(), None, Fit::Contain);
+    }
+
+    /// Draws every module output into the atlas, in plan order.
+    fn draw_previews(&mut self, encoder: &mut wgpu::CommandEncoder) -> Vec<PortKey> {
+        let mut tiles = Vec::new();
+        let atlas = self.atlas.target();
+        for id in &self.order {
+            let (Some(module), Some(slot)) = (self.patch.module(*id), self.slots.get(id)) else { continue };
+            for k in 0..module.def.outputs.len() as u8 {
+                if tiles.len() >= MAX_TILES { return tiles; }
+                let key = (*id, k);
+                let rect = Some(tile_rect(tiles.len()));
+                if let Some(tex) = slot.texture(k) {
+                    self.gpu.blitter.blit(encoder, &tex.view, tex.size, atlas, rect, Fit::Contain);
+                } else if let Some(value) = slot.control(k) {
+                    let swatch = self.swatches.entry(key).or_insert_with(|| OutputTex::upload(&self.gpu.device, [1, 1]));
+                    let byte = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    swatch.write_rgba(&self.gpu.queue, &[byte, byte, byte, 255], 4);
+                    self.gpu.blitter.blit(encoder, &swatch.view, [1, 1], atlas, rect, Fit::Stretch);
+                } else {
+                    continue;
+                }
+                tiles.push(key);
+            }
+        }
+        self.swatches.retain(|key, _| tiles.contains(key));
+        tiles
+    }
+
+    /// Sends the bundles of every finished readback, oldest first.
+    fn collect(&mut self, frames: &async_channel::Sender<FrameBundle>) {
+        let mut order = [0usize, 1];
+        order.sort_by_key(|&s| self.readback[s].copied_frame().unwrap_or(u64::MAX));
+        for set in order {
+            let Some(images) = self.readback[set].collect() else { continue };
+            if let (Some(recorder), Some(main)) = (&mut self.recorder, &images.main) {
+                if [main.width(), main.height()] == [recorder.format.width, recorder.format.height] { recorder.push(main.as_raw()); }
+            }
+            if let Some(error) = self.recorder.as_ref().and_then(Recorder::error) {
+                let recorder = self.recorder.take().expect("checked above");
+                self.push_event(EngineEvent::RecordingStopped { path: recorder.path.clone(), error: Some(error) });
+                recorder.finish();
+            }
+            let events = self.events.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
+            let bundle = FrameBundle {
+                main: images.main,
+                main_preview: images.main_preview,
+                previews: images.previews,
+                stats: Stats { fps: self.frame_times.len() as f32, frame_ms: self.frame_ms, frame: images.frame },
+                events,
+            };
+            if let Err(error) = frames.try_send(bundle) {
+                let bundle = error.into_inner();
+                if let Ok(mut queue) = self.events.lock() {
+                    let newer = std::mem::replace(&mut *queue, bundle.events);
+                    queue.extend(newer);
+                }
+            }
+        }
+    }
+}

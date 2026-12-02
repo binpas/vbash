@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The vbash video engine: renders a patch on its own wgpu device and thread,
+//! and sends back preview images, the main image, and events.
+
+mod frame;
+pub mod gpu;
+pub mod natives;
+mod readback;
+mod record;
+pub mod registry;
+pub mod shader;
+
+use std::{
+    future::Future,
+    path::PathBuf,
+    pin::pin,
+    sync::{mpsc, Arc},
+    task::{Context, Poll, Wake, Waker},
+    thread::JoinHandle,
+};
+
+use vbash_core::patch::{ModuleId, Patch};
+
+pub use natives::{audio::list_audio_inputs, media::list_cameras};
+pub use readback::{MAIN_PREVIEW, TILE};
+pub use record::{recording_path, NO_ENCODER};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Format {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl Default for Format {
+    fn default() -> Self { Self { width: 1920, height: 1080, fps: 60 } }
+}
+
+pub enum EngineMsg {
+    Load(Arc<Patch>),
+    SetParam { module: ModuleId, slot: u16, value: f32 },
+    SetFormat(Format),
+    /// Read the full-resolution main image back every frame.
+    FullReadback(bool),
+    StartRecording(PathBuf),
+    StopRecording,
+    Shutdown,
+}
+
+/// A module output.
+pub type PortKey = (ModuleId, u8);
+
+pub struct FrameBundle {
+    /// BGRA bytes at the engine resolution, while full readback or a recording is on.
+    pub main: Option<image::RgbaImage>,
+    /// BGRA bytes, 480×270.
+    pub main_preview: Option<image::RgbaImage>,
+    /// BGRA bytes, 160×90 each.
+    pub previews: Vec<(PortKey, image::RgbaImage)>,
+    pub stats: Stats,
+    pub events: Vec<EngineEvent>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub fps: f32,
+    pub frame_ms: f32,
+    /// The engine frame the bundle's images were rendered at.
+    pub frame: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineEvent {
+    ModuleError { module: ModuleId, message: String },
+    ModuleOk { module: ModuleId },
+    Recording { path: PathBuf },
+    RecordingStopped { path: PathBuf, error: Option<String> },
+    Fatal(String),
+}
+
+pub struct Engine {
+    tx: mpsc::Sender<EngineMsg>,
+    frames: async_channel::Receiver<FrameBundle>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Polls a future to completion on this thread.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) { self.0.unpark(); }
+    }
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) { return output; }
+        std::thread::park();
+    }
+}
+
+impl Engine {
+    pub fn spawn(format: Format) -> Result<Engine, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            flags: wgpu::InstanceFlags::default(),
+            backend_options: wgpu::BackendOptions::default(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+        });
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })).map_err(|_| "No GPU adapter found".to_owned())?;
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("vbash engine"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        })).map_err(|e| format!("Cannot open the GPU: {e}"))?;
+        device.on_uncaptured_error(Arc::new(|error| eprintln!("vbash: GPU error: {error}")));
+        gstreamer::init().map_err(|e| format!("GStreamer: {e}"))?;
+        let (tx, rx) = mpsc::channel();
+        let (frames_tx, frames) = async_channel::bounded(2);
+        let thread = std::thread::Builder::new().name("vbash-engine".into()).spawn(move || {
+            let fatal = frames_tx.clone();
+            let run = std::panic::AssertUnwindSafe(move || frame::Renderer::new(gpu::Gpu::new(device, queue), format).run(rx, frames_tx));
+            if let Err(panic) = std::panic::catch_unwind(run) {
+                let reason = panic.downcast_ref::<&str>().map(|s| s.to_string())
+                    .or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+                let _ = fatal.send_blocking(FrameBundle { main: None, main_preview: None, previews: Vec::new(),
+                    stats: Stats::default(), events: vec![EngineEvent::Fatal(format!("The engine stopped: {reason}"))] });
+            }
+        }).map_err(|e| e.to_string())?;
+        Ok(Engine { tx, frames, thread: Some(thread) })
+    }
+
+    pub fn send(&self, msg: EngineMsg) { let _ = self.tx.send(msg); }
+
+    pub fn frames(&self) -> async_channel::Receiver<FrameBundle> { self.frames.clone() }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.send(EngineMsg::Shutdown);
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}

@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Camera and movie sources through GStreamer appsinks, and still images.
+
+use std::path::Path;
+
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
+use gstreamer_video as gst_video;
+
+use super::SourceModule;
+use crate::gpu::{clear, Fit, Gpu, OutputTex};
+
+/// The display names of the video capture devices.
+pub fn list_cameras() -> Vec<String> {
+    if gst::init().is_err() { return Vec::new(); }
+    camera_devices().iter().map(|d| d.display_name().to_string()).collect()
+}
+
+fn camera_devices() -> Vec<gst::Device> {
+    let monitor = gst::DeviceMonitor::new();
+    monitor.add_filter(Some("Video/Source"), None);
+    if monitor.start().is_err() { return Vec::new(); }
+    let devices = monitor.devices().into_iter().collect();
+    monitor.stop();
+    devices
+}
+
+fn rgba_sink(sync: bool) -> gst_app::AppSink {
+    gst_app::AppSink::builder()
+        .caps(&gst_video::VideoCapsBuilder::new().format(gst_video::VideoFormat::Rgba).build())
+        .max_buffers(1)
+        .drop(true)
+        .sync(sync)
+        .build()
+}
+
+/// A running pipeline that ends in an RGBA appsink, and the texture of its newest frame.
+struct Video {
+    pipeline: gst::Element,
+    sink: gst_app::AppSink,
+    frame: Option<OutputTex>,
+}
+
+impl Video {
+    fn start(pipeline: gst::Element, sink: gst_app::AppSink) -> Result<Self, String> {
+        pipeline.set_state(gst::State::Playing).map_err(|e| format!("Cannot start video: {e}"))?;
+        Ok(Self { pipeline, sink, frame: None })
+    }
+
+    /// Uploads the newest sample, if any arrived since the last frame.
+    fn pull(&mut self, gpu: &Gpu) {
+        let mut newest = None;
+        while let Some(sample) = self.sink.try_pull_sample(gst::ClockTime::ZERO) { newest = Some(sample); }
+        let Some(sample) = newest else { return };
+        let (Some(caps), Some(buffer)) = (sample.caps(), sample.buffer()) else { return };
+        let Ok(info) = gst_video::VideoInfo::from_caps(caps) else { return };
+        let Ok(map) = buffer.map_readable() else { return };
+        let size = [info.width(), info.height()];
+        if self.frame.as_ref().is_none_or(|f| f.size != size) { self.frame = Some(OutputTex::upload(&gpu.device, size)); }
+        let stride = info.stride()[0] as u32;
+        if let Some(frame) = &self.frame {
+            if map.len() >= (stride * size[1]) as usize { frame.write_rgba(&gpu.queue, &map, stride); }
+        }
+    }
+
+    /// Reads the bus: whether the stream ended, or its error.
+    fn poll_bus(&self) -> Result<bool, String> {
+        let Some(bus) = self.pipeline.bus() else { return Ok(false) };
+        let mut eos = false;
+        while let Some(message) = bus.pop() {
+            match message.view() {
+                gst::MessageView::Eos(_) => eos = true,
+                gst::MessageView::Error(error) => return Err(error.error().to_string()),
+                _ => (),
+            }
+        }
+        Ok(eos)
+    }
+
+    fn show(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, fit: Fit, out: &OutputTex) {
+        match &self.frame {
+            Some(frame) => gpu.blitter.blit(encoder, &frame.view, frame.size, out.target(), None, fit),
+            None => clear(encoder, &out.view, 0.0),
+        }
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) { let _ = self.pipeline.set_state(gst::State::Null); }
+}
+
+/// Slots: fit.
+pub struct Camera {
+    video: Result<Video, String>,
+}
+
+impl Camera {
+    pub fn new(name: &str) -> Self {
+        Self { video: Self::open(name) }
+    }
+
+    fn open(name: &str) -> Result<Video, String> {
+        let device = camera_devices().into_iter().find(|d| name.is_empty() || d.display_name() == name)
+            .ok_or_else(|| format!("Camera '{name}' not found"))?;
+        let source = device.create_element(None).map_err(|e| e.to_string())?;
+        let convert = gst::ElementFactory::make("videoconvert").build().map_err(|e| e.to_string())?;
+        let sink = rgba_sink(false);
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many([&source, &convert, sink.upcast_ref()]).map_err(|e| e.to_string())?;
+        gst::Element::link_many([&source, &convert, sink.upcast_ref()]).map_err(|e| e.to_string())?;
+        Video::start(pipeline.upcast(), sink)
+    }
+}
+
+impl SourceModule for Camera {
+    fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], out: &OutputTex) -> Result<(), String> {
+        let video = self.video.as_mut().map_err(|e| e.clone())?;
+        video.poll_bus()?;
+        video.pull(gpu);
+        video.show(gpu, encoder, Fit::from_choice(values[0]), out);
+        Ok(())
+    }
+}
+
+enum Media {
+    Empty,
+    Still(OutputTex),
+    /// A decoded still waiting for the GPU.
+    Pending(image::RgbaImage),
+    Movie { video: Video, rate: f64, paused: bool },
+    Failed(String),
+}
+
+/// Slots: speed, fit.
+pub struct Movie {
+    media: Media,
+}
+
+const STILLS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
+
+impl Movie {
+    pub fn new(path: &str) -> Self {
+        let media = if path.is_empty() { Media::Empty } else { Self::open(Path::new(path)).unwrap_or_else(Media::Failed) };
+        Self { media }
+    }
+
+    fn open(path: &Path) -> Result<Media, String> {
+        let extension = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+        if STILLS.contains(&extension.as_str()) {
+            let image = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            return Ok(Media::Pending(image.to_rgba8()));
+        }
+        let uri = gst::glib::filename_to_uri(path, None).map_err(|e| e.to_string())?;
+        let sink = rgba_sink(true);
+        let audio = gst::ElementFactory::make("fakesink").build().map_err(|e| e.to_string())?;
+        let playbin = gst::ElementFactory::make("playbin3")
+            .property("uri", uri.as_str())
+            .property("video-sink", &sink)
+            .property("audio-sink", &audio)
+            .build().map_err(|e| e.to_string())?;
+        Ok(Media::Movie { video: Video::start(playbin, sink)?, rate: 1.0, paused: false })
+    }
+}
+
+fn seek(pipeline: &gst::Element, rate: f64, position: gst::ClockTime) -> bool {
+    pipeline.seek(rate, gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, gst::SeekType::Set, position,
+        gst::SeekType::None, gst::ClockTime::NONE).is_ok()
+}
+
+impl SourceModule for Movie {
+    fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], out: &OutputTex) -> Result<(), String> {
+        let (speed, fit) = (f64::from(values[0]), Fit::from_choice(values[1]));
+        if let Media::Pending(image) = &self.media {
+            let still = OutputTex::upload(&gpu.device, [image.width(), image.height()]);
+            still.write_rgba(&gpu.queue, image.as_raw(), image.width() * 4);
+            self.media = Media::Still(still);
+        }
+        match &mut self.media {
+            Media::Empty | Media::Pending(_) => clear(encoder, &out.view, 0.0),
+            Media::Failed(error) => return Err(error.clone()),
+            Media::Still(still) => gpu.blitter.blit(encoder, &still.view, still.size, out.target(), None, fit),
+            Media::Movie { video, rate, paused } => {
+                let pipeline = video.pipeline.clone();
+                if video.poll_bus()? { seek(&pipeline, *rate, gst::ClockTime::ZERO); }
+                let playing = pipeline.current_state() == gst::State::Playing;
+                if speed < 0.01 {
+                    if !*paused { let _ = pipeline.set_state(gst::State::Paused); *paused = true; }
+                } else {
+                    if *paused { let _ = pipeline.set_state(gst::State::Playing); *paused = false; }
+                    if playing && (speed - *rate).abs() > 0.01 {
+                        let position = pipeline.query_position::<gst::ClockTime>().unwrap_or(gst::ClockTime::ZERO);
+                        if seek(&pipeline, speed, position) { *rate = speed; }
+                    }
+                }
+                video.pull(gpu);
+                video.show(gpu, encoder, fit, out);
+            }
+        }
+        Ok(())
+    }
+}

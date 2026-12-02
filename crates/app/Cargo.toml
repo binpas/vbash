@@ -1,0 +1,25 @@
+[package]
+name = "vbash"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "vbash"
+path = "src/main.rs"
+
+[dependencies]
+vbash-core = { path = "../core" }
+vbash-engine = { path = "../engine" }
+gpui-kit = "=0.11.0"
+midir = "0.11"
+notify = "9"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+dirs = "6"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.11.0", features = ["test-support"] }

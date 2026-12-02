@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! GPU images of the engine's previews. Each bundle replaces the images it
+//! carries; replaced images free their textures on the next render.
+
+use std::{collections::HashMap, sync::Arc};
+
+use gpui_kit::{RenderImage, Window};
+use vbash_core::patch::ModuleId;
+use vbash_engine::PortKey;
+
+/// GPUI takes BGRA bytes, which the engine reads back.
+pub(super) fn convert(image: image::RgbaImage) -> Arc<RenderImage> {
+    Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
+}
+
+#[derive(Default)]
+pub(super) struct PreviewImages {
+    ports: HashMap<PortKey, Arc<RenderImage>>,
+    main_preview: Option<Arc<RenderImage>>,
+    retired: Vec<Arc<RenderImage>>,
+}
+
+impl PreviewImages {
+    /// Takes a bundle's previews and retires images of modules that are gone.
+    pub fn update(&mut self, previews: Vec<(PortKey, image::RgbaImage)>, main_preview: Option<image::RgbaImage>,
+        live: impl Fn(ModuleId) -> bool)
+    {
+        for (key, image) in previews {
+            if let Some(old) = self.ports.insert(key, convert(image)) { self.retired.push(old); }
+        }
+        if let Some(image) = main_preview {
+            if let Some(old) = self.main_preview.replace(convert(image)) { self.retired.push(old); }
+        }
+        let gone: Vec<PortKey> = self.ports.keys().filter(|(id, _)| !live(*id)).copied().collect();
+        for key in gone { self.retired.extend(self.ports.remove(&key)); }
+    }
+
+    pub fn get(&self, key: PortKey) -> Option<Arc<RenderImage>> { self.ports.get(&key).cloned() }
+
+    pub fn main_preview(&self) -> Option<Arc<RenderImage>> { self.main_preview.clone() }
+
+    /// Frees the textures of replaced images.
+    pub fn drop_retired(&mut self, window: &mut Window) {
+        for image in self.retired.drain(..) {
+            let _ = window.drop_image(image);
+        }
+    }
+}

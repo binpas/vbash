@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{px, size, AnyWindowHandle, App, AppContext, Bounds, Entity, Point, TestAppContext, Window, WindowBounds, WindowOptions};
+use vbash_core::patch::{MidiBinding, ModuleId, VIDEO_INTO_CONTROL};
+
+use super::{bind_keys, controls::Owner, window::VbashWindow};
+use crate::session::{Command, Session};
+
+fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<VbashWindow>) {
+    let modules = std::env::temp_dir().join(format!("vbash-ui-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&modules);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        bind_keys(cx);
+        let bounds = Bounds { origin: Point::default(), size: size(px(1440.), px(2400.)) };
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
+        let session = Session::new(None, modules, None);
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| VbashWindow::new(session, window, cx))).expect("open test window")
+    })
+}
+
+fn act<R>(cx: &mut TestAppContext, handle: AnyWindowHandle, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+    cx.update_window(handle, |_, window, cx| f(window, cx)).expect("test window is open")
+}
+
+fn send(cx: &mut TestAppContext, handle: AnyWindowHandle, main: &Entity<VbashWindow>, cmd: Command) {
+    act(cx, handle, |window, cx| main.update(cx, |main, cx| main.send(cmd, window, cx)));
+}
+
+fn read<R>(cx: &mut TestAppContext, main: &Entity<VbashWindow>, f: impl FnOnce(&Session) -> R) -> R {
+    main.read_with(cx, |main, _| f(&main.session))
+}
+
+fn kinds(cx: &mut TestAppContext, main: &Entity<VbashWindow>) -> Vec<(u32, String)> {
+    read(cx, main, |s| s.patch.modules.iter().map(|m| (m.id.0, m.kind.clone())).collect())
+}
+
+#[gpui_kit::test]
+fn library_drags_add_modules_and_jacks_patch(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| {
+        window.drag_to("module-library-ramps", "patch-board", cx);
+        window.drag_to("module-library-oscillator", "patch-board", cx);
+    });
+    assert_eq!(kinds(cx, &main), [(1, "ramps".to_owned()), (2, "oscillator".to_owned())]);
+    act(cx, handle, |window, cx| window.drag_to("jack-1-out-0", "jack-2-in-0", cx));
+    assert_eq!(read(cx, &main, |s| s.patch.cables.len()), 1);
+    act(cx, handle, |window, cx| window.click("jack-2-in-0", cx));
+    assert_eq!(read(cx, &main, |s| s.patch.cables.len()), 0);
+}
+
+#[gpui_kit::test]
+fn video_into_control_jack_is_refused(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| {
+        window.drag_to("module-library-oscillator", "patch-board", cx);
+        window.drag_to("module-library-lfo", "patch-board", cx);
+    });
+    assert_eq!(kinds(cx, &main), [(1, "oscillator".to_owned()), (2, "lfo".to_owned())]);
+    act(cx, handle, |window, cx| window.drag_to("jack-1-out-0", "jack-2-in-0", cx));
+    assert_eq!(read(cx, &main, |s| s.patch.cables.len()), 0);
+    assert_eq!(read(cx, &main, |s| s.status.clone()), VIDEO_INTO_CONTROL);
+}
+
+#[gpui_kit::test]
+fn midi_learn_binds_and_moves_a_knob(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| window.drag_to("module-library-ramps", "patch-board", cx));
+    send(cx, handle, &main, Command::LearnMode(true));
+    act(cx, handle, |window, cx| window.click("knob-1-0", cx));
+    assert_eq!(read(cx, &main, |s| s.learn), Some((ModuleId(1), 0)));
+    send(cx, handle, &main, Command::Midi { channel: 0, cc: 21, value: 127 });
+    assert_eq!(read(cx, &main, |s| s.patch.midi.clone()), [MidiBinding { channel: 0, cc: 21, module: ModuleId(1), slot: 0 }]);
+    send(cx, handle, &main, Command::LearnMode(false));
+    send(cx, handle, &main, Command::Midi { channel: 0, cc: 21, value: 0 });
+    let (value, min) = read(cx, &main, |s| {
+        let m = &s.patch.modules[0];
+        (m.values[0], m.def.slot_spec(0).min)
+    });
+    assert_eq!(value, min);
+}

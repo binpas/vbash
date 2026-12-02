@@ -3,7 +3,8 @@
 # Builds vbash.exe in the VM as the GitHub workflow does: vm/build.sh [COMMIT]
 # Without a commit it sends the working tree (tracked and untracked files, not ignored ones). The build
 # lands in C:\vbash\target, which stays between runs, and is copied back with the examples to
-# build/vbash-windows-x64/, like the CI artifact. Running it needs GStreamer installed.
+# build/vbash-windows-x64/ and zipped as build/vbash-windows-x64.zip, like the CI artifact.
+# Running it needs GStreamer installed.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 cd "$VM_HERE/.."
@@ -28,4 +29,7 @@ mkdir -p "$out"
 vm_scp "$VM_USER@127.0.0.1:C:/vbash/target/release/vbash.exe" "$out/"
 chmod 755 "$out/vbash.exe"
 tar -xf "$tarball" -C "$out" examples
-echo "Windows build: $out/vbash.exe"
+# The zip matches the CI artifact: vbash.exe and examples/ at the top level.
+bsdtar --format zip -cf "$out.zip.tmp" -C "$out" vbash.exe examples
+mv -f "$out.zip.tmp" "$out.zip"
+echo "Windows build: $out/vbash.exe, packaged as $out.zip"

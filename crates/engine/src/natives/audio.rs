@@ -259,61 +259,86 @@ pub const BANDS: usize = 9;
 const BAND_LOW: f32 = 40.0;
 const BAND_HIGH: f32 = 16000.0;
 
-/// How fast the auto-level peak falls back, in seconds.
-const AUTO_LEVEL: f32 = 4.0;
-/// The auto-level never scales up past this amplitude (−50 dBFS), so hiss stays low.
-const FLOOR: f32 = 0.003;
+/// Below this (−70 dBFS) the followers read 0 and keep their range.
+const GATE_DB: f32 = -70.0;
+/// The narrowest range the followers stretch over 0..1: narrow enough that kicks over a sustained
+/// bass still swing, wide enough that steady sound does not flicker.
+const MIN_RANGE_DB: f32 = 9.0;
+/// How fast the top of a follower's range falls and its bottom rises: after a loud passage, quieter
+/// music swings 0..1 again within a couple of seconds, and sustained sound still pulses.
+const ADAPT_DB_PER_S: f32 = 9.0;
 /// The shortest time between beats: 240 BPM.
 const BEAT_LOCKOUT: f64 = 0.25;
 const BEAT_LENGTH: f64 = 0.1;
+/// Frames a beat's rise may take: the 43 ms analysis window spreads a kick over about three.
+const RISE_FRAMES: usize = 3;
 
-/// Auto-levelled envelope followers: each channel over a peak that falls back
-/// over a few seconds, so it swings 0..1 with the music at any playback volume.
+/// Auto-ranging envelope followers. Each channel is measured in dB against a range whose top
+/// follows the loudest recent sound and whose bottom follows the quietest, so it swings 0..1
+/// with the music at any playback volume, like a visualizer.
 #[derive(Clone, Copy)]
 pub struct Follower<const N: usize> {
-    peaks: [f32; N],
+    ceiling: [f32; N],
+    floor: [f32; N],
+    /// This frame's position in the range, before smoothing.
+    raw: [f32; N],
     smooth: [f32; N],
 }
 
 impl<const N: usize> Default for Follower<N> {
-    fn default() -> Self { Self { peaks: [0.0; N], smooth: [0.0; N] } }
+    fn default() -> Self { Self { ceiling: [f32::NEG_INFINITY; N], floor: [f32::NEG_INFINITY; N], raw: [0.0; N], smooth: [0.0; N] } }
 }
 
 impl<const N: usize> Follower<N> {
-    /// One frame: instant attack, release over `release` seconds, `gain` as a factor.
-    pub fn step(&mut self, raw: [f32; N], gain: f32, release: f32, dt: f32) -> [f32; N] {
+    /// One frame of amplitudes: `gain_db` lifts the values within the range; instant attack, release over `release` seconds.
+    pub fn step(&mut self, amplitudes: [f32; N], gain_db: f32, release: f32, dt: f32) -> [f32; N] {
         let fall = (-dt / release.max(0.01)).exp();
-        let peak_fall = (-dt / AUTO_LEVEL).exp();
-        for ((peak, smooth), amplitude) in self.peaks.iter_mut().zip(&mut self.smooth).zip(raw) {
-            *peak = amplitude.max(*peak * peak_fall).max(FLOOR);
-            let x = (amplitude / *peak * gain).clamp(0.0, 1.0);
-            *smooth = if x >= *smooth { x } else { x + (*smooth - x) * fall };
+        let adapt = ADAPT_DB_PER_S * dt;
+        for k in 0..N {
+            let db = 20.0 * amplitudes[k].max(1e-9).log10();
+            let x = if db < GATE_DB {
+                0.0
+            } else {
+                // The range spans the loudest and quietest recent sound; when they are close, it widens
+                // around their middle, so steady sound sits near 0.5 and moves both ways.
+                let ceiling = if self.ceiling[k].is_finite() { db.max(self.ceiling[k] - adapt) } else { db };
+                let floor = if self.floor[k].is_finite() { db.min(self.floor[k] + adapt) } else { db };
+                (self.ceiling[k], self.floor[k]) = (ceiling, floor);
+                let middle = (ceiling + floor) / 2.0;
+                let (top, bottom) = (ceiling.max(middle + MIN_RANGE_DB / 2.0), floor.min(middle - MIN_RANGE_DB / 2.0));
+                ((db + gain_db - bottom) / (top - bottom)).clamp(0.0, 1.0)
+            };
+            self.raw[k] = x;
+            self.smooth[k] = if x >= self.smooth[k] { x } else { x + (self.smooth[k] - x) * fall };
         }
         self.smooth
     }
 
-    pub fn peak(&self, channel: usize) -> f32 { self.peaks[channel] }
+    /// A channel's position in its range this frame, before smoothing.
+    pub fn raw(&self, channel: usize) -> f32 { self.raw[channel] }
 }
 
-/// Beats: the low band rising well above its recent mean.
+/// Beats: the auto-ranged low band jumping up within a few frames.
 #[derive(Default)]
 pub struct Beat {
-    low_last: f32,
-    low_mean: f32,
+    /// The low band over the last frames, newest last.
+    recent: [f32; RISE_FRAMES],
     last: Option<f64>,
     count: u32,
 }
 
 impl Beat {
-    /// `low` is the raw low band, `low_peak` its auto-level peak.
-    pub fn step(&mut self, low: f32, low_peak: f32, time: f64, dt: f32) {
+    /// `low` is the low band's position in its range (0..1); `sensitivity` 0..1 lowers the jump a beat needs.
+    pub fn step(&mut self, low: f32, sensitivity: f32, time: f64) {
         let ready = self.last.is_none_or(|beat| time - beat >= BEAT_LOCKOUT);
-        if ready && low > self.low_last && low > 1.5 * self.low_mean && low > 0.3 * low_peak {
+        let rise = low - self.recent.iter().copied().fold(f32::INFINITY, f32::min);
+        let needed = 0.55 - 0.4 * sensitivity.clamp(0.0, 1.0);
+        if ready && low > 0.5 && rise > needed {
             self.last = Some(time);
             self.count = self.count.wrapping_add(1);
         }
-        self.low_mean += (low - self.low_mean) * (1.0 - (-dt).exp());
-        self.low_last = low;
+        self.recent.rotate_left(1);
+        self.recent[RISE_FRAMES - 1] = low;
     }
 
     pub fn on(&self, time: f64) -> bool { self.last.is_some_and(|beat| time - beat < BEAT_LENGTH) }
@@ -324,7 +349,7 @@ impl Beat {
     pub fn since(&self, time: f64) -> f32 { self.last.map_or(1e6, |beat| (time - beat) as f32) }
 }
 
-/// Slots: gain dB, release s. Outputs: level, low, mid, high, beat.
+/// Slots: gain dB, release s, beat sensitivity. Outputs: level, low, mid, high, beat, pulse.
 #[derive(Default)]
 pub struct AudioModule {
     follower: Follower<4>,
@@ -337,11 +362,13 @@ impl ControlModule for AudioModule {
             outputs.fill(0.0);
             return;
         };
-        let smooth = self.follower.step([levels.level, levels.low, levels.mid, levels.high], 10_f32.powf(values[0] / 20.0),
-            values[1], t.dt);
-        self.beat.step(levels.low, self.follower.peak(1), t.time, t.dt);
+        let release = values[1];
+        let smooth = self.follower.step([levels.level, levels.low, levels.mid, levels.high], values[0], release, t.dt);
+        self.beat.step(self.follower.raw(1), values[2], t.time);
         outputs[..4].copy_from_slice(&smooth);
         outputs[4] = if self.beat.on(t.time) { 1.0 } else { 0.0 };
+        // A punch on every beat that fades over the release time.
+        outputs[5] = (-self.beat.since(t.time) / release.max(0.01)).exp();
     }
 }
 
@@ -357,7 +384,7 @@ impl ControlModule for SpectrumModule {
             outputs.fill(0.0);
             return;
         };
-        let bands = self.follower.step(levels.bands, 10_f32.powf(values[0] / 20.0), values[1], t.dt);
+        let bands = self.follower.step(levels.bands, values[0], values[1], t.dt);
         outputs[..BANDS].copy_from_slice(&bands);
     }
 }
@@ -386,35 +413,68 @@ mod tests {
     }
 
     /// The module's outputs, one row per frame.
-    fn follow(samples: &[f32]) -> Vec<[f32; 5]> {
+    fn follow(samples: &[f32]) -> Vec<[f32; 6]> {
         let mut analyzer = Analyzer::new(RATE);
         let mut module = AudioModule::default();
-        let values = [0.0, 0.2];
+        let values = [0.0, 0.2, 0.5];
         samples.chunks((RATE / FPS) as usize).enumerate().map(|(frame, chunk)| {
             for &sample in chunk { analyzer.push_sample(sample); }
             let t = FrameTime { dt: 1.0 / FPS, time: f64::from(frame as f32 / FPS), audio: Some(analyzer.analyze()), midi: Vec::new(),
                 osc: Vec::new() };
-            let mut out = [0.0; 5];
+            let mut out = [0.0; 6];
             module.process(&t, &values, &[], &mut out);
             out
         }).collect()
     }
 
-    #[test]
-    fn outputs_follow_the_kicks() {
-        let rows = follow(&music(4.0));
-        let onsets: Vec<f32> = rows.windows(2).enumerate().filter(|(_, w)| w[0][4] == 0.0 && w[1][4] == 1.0)
-            .map(|(k, _)| (k + 1) as f32 / FPS).collect();
-        // The kicks at 0.5 s .. 3.5 s each start one short pulse (the one at 0 starts on the first frame).
-        assert_eq!(onsets.len(), 7, "{onsets:?}");
-        assert!(onsets.iter().all(|t| t % 0.5 < 0.1), "{onsets:?}");
-        let longest = rows.split(|r| r[4] == 0.0).map(<[_]>::len).max().unwrap();
-        assert!(longest <= 7, "a beat lasted {longest} frames");
-        // After the first second, low swings over most of 0..1 within every beat.
-        for beat in rows[60..].chunks(30) {
+    /// Beat onsets in seconds.
+    fn onsets(rows: &[[f32; 6]]) -> Vec<f32> {
+        rows.windows(2).enumerate().filter(|(_, w)| w[0][4] == 0.0 && w[1][4] == 1.0).map(|(k, _)| (k + 1) as f32 / FPS).collect()
+    }
+
+    /// Asserts that low swings over most of 0..1 within every half-second beat of `rows`.
+    fn low_swings(rows: &[[f32; 6]]) {
+        for beat in rows.chunks(30) {
             let (min, max) = beat.iter().fold((1.0f32, 0.0f32), |(lo, hi), r| (lo.min(r[1]), hi.max(r[1])));
             assert!(max > 0.9 && min < 0.4, "low only moved {min:.2}..{max:.2}");
         }
+    }
+
+    #[test]
+    fn outputs_follow_the_kicks() {
+        let rows = follow(&music(4.0));
+        let onsets = onsets(&rows);
+        // The kicks at 0 s .. 3.5 s each start one short pulse.
+        assert_eq!(onsets.len(), 8, "{onsets:?}");
+        assert!(onsets.iter().all(|t| t % 0.5 < 0.1), "{onsets:?}");
+        let longest = rows.split(|r| r[4] == 0.0).map(<[_]>::len).max().unwrap();
+        assert!(longest <= 7, "a beat lasted {longest} frames");
+        low_swings(&rows[60..]);
+        // The pulse jumps to 1 on each beat and has mostly faded before the next.
+        for (k, row) in rows.iter().enumerate().skip(30) {
+            if row[4] == 1.0 && rows[k - 1][4] == 0.0 { assert!(row[5] > 0.95, "pulse {}", row[5]); }
+        }
+        assert!(rows[60..].iter().any(|r| r[5] < 0.2));
+    }
+
+    #[test]
+    fn quiet_music_after_a_loud_passage_still_swings_and_beats() {
+        let mut samples = music(3.0);
+        samples.extend(music(4.0).iter().map(|s| s * 0.2));
+        let rows = follow(&samples);
+        // Two seconds into the passage 14 dB quieter, low swings fully and every kick beats again.
+        low_swings(&rows[(5.0 * FPS) as usize..]);
+        // The kicks from 4.5 s on (1.5 s after the drop) each beat, on time.
+        let late: Vec<f32> = onsets(&rows).into_iter().filter(|t| *t > 4.4).collect();
+        assert!(late.len() == 5 && late.iter().all(|t| (t - 3.0) % 0.5 < 0.1), "{late:?}");
+    }
+
+    #[test]
+    fn kicks_over_a_sustained_sub_bass_still_beat() {
+        let samples: Vec<f32> = music(4.0).iter().enumerate()
+            .map(|(n, s)| 0.7 * s + 0.35 * (std::f32::consts::TAU * 40.0 * n as f32 / RATE).sin()).collect();
+        let onsets = onsets(&follow(&samples));
+        assert!(onsets.len() >= 6 && onsets.iter().all(|t| t % 0.5 < 0.1), "{onsets:?}");
     }
 
     fn sine(hz: f32, samples: usize) -> Analyzer {

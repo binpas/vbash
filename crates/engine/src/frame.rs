@@ -262,8 +262,8 @@ impl AudioFeed {
                 self.spectrum.fill(0.0);
             }
         }
-        let smooth = self.follower.step([levels.level, levels.low, levels.mid, levels.high], 1.0, 0.2, dt);
-        self.beat.step(levels.low, self.follower.peak(1), time, dt);
+        let smooth = self.follower.step([levels.level, levels.low, levels.mid, levels.high], 0.0, 0.2, dt);
+        self.beat.step(self.follower.raw(1), 0.5, time);
         let beat = if self.beat.on(time) { 1.0 } else { 0.0 };
         self.uniforms = [smooth, [beat, self.beat.count() as f32, self.beat.since(time), 0.0]];
         // The spectrum row auto-levels like the Audio module's outputs.

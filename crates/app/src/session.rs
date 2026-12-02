@@ -7,10 +7,14 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
-use vbash_core::{def::{Family, PortKind}, patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch}};
+use vbash_core::{
+    def::{Family, PortKind},
+    patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch, MAX_MORPH, MORPH_SLOT, PATCH, SCENES},
+};
 use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MidiEvent, OscMessage};
 
 #[derive(Clone, Debug)]
@@ -43,6 +47,10 @@ pub enum Command {
     AddProgram { family: Family, position: Option<[u16; 2]> },
     /// Swaps a program for the previous, next or a random one of its family: an index into `PROGRAM_ACTIONS`.
     Program { module: ModuleId, action: usize },
+    /// A scene button: stores the scene while Store is on, else recalls it (0-based).
+    Scene(usize),
+    /// Turns Store on or off: the next scene button stores instead of recalling.
+    ToggleSceneStore,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -66,6 +74,9 @@ const CONTROL_AMOUNT: f32 = 0.25;
 
 /// How far one encoder tick turns a knob: 200 ticks sweep the whole range.
 const RELATIVE_STEP: f32 = 1.0 / 200.0;
+
+/// How far one encoder tick moves the morph time, in seconds.
+const MORPH_STEP: f32 = 0.05;
 
 /// The ticks of a relative encoder value: 1..63 turn up, 65..127 turn down by 128 − value.
 fn relative_steps(value: u8) -> i32 { i32::from(value) - if value >= 64 { 128 } else { 0 } }
@@ -99,6 +110,18 @@ pub struct Session {
     rng: u64,
     /// The MIDI module whose CC the next control change sets.
     pub cc_learn: Option<ModuleId>,
+    /// The scene recalled last, 0-based.
+    pub scene: Option<usize>,
+    /// The next scene button stores the current values.
+    pub scene_store: bool,
+    morph: Option<Morph>,
+}
+
+/// A scene recall in progress: each knob goes from `from` to `to` over `seconds`.
+struct Morph {
+    targets: Vec<(ModuleId, u16, f32, f32)>,
+    started: Instant,
+    seconds: f32,
 }
 
 impl Session {
@@ -119,7 +142,7 @@ impl Session {
             encoder_positions: HashMap::new(),
             recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path,
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
-            cc_learn: None };
+            cc_learn: None, scene: None, scene_store: false, morph: None };
         session.send(EngineMsg::SetFormat(format));
         session.send(EngineMsg::SetAudioDevice(session.audio_device.clone()));
         if let Some(path) = settings.last_patch.filter(|p| p.exists()) {
@@ -144,6 +167,8 @@ impl Session {
                 self.modified = false;
                 self.module_errors.clear();
                 self.learn = None;
+                self.scene = None;
+                self.morph = None;
                 self.load();
             }
             Command::Open(path) => {
@@ -247,6 +272,14 @@ impl Session {
                 self.edit(Edit::Add { kind, position })?;
             }
             Command::Program { module, action } => self.program(module, action)?,
+            Command::Scene(k) if self.scene_store => {
+                self.scene_store = false;
+                self.edit(Edit::StoreScene(k))?;
+                self.scene = Some(k);
+                self.status = format!("Stored scene {}", k + 1);
+            }
+            Command::Scene(k) => self.recall_scene(k, Instant::now())?,
+            Command::ToggleSceneStore => self.scene_store = !self.scene_store,
         }
         Ok(())
     }
@@ -303,6 +336,46 @@ impl Session {
         self.edit(Edit::Swap { module, kind })
     }
 
+    /// Recalls scene `k`: knobs jump there, or morph there over the patch's morph time from `now`.
+    pub fn recall_scene(&mut self, k: usize, now: Instant) -> Result<(), String> {
+        if self.patch.scenes.get(k).is_none_or(Option::is_none) { return Err(format!("Scene {} is empty", k + 1)); }
+        self.scene = Some(k);
+        let targets: Vec<_> = self.patch.scene_targets(k).into_iter().filter_map(|(module, slot, to)| {
+            let from = *self.patch.module(module)?.values.get(usize::from(slot))?;
+            (from != to).then_some((module, slot, from, to))
+        }).collect();
+        let seconds = self.patch.morph_seconds;
+        self.morph = Some(Morph { targets, started: now, seconds });
+        if seconds <= 0.0 { self.tick(now); }
+        Ok(())
+    }
+
+    /// Moves a running morph to `now`; the frame loop calls it.
+    pub fn tick(&mut self, now: Instant) {
+        let Some(morph) = &self.morph else { return };
+        let t = if morph.seconds <= 0.0 { 1.0 } else { (now.saturating_duration_since(morph.started).as_secs_f32() / morph.seconds).min(1.0) };
+        let values: Vec<_> = morph.targets.iter().filter_map(|&(module, slot, from, to)| {
+            let spec = self.patch.module(module)?.def.slot_spec(usize::from(slot));
+            // Choices and integers switch halfway; the rest moves evenly in knob space, so log knobs morph smoothly.
+            let value = if spec.integer { if t < 0.5 { from } else { to } }
+                else { spec.from_unit(spec.to_unit(from) + (spec.to_unit(to) - spec.to_unit(from)) * t) };
+            Some((module, slot, value))
+        }).collect();
+        for (module, slot, value) in values { let _ = self.edit(Edit::SetParam { module, slot, value }); }
+        if t >= 1.0 { self.morph = None; }
+    }
+
+    /// A MIDI or OSC message for the patch itself: `value` 0..1 for absolute controls, or relative encoder `steps`.
+    fn patch_action(&mut self, slot: u16, value: f32, steps: Option<i32>) -> Result<(), String> {
+        if slot == MORPH_SLOT {
+            let seconds = match steps { Some(steps) => self.patch.morph_seconds + steps as f32 * MORPH_STEP, None => value * MAX_MORPH };
+            return self.edit(Edit::SetMorph(seconds));
+        }
+        let pressed = match steps { Some(steps) => steps != 0, None => value >= 0.5 };
+        if pressed && usize::from(slot) < SCENES { self.recall_scene(usize::from(slot), Instant::now())?; }
+        Ok(())
+    }
+
     /// Sends an OSC message to OSC modules; it binds the learn target while learning, else moves bound knobs.
     fn osc(&mut self, message: OscMessage) -> Result<(), String> {
         self.send(EngineMsg::Osc(message.clone()));
@@ -312,6 +385,8 @@ impl Session {
             self.status = format!("OSC {} learned", message.address);
             return self.edit(Edit::BindOsc(OscBinding { address: message.address, module, slot }));
         }
+        let actions: Vec<u16> = self.patch.osc.iter().filter(|b| b.address == message.address && b.module == PATCH).map(|b| b.slot).collect();
+        for slot in actions { self.patch_action(slot, value, None)?; }
         let targets: Vec<(ModuleId, u16)> = self.patch.osc.iter().filter(|b| b.address == message.address)
             .map(|b| (b.module, b.slot)).collect();
         for (module, slot) in targets {
@@ -332,6 +407,11 @@ impl Session {
             let known = self.patch.binding(module, slot).is_some_and(|b| (b.channel, b.cc) == (channel, cc) && b.relative);
             self.learn_last = Some((channel, cc, value));
             return self.edit(Edit::Bind(MidiBinding { channel, cc, module, slot, relative: repeat || known }));
+        }
+        let actions: Vec<(u16, bool)> = self.patch.midi.iter().filter(|b| (b.channel, b.cc) == (channel, cc) && b.module == PATCH)
+            .map(|b| (b.slot, b.relative)).collect();
+        for (slot, relative) in actions {
+            self.patch_action(slot, f32::from(value) / 127.0, relative.then(|| relative_steps(value)))?;
         }
         let mut actions = Vec::new();
         let targets: Vec<(ModuleId, u16, f32, Option<f32>)> = self.patch.midi.iter().filter(|b| (b.channel, b.cc) == (channel, cc))
@@ -369,6 +449,8 @@ impl Session {
         self.modified = false;
         self.module_errors.clear();
         self.learn = None;
+        self.scene = None;
+        self.morph = None;
         Ok(())
     }
 
@@ -525,5 +607,48 @@ mod tests {
         assert_eq!(s.patch.modules[1].kind, before);
         s.apply(osc("/1/push", 1.0)).unwrap();
         assert_ne!(s.patch.modules[1].kind, before);
+    }
+
+    #[test]
+    fn scenes_morph_in_knob_space_and_switch_choices_halfway() {
+        let mut s = session_with("oscillator");
+        let def = s.patch.modules[0].def.clone();
+        let (freq, shape) = (def.slot_index("freq").unwrap() as u16, def.slot_index("shape").unwrap() as u16);
+        let set = |s: &mut Session, slot, value| s.apply(Command::Edit(Edit::SetParam { module: ModuleId(1), slot, value })).unwrap();
+        let values = |s: &Session| (s.patch.modules[0].values[usize::from(freq)], s.patch.modules[0].values[usize::from(shape)]);
+        let store = |s: &mut Session, k| { s.apply(Command::ToggleSceneStore).unwrap(); s.apply(Command::Scene(k)).unwrap(); };
+        set(&mut s, freq, 0.0);
+        set(&mut s, shape, 0.0);
+        store(&mut s, 0);
+        assert!(!s.scene_store);
+        set(&mut s, freq, 64.0);
+        set(&mut s, shape, 3.0);
+        store(&mut s, 1);
+        // Without a morph time a recall jumps.
+        s.apply(Command::Scene(0)).unwrap();
+        assert_eq!(values(&s), (0.0, 0.0));
+        s.apply(Command::Edit(Edit::SetMorph(2.0))).unwrap();
+        let start = Instant::now();
+        let at = |ms| start + std::time::Duration::from_millis(ms);
+        s.recall_scene(1, start).unwrap();
+        s.tick(at(900));
+        assert!((values(&s).0 - 28.8).abs() < 1e-3 && values(&s).1 == 0.0, "{:?}", values(&s));
+        s.tick(at(1000));
+        assert_eq!(values(&s), (32.0, 3.0));
+        // A recall during a morph starts from where the knobs are.
+        s.recall_scene(0, at(1000)).unwrap();
+        s.tick(at(2000));
+        assert_eq!(values(&s), (16.0, 0.0));
+        s.tick(at(5000));
+        assert_eq!(values(&s), (0.0, 0.0));
+        assert_eq!(s.apply(Command::Scene(5)).unwrap_err(), "Scene 6 is empty");
+        // MIDI learns a scene button, then recalls the scene.
+        s.apply(Command::Edit(Edit::SetMorph(0.0))).unwrap();
+        s.apply(Command::LearnMode(true)).unwrap();
+        s.apply(Command::LearnTarget(PATCH, 1)).unwrap();
+        midi(&mut s, &[127]);
+        s.apply(Command::LearnMode(false)).unwrap();
+        midi(&mut s, &[0, 127]);
+        assert_eq!((s.scene, values(&s)), (Some(1), (64.0, 3.0)));
     }
 }

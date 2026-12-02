@@ -14,6 +14,19 @@ pub struct ModuleId(pub u32);
 
 pub const MAX_MODULES: usize = 64;
 pub const MAX_CABLES: usize = 256;
+/// How many scenes a patch holds.
+pub const SCENES: usize = 8;
+/// The patch itself as a MIDI or OSC target: slots 0..8 recall scenes 1 to 8, slot [`MORPH_SLOT`] sets the morph time.
+pub const PATCH: ModuleId = ModuleId(0);
+pub const MORPH_SLOT: u16 = SCENES as u16;
+/// The longest scene morph, in seconds.
+pub const MAX_MORPH: f32 = 10.0;
+
+/// Every module's knob values at one moment, by slot name, so they survive redefinitions and program swaps.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scene {
+    pub values: BTreeMap<ModuleId, BTreeMap<String, f32>>,
+}
 
 #[derive(Clone, Debug)]
 pub struct Module {
@@ -71,11 +84,17 @@ pub struct Patch {
     pub cables: Vec<Cable>,
     pub midi: Vec<MidiBinding>,
     pub osc: Vec<OscBinding>,
+    pub scenes: [Option<Scene>; SCENES],
+    /// How long recalling a scene takes to morph there.
+    pub morph_seconds: f32,
     pub next_id: u32,
 }
 
 impl Default for Patch {
-    fn default() -> Self { Self { modules: Vec::new(), cables: Vec::new(), midi: Vec::new(), osc: Vec::new(), next_id: 1 } }
+    fn default() -> Self {
+        Self { modules: Vec::new(), cables: Vec::new(), midi: Vec::new(), osc: Vec::new(), scenes: Default::default(),
+            morph_seconds: 0.0, next_id: 1 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +113,10 @@ pub enum Edit {
     Swap { module: ModuleId, kind: Arc<ModuleDef> },
     /// Removes the MIDI and OSC bindings of a slot.
     Unbind { module: ModuleId, slot: u16 },
+    /// Stores every knob value as scene `k` (0-based).
+    StoreScene(usize),
+    /// The morph time in seconds, 0 to [`MAX_MORPH`].
+    SetMorph(f32),
 }
 
 /// What an edit changed, for the engine.
@@ -117,6 +140,45 @@ impl Patch {
 
     fn module_mut(&mut self, id: ModuleId) -> Result<&mut Module, String> {
         self.modules.iter_mut().find(|m| m.id == id).ok_or_else(|| UNKNOWN.to_owned())
+    }
+
+    /// The file key of a binding target: a module's slot name, or the patch's `scene.N` and `morph`.
+    pub fn slot_name(&self, module: ModuleId, slot: u16) -> Option<String> {
+        if module == PATCH {
+            return match slot {
+                MORPH_SLOT => Some("morph".into()),
+                s if usize::from(s) < SCENES => Some(format!("scene.{}", s + 1)),
+                _ => None,
+            };
+        }
+        self.module(module)?.def.slot_name(usize::from(slot))
+    }
+
+    /// The binding target a file key names; the inverse of [`Patch::slot_name`].
+    pub fn slot_index(&self, module: ModuleId, name: &str) -> Option<u16> {
+        if module == PATCH {
+            if name == "morph" { return Some(MORPH_SLOT); }
+            let k: usize = name.strip_prefix("scene.")?.parse().ok()?;
+            return (1..=SCENES).contains(&k).then(|| (k - 1) as u16);
+        }
+        self.module(module)?.def.slot_index(name).map(|s| s as u16)
+    }
+
+    /// Where scene `k` sends each knob, for modules still in the patch.
+    pub fn scene_targets(&self, k: usize) -> Vec<(ModuleId, u16, f32)> {
+        let Some(Some(scene)) = self.scenes.get(k) else { return Vec::new() };
+        scene.values.iter().filter_map(|(id, values)| Some((*id, self.module(*id)?, values)))
+            .flat_map(|(id, m, values)| values.iter().filter_map(move |(name, &v)| {
+                let slot = m.def.slot_index(name)?;
+                Some((id, slot as u16, m.def.slot_spec(slot).clamp(v)))
+            }))
+            .collect()
+    }
+
+    /// Whether MIDI or OSC can bind this target.
+    fn bindable(&self, module: ModuleId, slot: u16) -> bool {
+        if module == PATCH { return slot <= MORPH_SLOT; }
+        self.module(module).is_some_and(|m| usize::from(slot) < m.def.midi_slot_count())
     }
 
     /// The output feeding an input jack.
@@ -193,17 +255,27 @@ impl Patch {
                 Ok(Change::Structure)
             }
             Edit::Bind(binding) => {
-                let m = self.module(binding.module).ok_or(UNKNOWN)?;
-                if usize::from(binding.slot) >= m.def.midi_slot_count() { return Err(UNKNOWN.into()); }
+                if !self.bindable(binding.module, binding.slot) { return Err(UNKNOWN.into()); }
                 self.midi.retain(|b| (b.channel, b.cc) != (binding.channel, binding.cc) && (b.module, b.slot) != (binding.module, binding.slot));
                 self.midi.push(binding);
                 Ok(Change::Meta)
             }
             Edit::BindOsc(binding) => {
-                let m = self.module(binding.module).ok_or(UNKNOWN)?;
-                if usize::from(binding.slot) >= m.def.midi_slot_count() { return Err(UNKNOWN.into()); }
+                if !self.bindable(binding.module, binding.slot) { return Err(UNKNOWN.into()); }
                 self.osc.retain(|b| b.address != binding.address && (b.module, b.slot) != (binding.module, binding.slot));
                 self.osc.push(binding);
+                Ok(Change::Meta)
+            }
+            Edit::StoreScene(k) => {
+                let scene = self.scenes.get_mut(k).ok_or(UNKNOWN)?;
+                *scene = Some(Scene { values: self.modules.iter().map(|m| {
+                    let values = m.values.iter().enumerate().map(|(slot, &v)| (m.def.slot_name(slot).expect("slot in range"), v));
+                    (m.id, values.collect())
+                }).collect() });
+                Ok(Change::Meta)
+            }
+            Edit::SetMorph(seconds) => {
+                self.morph_seconds = if seconds.is_finite() { seconds.clamp(0.0, MAX_MORPH) } else { 0.0 };
                 Ok(Change::Meta)
             }
             Edit::Swap { module, kind } => {
@@ -295,9 +367,14 @@ impl Patch {
                 Some(WireCable { from: WireEnd { module: c.from.0.0, port: from }, to: WireEnd { module: c.to.0.0, port: to } })
             }).collect(),
             midi: self.midi.iter().filter_map(|b| Some(WireMidi { channel: b.channel, cc: b.cc, module: b.module.0,
-                param: self.module(b.module)?.def.slot_name(usize::from(b.slot))?, relative: b.relative })).collect(),
+                param: self.slot_name(b.module, b.slot)?, relative: b.relative })).collect(),
             osc: self.osc.iter().filter_map(|b| Some(WireOsc { address: b.address.clone(), module: b.module.0,
-                param: self.module(b.module)?.def.slot_name(usize::from(b.slot))? })).collect(),
+                param: self.slot_name(b.module, b.slot)? })).collect(),
+            scenes: self.scenes.iter().enumerate().filter_map(|(k, scene)| Some(WireScene {
+                slot: k + 1,
+                values: scene.as_ref()?.values.iter().map(|(id, values)| (id.0.to_string(), values.clone())).collect(),
+            })).collect(),
+            morph_seconds: self.morph_seconds,
         };
         let mut text = serde_json::to_string_pretty(&wire).expect("patch serializes");
         text.push('\n');
@@ -339,18 +416,22 @@ impl Patch {
             }
         }
         for b in &wire.midi {
-            let slot = patch.module(ModuleId(b.module)).and_then(|m| m.def.slot_index(&b.param));
-            if let Some(slot) = slot {
-                let _ = patch.apply(Edit::Bind(MidiBinding { channel: b.channel, cc: b.cc, module: ModuleId(b.module), slot: slot as u16,
+            if let Some(slot) = patch.slot_index(ModuleId(b.module), &b.param) {
+                let _ = patch.apply(Edit::Bind(MidiBinding { channel: b.channel, cc: b.cc, module: ModuleId(b.module), slot,
                     relative: b.relative }));
             }
         }
         for b in &wire.osc {
-            let slot = patch.module(ModuleId(b.module)).and_then(|m| m.def.slot_index(&b.param));
-            if let Some(slot) = slot {
-                let _ = patch.apply(Edit::BindOsc(OscBinding { address: b.address.clone(), module: ModuleId(b.module), slot: slot as u16 }));
+            if let Some(slot) = patch.slot_index(ModuleId(b.module), &b.param) {
+                let _ = patch.apply(Edit::BindOsc(OscBinding { address: b.address.clone(), module: ModuleId(b.module), slot }));
             }
         }
+        for s in &wire.scenes {
+            let Some(scene) = s.slot.checked_sub(1).and_then(|k| patch.scenes.get_mut(k)) else { continue };
+            *scene = Some(Scene { values: s.values.iter().filter_map(|(id, values)| Some((ModuleId(id.parse().ok()?), values.clone())))
+                .collect() });
+        }
+        let _ = patch.apply(Edit::SetMorph(wire.morph_seconds));
         patch.next_id = patch.modules.iter().map(|m| m.id.0).max().unwrap_or(0) + 1;
         Ok(patch)
     }
@@ -371,6 +452,20 @@ struct WirePatch {
     midi: Vec<WireMidi>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     osc: Vec<WireOsc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scenes: Vec<WireScene>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    morph_seconds: f32,
+}
+
+fn is_zero(v: &f32) -> bool { *v == 0.0 }
+
+/// A stored scene: slot 1 to 8, values by module id and slot name.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireScene {
+    slot: usize,
+    values: BTreeMap<String, BTreeMap<String, f32>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -584,5 +679,31 @@ pub(crate) mod tests {
         let defs = [plasma.clone(), rings.clone(), mirror.clone(), self::lfo()];
         let reloaded = Patch::from_json(&patch.to_json(), |id| defs.iter().find(|d| d.id == id).cloned()).unwrap();
         assert_eq!(reloaded.midi, patch.midi);
+    }
+
+    #[test]
+    fn scenes_round_trip_by_name_and_follow_swaps() {
+        let (one, two) = (program("one", "gen", None, ""), program("two", "gen", None, ""));
+        let mut patch = Patch::default();
+        let m = add(&mut patch, &one);
+        let a = one.slot_index("a").unwrap() as u16;
+        patch.apply(Edit::SetParam { module: m, slot: a, value: 0.9 }).unwrap();
+        patch.apply(Edit::StoreScene(2)).unwrap();
+        patch.apply(Edit::SetMorph(42.0)).unwrap();
+        assert_eq!(patch.morph_seconds, MAX_MORPH);
+        // The patch itself takes bindings: scene buttons and the morph time.
+        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 20, module: PATCH, slot: 2, relative: false })).unwrap();
+        patch.apply(Edit::BindOsc(OscBinding { address: "/morph".into(), module: PATCH, slot: MORPH_SLOT })).unwrap();
+        assert!(patch.apply(Edit::BindOsc(OscBinding { address: "/x".into(), module: PATCH, slot: MORPH_SLOT + 1 })).is_err());
+        let defs = [one.clone(), two.clone()];
+        let text = patch.to_json();
+        assert!(text.contains("\"scene.3\"") && text.contains("\"morph\""), "{text}");
+        let reloaded = Patch::from_json(&text, |id| defs.iter().find(|d| d.id == id).cloned()).unwrap();
+        assert_eq!((&reloaded.scenes, reloaded.morph_seconds), (&patch.scenes, MAX_MORPH));
+        assert_eq!((&reloaded.midi, &reloaded.osc), (&patch.midi, &patch.osc));
+        // Another program of the family takes the stored values of the params it shares.
+        patch.apply(Edit::Swap { module: m, kind: two.clone() }).unwrap();
+        assert!(patch.scene_targets(2).contains(&(m, two.slot_index("a").unwrap() as u16, 0.9)));
+        assert!(patch.scene_targets(0).is_empty());
     }
 }

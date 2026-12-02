@@ -2,7 +2,7 @@
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{px, size, AnyWindowHandle, App, AppContext, Bounds, Entity, Point, TestAppContext, Window, WindowBounds, WindowOptions};
-use vbash_core::{def::Family, patch::{MidiBinding, ModuleId, VIDEO_INTO_CONTROL}};
+use vbash_core::{def::Family, patch::{Edit, MidiBinding, ModuleId, VIDEO_INTO_CONTROL}};
 use vbash_engine::MidiEvent;
 
 use super::{bind_keys, controls::Owner, window::VbashWindow};
@@ -112,4 +112,19 @@ fn text_settings_commit_on_enter(cx: &mut TestAppContext) {
         window.press("enter", cx);
     });
     assert_eq!(read(cx, &main, |s| s.patch.modules[0].setting("address").to_owned()), "/fader/7");
+}
+
+#[gpui_kit::test]
+fn scene_buttons_store_and_recall(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| window.drag_to("module-library-ramps", "patch-board", cx));
+    act(cx, handle, |window, cx| {
+        window.click("scene-store", cx);
+        window.click("scene-3", cx);
+    });
+    let stored = read(cx, &main, |s| s.patch.modules[0].values[0]);
+    assert!(read(cx, &main, |s| s.patch.scenes[2].is_some() && !s.scene_store));
+    send(cx, handle, &main, Command::Edit(Edit::SetParam { module: ModuleId(1), slot: 0, value: stored + 0.25 }));
+    act(cx, handle, |window, cx| window.click("scene-3", cx));
+    assert_eq!(read(cx, &main, |s| s.patch.modules[0].values[0]), stored);
 }

@@ -148,7 +148,7 @@ fn knobs(module: &Module, cx: &mut App) -> Vec<Option<Knob>> {
 }
 
 /// What a slot is bound to, for its label: `CC21`, `CC21 rel`, or an OSC address.
-fn binding_label(patch: &Patch, module: ModuleId, slot: u16) -> Option<String> {
+pub(super) fn binding_label(patch: &Patch, module: ModuleId, slot: u16) -> Option<String> {
     patch.binding(module, slot).map(|b| if b.relative { format!("CC{} rel", b.cc) } else { format!("CC{}", b.cc) })
         .or_else(|| patch.osc_binding(module, slot).map(|b| b.address.clone()))
 }

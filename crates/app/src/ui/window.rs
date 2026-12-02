@@ -11,14 +11,14 @@ use gpui_kit::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 use gpui_kit::component::{button::ButtonVariants, ActiveTheme, Selectable};
-use vbash_core::{def::{Family, ModuleDef}, patch::{Edit, ModuleId}};
+use vbash_core::{def::{Family, ModuleDef}, patch::{Edit, ModuleId, MAX_MORPH, MORPH_SLOT, PATCH, SCENES}};
 use vbash_engine::{FrameBundle, Format, OscMessage, Stats, MAIN_PREVIEW};
 
 use super::{
-    controls::{button, dim, sender, Choice, ChoiceOwner, Owner},
+    controls::{button, dim, sender, Choice, ChoiceOwner, Knob, KnobLearn, Owner},
     images::{convert, PreviewImages},
     output_window::OutputWindow,
-    patch_view::{family_info, module_info, Devices, ModuleLibrary, PatchView},
+    patch_view::{binding_label, family_info, module_info, Devices, ModuleLibrary, PatchView},
     CancelLearn, APP_ID,
 };
 use crate::{midi::Midi, osc::OscListener, session::{Command, Session}, watch::watch};
@@ -54,6 +54,8 @@ pub(super) struct VbashWindow {
     _watcher: Option<notify::RecommendedWatcher>,
     title: String,
     choosing: bool,
+    /// The scene strip's morph time knob.
+    morph_knob: Knob,
 }
 
 impl ChoiceOwner for VbashWindow {
@@ -99,7 +101,9 @@ impl VbashWindow {
         let mut this = Self { session, images: PreviewImages::default(), patch_view, library, pointed, open_choice: None, focus,
             output: None, output_display: None, devices: Devices::default(), devices_for: None, stats: Stats::default(),
             recording_since: None, midi: None, osc: None, osc_bound: 0, osc_tx: None,
-            _watcher: None, title: String::new(), choosing: false };
+            _watcher: None, title: String::new(), choosing: false,
+            morph_knob: Knob::new(cx, 0.0, f64::from(MAX_MORPH), 0.0, |v| format!("{v:.1} s"),
+                |v| Command::Edit(Edit::SetMorph(v as f32))).compact() };
         this.follow_up(window, cx);
         this
     }
@@ -159,6 +163,7 @@ impl VbashWindow {
         }
         self.stats = stats;
         for event in events { self.session.engine_event(event); }
+        self.session.tick(Instant::now());
         self.follow_up(window, cx);
     }
 
@@ -324,6 +329,10 @@ impl VbashWindow {
         if recording { record = record.danger(); }
         let learning = session.learning;
         let learn_text = session.learn.and_then(|(module, slot)| {
+            if module == PATCH {
+                return Some(if slot == MORPH_SLOT { "Learning the morph time — move a control".into() }
+                    else { format!("Learning scene {} — press a button", slot + 1) });
+            }
             let module = session.patch.module(module)?;
             if let Some(action) = module.def.program_action(usize::from(slot)) {
                 let what = ["previous program", "next program", "random program"][action];
@@ -376,6 +385,27 @@ impl VbashWindow {
         }
         self.devices_for = open;
     }
+
+    /// Scene buttons, Store, and the morph time: filled buttons hold a scene, the selected one was recalled last.
+    fn scenes(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let session = &self.session;
+        let learning = session.learning;
+        let buttons = (0..SCENES).map(|k| {
+            let slot = k as u16;
+            let selected = if learning { session.learn == Some((PATCH, slot)) } else { session.scene == Some(k) };
+            let mut b = button(format!("scene-{}", k + 1), format!("{}", k + 1)).selected(selected);
+            if session.patch.scenes[k].is_none() { b = b.ghost(); }
+            if let Some(label) = binding_label(&session.patch, PATCH, slot) { b = b.tooltip(label); }
+            b.on_click(sender(cx, move || if learning { Command::LearnTarget(PATCH, slot) } else { Command::Scene(k) }))
+        }).collect::<Vec<_>>();
+        let store = button("scene-store", "Store").selected(session.scene_store).on_click(sender(cx, || Command::ToggleSceneStore));
+        let learn = KnobLearn { pick: learning.then_some(Command::LearnTarget(PATCH, MORPH_SLOT)),
+            target: session.learn == Some((PATCH, MORPH_SLOT)), binding: binding_label(&session.patch, PATCH, MORPH_SLOT) };
+        let label = dim("Scenes", cx).into_any_element();
+        let morph = self.morph_knob.render("scene-morph", "Morph", f64::from(session.patch.morph_seconds), learn, window, cx)
+            .into_any_element();
+        div().flex().items_center().gap_1().child(label).children(buttons).child(store).child(morph).into_any_element()
+    }
 }
 
 impl Render for VbashWindow {
@@ -383,6 +413,7 @@ impl Render for VbashWindow {
         self.images.drop_retired(window);
         self.refresh_devices();
         let toolbar = self.toolbar(cx);
+        let scenes = self.scenes(window, cx);
         let library = self.library.render(&self.session, cx);
         let Self { session, images, patch_view, open_choice, devices, .. } = self;
         let board = patch_view.render(session, images, open_choice, devices, window, cx);
@@ -398,6 +429,7 @@ impl Render for VbashWindow {
             .size_full().flex().flex_col().gap_2().p_3()
             .bg(theme.background).text_color(theme.foreground)
             .child(toolbar)
+            .child(scenes)
             .child(div().flex_1().min_h_0().flex().gap_3()
                 .child(div().id("library").w(px(220.)).flex_none().overflow_y_scroll().child(library))
                 .child(div().flex_1().min_w_0().min_h_0().flex().child(board))

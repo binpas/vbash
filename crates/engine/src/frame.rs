@@ -10,7 +10,7 @@ use std::{
 };
 
 use vbash_core::{
-    def::{HistorySource, ModuleDef, Native, PortKind, MAX_VERTICES},
+    def::{Family, HistorySource, ModuleDef, Native, PortKind, MAX_VERTICES},
     graph,
     patch::{ModuleId, Patch},
 };
@@ -22,11 +22,11 @@ use crate::{
     natives::{
         self,
         audio::{AudioInput, AudioSource, Beat, Follower, SPECTRUM, SYSTEM_OUTPUT, WAVE},
-        AudioLevels, ControlModule, FrameTime, SourceModule,
+        midi::MidiEvent, AudioLevels, ControlModule, FrameTime, SourceModule,
     },
     readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
     record::Recorder,
-    shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, UNIFORM_SLOTS},
+    shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, TRIGGER_SLOT, UNIFORM_SLOTS},
     EngineEvent, EngineMsg, Format, FrameBundle, PortKey, Stats,
 };
 
@@ -88,6 +88,22 @@ struct ShaderInst {
     outputs: Vec<OutputTex>,
     history: Option<Ring>,
     cache: Option<(Vec<u64>, wgpu::BindGroup)>,
+    triggers: Triggers,
+}
+
+/// The age of a trigger that never fired, in seconds.
+const NEVER: f32 = 1.0e4;
+
+/// Rising edges on a trigger program's `trigger` input.
+struct Triggers {
+    high: bool,
+    count: u32,
+    /// When the last eight fired, newest first.
+    times: [f64; 8],
+}
+
+impl Default for Triggers {
+    fn default() -> Self { Self { high: false, count: 0, times: [f64::NEG_INFINITY; 8] } }
 }
 
 impl ShaderInst {
@@ -145,7 +161,7 @@ impl ShaderInst {
             })).collect::<Vec<_>>(),
         });
         let mut inst = Self { pipeline: result.is_ok().then_some(pipeline), over: over.filter(|_| result.is_ok()), textures, uniforms,
-            group0, outputs: Vec::new(), history: None, cache: None };
+            group0, outputs: Vec::new(), history: None, cache: None, triggers: Triggers::default() };
         inst.resize(gpu, def, size, encoder);
         (inst, result)
     }
@@ -284,6 +300,8 @@ pub struct Renderer {
     recorder: Option<Recorder>,
     /// This frame's sound for the recorder, as interleaved stereo.
     recorded_sound: Vec<f32>,
+    /// MIDI messages since the last frame, for MIDI modules.
+    midi: Vec<MidiEvent>,
     events: Arc<Mutex<Vec<EngineEvent>>>,
     frame: u64,
     start: Instant,
@@ -307,7 +325,7 @@ impl Renderer {
         let now = Instant::now();
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, main, atlas, main_preview, readback,
-            full_readback: false, recorder: None, recorded_sound: Vec::new(), events: Arc::default(), frame: 0, start: now,
+            full_readback: false, recorder: None, recorded_sound: Vec::new(), midi: Vec::new(), events: Arc::default(), frame: 0, start: now,
             audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, feed: AudioFeed::default(),
             last: now, frame_times: Vec::new(), frame_ms: 0.0 }
     }
@@ -365,6 +383,7 @@ impl Renderer {
             EngineMsg::StopRecording => {
                 if let Some(recorder) = self.recorder.take() { recorder.stop(self.events.clone()); }
             }
+            EngineMsg::Midi(event) => self.midi.push(event),
             EngineMsg::Shutdown => (),
         }
     }
@@ -438,7 +457,7 @@ impl Renderer {
                     (Instance::Shader(inst), result)
                 }
                 Some(Native::Output) => (Instance::Output, Ok(())),
-                Some(native @ (Native::Lfo | Native::Audio | Native::Spectrum)) => {
+                Some(native @ (Native::Lfo | Native::Audio | Native::Spectrum | Native::Midi)) => {
                     let module = natives::control(native).expect("a control native");
                     (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, Ok(()))
                 }
@@ -556,7 +575,7 @@ impl Renderer {
             recorder.push_audio(rate.map(|rate| (self.recorded_sound.as_slice(), rate)), now);
         }
         let audio_error = self.audio.as_ref().and_then(AudioSource::error).map(str::to_owned);
-        let frame_time = FrameTime { dt, time, audio };
+        let frame_time = FrameTime { dt, time, audio, midi: std::mem::take(&mut self.midi) };
         for k in 0..self.order.len() {
             let id = self.order[k];
             let Some(module) = self.patch.module(id) else { continue };
@@ -627,10 +646,13 @@ impl Renderer {
         let (w, h) = (size[0] as f32, size[1] as f32);
         u[0] = [w, h, (time % 3600.0) as f32, w / h];
         let mut views = Vec::new();
+        let mut trigger = 0.0;
         for j in 0..def.input_jack_count() {
             let default = def.inputs.get(j).map_or(0.0, |p| p.default);
             let (mode, constant, view) = self.jack((id, j as u8), default);
             u[JACK_SLOT + j] = [mode, constant, default, 0.0];
+            // Triggers come from control outputs (Audio beat, MIDI gate): video jacks never fire.
+            if j == 0 && mode == 2.0 { trigger = constant; }
             views.push(view.unwrap_or_else(|| (self.gpu.dummy.view.clone(), self.gpu.dummy.serial)));
         }
         for (i, p) in def.params.iter().enumerate() {
@@ -642,6 +664,20 @@ impl Renderer {
         let Some(Slot { instance: Instance::Shader(inst), .. }) = self.slots.get_mut(&id) else { return };
         if let Some(ring) = &inst.history { u[1] = [self.frame as f32, ring.head as f32, ring.frames() as f32, 0.0]; }
         else { u[1] = [self.frame as f32, 0.0, 0.0, 0.0]; }
+        if def.family == Some(Family::Trigger) {
+            let t = &mut inst.triggers;
+            let high = trigger >= 0.5;
+            if high && !t.high {
+                t.count = t.count.wrapping_add(1);
+                t.times.rotate_right(1);
+                t.times[0] = time;
+            }
+            t.high = high;
+            let age = |k: usize| ((time - t.times[k]) as f32).min(NEVER);
+            u[TRIGGER_SLOT] = [t.count as f32, 0.0, 0.0, 0.0];
+            u[TRIGGER_SLOT + 1] = [age(0), age(1), age(2), age(3)];
+            u[TRIGGER_SLOT + 2] = [age(4), age(5), age(6), age(7)];
+        }
         gpu.queue.write_buffer(&inst.uniforms, 0, bytemuck::cast_slice(&u));
         let mut key: Vec<u64> = views.iter().map(|(_, serial)| *serial).collect();
         if let Some(ring) = &inst.history { key.push(ring.serial); }
@@ -708,11 +744,12 @@ impl Renderer {
     }
 
     fn draw_main(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let output = self.patch.modules.iter().find(|m| m.def.native() == Some(Native::Output)).map(|m| m.id);
-        let (mode, constant, view) = output.map_or((0.0, 0.0, None), |id| self.jack((id, 0), 0.0));
+        let output = self.patch.modules.iter().find(|m| m.def.native() == Some(Native::Output));
+        let (mode, constant, view) = output.map_or((0.0, 0.0, None), |m| self.jack((m.id, 0), 0.0));
+        let grade = output.map_or([1.0, 0.0, 1.0], |m| [0, 1, 2].map(|p| self.modulated(m.id, &m.def, &m.values, p)));
         match view {
-            Some((view, _)) if mode == 1.0 => self.gpu.blitter.blit(encoder, &view, self.size(), self.main.target(), None, Fit::Stretch),
-            _ => clear(encoder, &self.main.view, if mode == 2.0 { constant } else { 0.0 }),
+            Some((view, _)) if mode == 1.0 => self.gpu.blitter.blit_graded(encoder, &view, self.size(), self.main.target(), grade),
+            _ => clear(encoder, &self.main.view, if mode == 2.0 { constant * grade[0] } else { 0.0 }),
         }
         self.gpu.blitter.blit(encoder, &self.main.view, self.main.size, self.main_preview.target(), None, Fit::Contain);
     }

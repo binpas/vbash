@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use vbash_core::def::{parse_shader, ModuleDef};
+use vbash_core::def::{parse_shader, Family, ModuleDef};
 
 use crate::{natives, shader};
 
@@ -20,7 +20,17 @@ macro_rules! builtin {
 const BUILTIN: &[(&str, &str)] = builtin!(
     "ramps.wgsl", "oscillator.wgsl", "shape.wgsl", "noise.wgsl", "mixer.wgsl", "keyer.wgsl", "colorize.wgsl", "rgb.wgsl",
     "split.wgsl", "transform.wgsl", "feedback.wgsl", "delay.wgsl", "vhs.wgsl", "rutt_etra.wgsl", "scope.wgsl",
-    "spectrum_bars.wgsl", "starfield.wgsl",
+    "spectrum_bars.wgsl", "starfield.wgsl", "crt.wgsl",
+    "programs/gen_plasma.wgsl", "programs/gen_rings.wgsl", "programs/gen_tunnel.wgsl", "programs/gen_grid.wgsl",
+    "programs/gen_cells.wgsl", "programs/gen_kaleido.wgsl", "programs/gen_waves.wgsl", "programs/gen_bars.wgsl",
+    "programs/gen_blobs.wgsl", "programs/gen_julia.wgsl",
+    "programs/efx_mirror.wgsl", "programs/efx_pixel.wgsl", "programs/efx_posterize.wgsl", "programs/efx_ripple.wgsl",
+    "programs/efx_rgbsplit.wgsl", "programs/efx_edges.wgsl", "programs/efx_swirl.wgsl", "programs/efx_thermal.wgsl",
+    "programs/mix_fade.wgsl", "programs/mix_lumakey.wgsl", "programs/mix_wipe.wgsl", "programs/mix_difference.wgsl",
+    "programs/mix_blend.wgsl", "programs/mix_displace.wgsl",
+    "programs/rast_lines.wgsl", "programs/rast_columns.wgsl", "programs/rast_dots.wgsl",
+    "programs/scope_line.wgsl", "programs/scope_bloom.wgsl", "programs/scope_bars.wgsl", "programs/scope_lissajous.wgsl",
+    "programs/trig_circles.wgsl", "programs/trig_bars.wgsl", "programs/trig_polygons.wgsl", "programs/trig_grid.wgsl",
 );
 
 #[derive(Clone, Debug, Default)]
@@ -71,14 +81,21 @@ impl Registry {
         registry
     }
 
-    /// The built-ins, then every `*.wgsl` in `user_dir` in file-name order.
+    /// The built-ins, then every `*.wgsl` under `user_dir`, subfolders included, in path order.
     pub fn load(user_dir: &Path) -> Registry {
         let mut registry = Self::builtins();
-        let mut files: Vec<PathBuf> = std::fs::read_dir(user_dir).into_iter().flatten().flatten().map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "wgsl")).collect();
-        files.sort_by_key(|p| file_name(p));
+        let mut files = Vec::new();
+        wgsl_files(user_dir, &mut files);
+        files.sort();
         for file in files { registry.reload_file(&file); }
         registry
+    }
+
+    /// The programs of a family, by name.
+    pub fn family(&self, family: Family) -> Vec<Arc<ModuleDef>> {
+        let mut defs: Vec<_> = self.entries.values().filter_map(|e| e.def.clone()).filter(|d| d.family == Some(family)).collect();
+        defs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        defs
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<ModuleDef>> { self.entries.get(id).and_then(|e| e.def.clone()) }
@@ -125,9 +142,27 @@ impl Registry {
     }
 }
 
+fn wgsl_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        if path.is_dir() { wgsl_files(&path, files); }
+        else if path.extension().is_some_and(|e| e == "wgsl") { files.push(path); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_list_by_family_and_keep_the_family_interface() {
+        let registry = Registry::builtins();
+        let gens = registry.family(Family::Gen);
+        assert_eq!(gens.len(), 10);
+        assert!(gens.windows(2).all(|w| w[0].name <= w[1].name));
+        let plasma = BUILTIN.iter().find(|(f, _)| *f == "programs/gen_plasma.wgsl").unwrap().1;
+        let broken = plasma.replacen("name = \"c\"", "name = \"cc\"", 1);
+        assert_eq!(compile("mine.wgsl", &broken).unwrap_err(), "mine.wgsl: family 'gen' needs param 'c'");
+    }
 
     #[test]
     fn all_builtins_validate() {

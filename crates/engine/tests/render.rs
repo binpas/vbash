@@ -8,7 +8,7 @@ use vbash_core::{
     def::parse_shader,
     patch::{Edit, ModuleId, Patch},
 };
-use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle};
+use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MidiEvent};
 
 const W: u32 = 64;
 const H: u32 = 36;
@@ -280,4 +280,94 @@ fn rutt_etra_lifts_lines_by_z() {
     assert!(flat[7..].iter().any(|&b| b > 128), "{flat:?}");
     let lifted = rutt_etra_bottom(true);
     assert!(lifted[2..].iter().all(|&b| b == 0), "{lifted:?}");
+}
+
+#[test]
+fn output_brightness_dims_and_blacks_out() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let ramps = add(&mut patch, &registry, "ramps");
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (ramps, "h"), (output, "in"));
+    set(&mut patch, output, "brightness", 0.5);
+    load(&engine, &patch);
+    let half = pixel(&settled(&engine), 63, 18)[0];
+    assert!((120..=135).contains(&half), "{half}");
+    set(&mut patch, output, "brightness", 0.0);
+    load(&engine, &patch);
+    assert_eq!(pixel(&settled(&engine), 63, 18), [0, 0, 0, 255]);
+}
+
+#[test]
+fn every_program_runs_fed_by_ramps() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let ramps = add(&mut patch, &registry, "ramps");
+    for family in vbash_core::def::Family::ALL {
+        for def in registry.family(family) {
+            patch.apply(Edit::Add { kind: def.clone(), position: None }).unwrap();
+            let program = patch.modules.last().unwrap().id;
+            for input in &def.inputs { connect(&mut patch, (ramps, "radial"), (program, input.name.as_str())); }
+        }
+    }
+    load(&engine, &patch);
+    for _ in 0..3 {
+        let bundle = next(&engine);
+        let errors: Vec<_> = bundle.events.iter().filter(|e| matches!(e, EngineEvent::ModuleError { .. })).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+#[test]
+fn crt_curvature_blacks_out_the_corners() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let osc = add(&mut patch, &registry, "oscillator");
+    let crt = add(&mut patch, &registry, "crt");
+    let output = add(&mut patch, &registry, "output");
+    set(&mut patch, osc, "shape", 3.0);
+    set(&mut patch, osc, "freq", 0.0);
+    set(&mut patch, crt, "curvature", 1.0);
+    for param in ["vignette", "scanlines", "mask_strength"] { set(&mut patch, crt, param, 0.0); }
+    connect(&mut patch, (osc, "out"), (crt, "in"));
+    connect(&mut patch, (crt, "out"), (output, "in"));
+    load(&engine, &patch);
+    let bundle = settled(&engine);
+    assert_eq!(pixel(&bundle, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(pixel(&bundle, W - 1, H - 1), [0, 0, 0, 255]);
+    assert!(pixel(&bundle, 32, 18)[0] > 200, "{:?}", pixel(&bundle, 32, 18));
+}
+
+#[test]
+fn trigger_programs_count_rising_edges_from_a_midi_gate() {
+    // A trigger program that paints the whole frame with its trigger count / 255.
+    let text = "//! id = \"count\"\n//! name = \"Count\"\n//! category = \"generator\"\n//! family = \"trigger\"\n\
+        //! type = \"geometry\"\n//! geometry = { primitive = \"triangles\", vertices = 3 }\n\
+        //! [[inputs]]\n//! name = \"trigger\"\n//! kind = \"mono\"\n".to_owned()
+        + &["a", "b", "c", "speed"].map(|p| format!("//! [[params]]\n//! name = \"{p}\"\n//! min = 0\n//! max = 1\n//! cv = true\n")).concat()
+        + "//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n\
+        fn vertex(v: u32, i: u32) -> Point {\n\
+            var corners = array<vec2f, 3>(vec2f(-3.0, -3.0), vec2f(3.0, -3.0), vec2f(0.0, 3.0));\n\
+            return Point(corners[v], vec3f(f32(trigger_count()) / 255.0), 1.0, 1.0);\n}\n";
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let midi = add(&mut patch, &registry, "midi");
+    patch.apply(Edit::Add { kind: Arc::new(parse_shader("count.wgsl", &text).unwrap()), position: None }).unwrap();
+    let count = patch.modules.last().unwrap().id;
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (midi, "gate"), (count, "trigger"));
+    connect(&mut patch, (count, "out"), (output, "in"));
+    load(&engine, &patch);
+    settled(&engine);
+    // Gate 0, 1, 0, 1: two rising edges.
+    for message in [[0x90, 60, 100], [0x80, 60, 0], [0x90, 62, 90]] {
+        engine.send(EngineMsg::Midi(MidiEvent::parse(&message).unwrap()));
+        next(&engine);
+        next(&engine);
+    }
+    assert_eq!(pixel(&settled(&engine), 32, 18)[0], 2);
 }

@@ -9,14 +9,16 @@
 
 use std::fmt::Write as _;
 
-use vbash_core::def::{Body, HistorySource, ModuleDef, PortKind, Primitive};
+use vbash_core::def::{Body, Family, HistorySource, ModuleDef, PortKind, Primitive};
 
-/// Uniform slots: 0 frame, 1 history, 2.. jacks, 16.. params, 48..50 audio.
+/// Uniform slots: 0 frame, 1 history, 2.. jacks, 16.. params, 48..50 audio, 50..53 triggers.
 pub const UNIFORM_SLOTS: usize = 64;
 pub const JACK_SLOT: usize = 2;
 pub const PARAM_SLOT: usize = 16;
 /// `(level, low, mid, high)` and `(beat, beat count, seconds since the beat, 0)`.
 pub const AUDIO_SLOT: usize = 48;
+/// `(trigger count, 0, 0, 0)`, then the ages of the last eight triggers, newest first.
+pub const TRIGGER_SLOT: usize = 50;
 /// The texture binding of the history ring in group 1.
 pub const HISTORY_BINDING: u32 = 15;
 /// The audio texture in group 0: row 0 the waveform (r left, g right), row 1 the log spectrum.
@@ -51,6 +53,15 @@ fn audio_high() -> f32 {{ return vb_u[{a}].w; }}
 fn audio_beat() -> bool {{ return vb_u[{b}].x > 0.5; }}
 fn beat_count() -> u32 {{ return u32(vb_u[{b}].y); }}
 fn since_beat() -> f32 {{ return vb_u[{b}].z; }}
+");
+    }
+    if def.family == Some(Family::Trigger) {
+        let (c, a) = (TRIGGER_SLOT, TRIGGER_SLOT + 1);
+        let _ = write!(s, "\
+fn trigger_count() -> u32 {{ return u32(vb_u[{c}].x); }}
+fn trigger_age(k: u32) -> f32 {{ return vb_u[{a} + min(k, 7u) / 4u][min(k, 7u) % 4u]; }}
+fn since_trigger() -> f32 {{ return trigger_age(0u); }}
+fn trigger_seed(k: u32) -> f32 {{ return fract(sin(f32(k) * 78.233 + 1.7) * 43758.5453); }}
 ");
     }
     s.push_str(concat!(

@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "gen_tunnel", "params": { "a": 0.3, "b": 0.4, "c": 0.6, "speed": 1.0 }, "settings": {} },
+    { "id": 2, "kind": "gen_cells", "params": { "a": 0.4, "b": 0.3, "c": 0.1, "speed": 0.6 }, "settings": {} },
+    { "id": 3, "kind": "lfo", "params": { "rate": 0.15 }, "settings": {} },
+    { "id": 4, "kind": "mix_lumakey", "params": { "a": 0.4, "a.amount": 0.3, "b": 0.25, "c": 0.0, "speed": 0.0 }, "settings": {} },
+    { "id": 5, "kind": "efx_mirror", "params": { "a": 0.5, "b": 0.5, "c": 1.0, "speed": 0.3 }, "settings": {} },
+    { "id": 6, "kind": "output", "params": {}, "settings": {} },
+    { "id": 7, "kind": "crt", "params": { "curvature": 0.35, "glow": 0.4 }, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 4, "port": "a_in" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 4, "port": "b_in" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "a" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "in" } },
+    { "from": { "module": 5, "port": "out" }, "to": { "module": 7, "port": "in" } },
+    { "from": { "module": 7, "port": "out" }, "to": { "module": 6, "port": "in" } }
+  ],
+  "midi": []
+}

@@ -16,9 +16,9 @@ use gpui_kit::{
     MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, SharedString, StyleRefinement, Window,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{button::{Button, ButtonVariants}, tooltip::Tooltip, ActiveTheme, Sizable, Theme};
+use gpui_kit::component::{button::{Button, ButtonVariants}, tooltip::Tooltip, ActiveTheme, Selectable, Sizable, Theme};
 use vbash_core::{
-    def::{Category, ModuleDef, Native, PortKind, Scale, SlotSpec},
+    def::{Category, Family, ModuleDef, Native, PortKind, Scale, SlotSpec, PROGRAM_ACTIONS},
     patch::{Edit, Module, ModuleId},
 };
 
@@ -47,17 +47,25 @@ fn panel_width(def: &ModuleDef) -> Pixels {
     px((columns(def) as f32 * COLUMN).max(MIN_FACE) + PANEL_EDGES)
 }
 
-/// A module being dragged: a new one from the library, or one on the board.
+/// Every program has a, b, c and speed: four knob columns.
+fn program_width() -> Pixels { px((4.0 * COLUMN).max(MIN_FACE) + PANEL_EDGES) }
+
+/// A module being dragged: a new one from the library, a random program of a family, or one on the board.
 #[derive(Clone)]
 enum ModuleDrag {
     New(Arc<ModuleDef>),
+    Program(Family),
     Existing { id: ModuleId, name: SharedString },
 }
 
 impl Render for ModuleDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let name = match self { Self::New(def) => SharedString::from(def.name.clone()), Self::Existing { name, .. } => name.clone() };
+        let name = match self {
+            Self::New(def) => SharedString::from(def.name.clone()),
+            Self::Program(family) => family.label().into(),
+            Self::Existing { name, .. } => name.clone(),
+        };
         div().px_3().py_1().rounded_sm().bg(theme.secondary).border_1().border_color(palette::orange(theme))
             .text_sm().text_color(palette::orange(theme)).child(name)
     }
@@ -197,6 +205,10 @@ impl PatchView {
                         let position = Some(surface.new_position(mouse, panel_width(def)));
                         this.send(Command::Edit(Edit::Add { kind: def.clone(), position }), window, cx);
                     }
+                    ModuleDrag::Program(family) => {
+                        let position = Some(surface.new_position(mouse, program_width()));
+                        this.send(Command::AddProgram { family: *family, position }, window, cx);
+                    }
                     ModuleDrag::Existing { id, .. } => {
                         for (id, position) in surface.move_panel(*id, mouse).unwrap_or_default() {
                             this.send(Command::Edit(Edit::Arrange(id, position)), window, cx);
@@ -220,12 +232,34 @@ impl PatchView {
             .flex_1().min_w_0().flex().items_center().gap_2().cursor_grab()
             .child(grip)
             .child(div().min_w_0().truncate().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(palette::orange(theme))
-                .child(def.name.clone()))
+                .child(def.family.map_or_else(|| def.name.clone(), |f| format!("{} · {}", f.label(), def.name))))
             .on_mouse_down(MouseButton::Left, move |event, _, _| surface.grab(id, event.position))
             .on_drag(ModuleDrag::Existing { id, name: def.name.clone().into() }, |drag, _, _, cx| cx.new(|_| drag.clone()));
         let remove = Button::new(SharedString::from(format!("module-remove-{}", id.0))).ghost().xsmall()
             .icon(IconName::Close).tooltip("Remove")
             .on_click(sender(cx, move || Command::Edit(Edit::Remove(id))));
+        let programs = def.family.map(|_| {
+            let base = def.slot_count();
+            let tips = ["Previous program", "Next program", "Random program"];
+            div().flex().children((0..PROGRAM_ACTIONS.len()).map(|k| {
+                let slot = (base + k) as u16;
+                let name = ["prev", "next", "random"][k];
+                let button = Button::new(SharedString::from(format!("program-{name}-{}", id.0))).ghost().xsmall();
+                let button = match k { 0 => button.icon(IconName::ChevronLeft), 1 => button.icon(IconName::ChevronRight), _ => button.label("?") };
+                let tip = match session.patch.binding(id, slot) {
+                    Some(b) => format!("{} (CC{})", tips[k], b.cc),
+                    None => tips[k].to_owned(),
+                };
+                let learning = session.learning;
+                button.selected(session.learn == Some((id, slot))).tooltip(tip)
+                    .on_click(sender(cx, move || if learning { Command::LearnTarget(id, slot) } else { Command::Program { module: id, action: k } }))
+            }))
+        });
+        let learn_cc = (def.native() == Some(Native::Midi)).then(|| {
+            Button::new(SharedString::from(format!("midi-learn-cc-{}", id.0))).ghost().xsmall().label("Learn CC")
+                .selected(session.cc_learn == Some(id)).tooltip("Move a control: its CC and channel set this module's")
+                .on_click(sender(cx, move || Command::LearnCc(id)))
+        });
         let image = if def.native() == Some(Native::Output) {
             images.main_preview()
         } else {
@@ -278,7 +312,7 @@ impl PatchView {
         let error = session.registry.entries.get(&module.kind).and_then(|e| e.error.clone())
             .or_else(|| session.module_errors.get(&id).cloned());
         let body = div().flex().flex_col().gap_1().px_1().pb_1()
-            .child(div().flex().items_center().gap_1().py_1().child(title).child(remove))
+            .child(div().flex().items_center().gap_1().py_1().child(title).children(programs).children(learn_cc).child(remove))
             .when(show_preview, |body| body.child(preview(image)))
             .child(div().mx_auto().grid().grid_cols(columns(def) as u16).gap_x_1().gap_y_2().children(dials))
             .child(jacks)
@@ -420,14 +454,17 @@ impl ModuleLibrary {
     pub fn render<V: Owner>(&self, session: &Session, cx: &mut Context<V>) -> AnyElement {
         let entries = &session.registry.entries;
         let groups = Category::ALL.into_iter().filter_map(|category| {
-            let members: Vec<_> = entries.iter().filter(|(_, e)| e.def.as_ref().is_some_and(|d| d.category == category)).collect();
+            let members: Vec<_> = entries.iter()
+                .filter(|(_, e)| e.def.as_ref().is_some_and(|d| d.category == category && d.family.is_none())).collect();
             (!members.is_empty()).then(|| self.group(category.id(), category.label(), category as u16, &members, cx).into_any_element())
         }).collect::<Vec<_>>();
+        let families: Vec<_> = Family::ALL.into_iter().map(|f| (f, session.registry.family(f).len())).filter(|(_, n)| *n > 0).collect();
         let broken: Vec<_> = entries.iter().filter(|(_, e)| e.def.is_none()).collect();
         div().flex().flex_col().gap_2()
             .child(heading("Modules"))
             .child(dim("Drag onto the board, or click to add.", cx))
             .children(groups)
+            .when(!families.is_empty(), |list| list.child(self.programs(&families, cx)))
             .when(!broken.is_empty(), |list| list.child(self.group("broken", "Not loaded", 15, &broken, cx)))
             .into_any_element()
     }
@@ -484,6 +521,43 @@ impl ModuleLibrary {
         div().flex().flex_col().gap_1().child(header)
             .when(expanded, |group| group.child(div().flex().flex_col().gap_1().pl_2().children(items)))
     }
+
+    /// One entry per family: dragging or clicking adds a random program of it.
+    fn programs<V: Owner>(&self, families: &[(Family, usize)], cx: &mut Context<V>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let bit = 1 << 14;
+        let expanded = self.collapsed.get() & bit == 0;
+        let collapsed = self.collapsed.clone();
+        let header = Button::new("module-category-programs").ghost().small().w_full().justify_start()
+            .icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+            .label("Programs")
+            .on_click(cx.listener(move |_: &mut V, _, _, cx| {
+                collapsed.set(collapsed.get() ^ bit);
+                cx.notify();
+            }));
+        let items = families.iter().map(|&(family, count)| {
+            let label = div().flex().items_center().gap_2().px_2().py_1p5()
+                .child(led(palette::orange(&theme)))
+                .child(div().flex_1().truncate().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(family.label()))
+                .child(div().text_xs().text_color(theme.muted_foreground).child(count.to_string()));
+            let pointed = self.pointed.clone();
+            let key = format!("family:{}", family.id());
+            plate(label, theme.border, &theme).id(SharedString::from(format!("module-library-family-{}", family.id()))).test_support()
+                .on_hover(cx.listener(move |_: &mut V, inside: &bool, _, cx| {
+                    if *inside && pointed.borrow().as_ref() != Some(&key) {
+                        *pointed.borrow_mut() = Some(key.clone());
+                        cx.notify();
+                    }
+                }))
+                .cursor_grab()
+                .on_drag(ModuleDrag::Program(family), |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| {
+                    this.send(Command::AddProgram { family, position: None }, window, cx);
+                }))
+        }).collect::<Vec<_>>();
+        div().flex().flex_col().gap_1().child(header)
+            .when(expanded, |group| group.child(div().flex().flex_col().gap_1().pl_2().children(items)))
+    }
 }
 
 /// What a module does and its jacks.
@@ -503,5 +577,17 @@ pub(super) fn module_info(def: Option<Arc<ModuleDef>>, cx: &App) -> AnyElement {
         .child(def.description.clone())
         .child(dim(format!("In: {inputs}"), cx))
         .child(dim(format!("Out: {outputs}"), cx))
+        .into_any_element()
+}
+
+/// What a program family is, and its programs.
+pub(super) fn family_info(family: Family, programs: &[Arc<ModuleDef>], cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let names = programs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
+    div().id("module-info").max_h(px(320.)).overflow_y_scroll().flex().flex_col().gap_1().p_2().rounded_md()
+        .border_1().border_color(theme.border).bg(theme.foreground.opacity(0.04)).text_sm()
+        .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(palette::orange(theme)).child(family.label()))
+        .child(family.description())
+        .child(dim(format!("Programs: {names}"), cx))
         .into_any_element()
 }

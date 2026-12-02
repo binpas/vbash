@@ -58,7 +58,7 @@ pub struct SettingDef {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Native { Lfo, Audio, Spectrum, Camera, Movie, Output, Blur }
+pub enum Native { Lfo, Audio, Spectrum, Midi, Camera, Movie, Output, Blur }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
@@ -131,6 +131,67 @@ impl Category {
     fn parse(id: &str) -> Option<Self> { Self::ALL.into_iter().find(|c| c.id() == id) }
 }
 
+/// A program family: interchangeable programs with the same jacks and knobs a, b, c and speed,
+/// which swap in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Family { Gen, Efx, Mix, Rast, Scope, Trigger }
+
+/// The CV params every program has.
+pub const PROGRAM_PARAMS: [&str; 4] = ["a", "b", "c", "speed"];
+/// The MIDI-learnable program actions, as slot names after a program's slots: previous, next, random.
+pub const PROGRAM_ACTIONS: [&str; 3] = ["program.prev", "program.next", "program.random"];
+
+impl Family {
+    pub const ALL: [Family; 6] = [Self::Gen, Self::Efx, Self::Mix, Self::Rast, Self::Scope, Self::Trigger];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Gen => "gen",
+            Self::Efx => "efx",
+            Self::Mix => "mix",
+            Self::Rast => "rast",
+            Self::Scope => "scope",
+            Self::Trigger => "trigger",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gen => "Gen",
+            Self::Efx => "Efx",
+            Self::Mix => "Mix",
+            Self::Rast => "Raster",
+            Self::Scope => "Scope",
+            Self::Trigger => "Trigger",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Gen => "Generator programs. Step through them with the arrows, or roll the dice.",
+            Self::Efx => "Effect programs for one input. Step through them with the arrows, or roll the dice.",
+            Self::Mix => "Programs that mix two inputs. Step through them with the arrows, or roll the dice.",
+            Self::Rast => "Programs that redraw the input as lines and dots. Step through them with the arrows, or roll the dice.",
+            Self::Scope => "Audio scope programs. Step through them with the arrows, or roll the dice.",
+            Self::Trigger => "Programs that draw a shape on each trigger. Step through them with the arrows, or roll the dice.",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<Self> { Self::ALL.into_iter().find(|f| f.id() == id) }
+
+    /// The inputs every program of the family has.
+    fn inputs(self) -> &'static [(&'static str, PortKind)] {
+        match self {
+            Self::Gen | Self::Scope => &[],
+            Self::Efx | Self::Rast => &[("in", PortKind::Rgb)],
+            Self::Mix => &[("a_in", PortKind::Rgb), ("b_in", PortKind::Rgb)],
+            Self::Trigger => &[("trigger", PortKind::Mono)],
+        }
+    }
+
+    fn geometry(self) -> bool { matches!(self, Self::Rast | Self::Scope | Self::Trigger) }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModuleDef {
     pub id: String,
@@ -149,6 +210,8 @@ pub struct ModuleDef {
     pub audio: bool,
     /// Set for geometry modules.
     pub geometry: Option<Geometry>,
+    /// Set for programs.
+    pub family: Option<Family>,
 }
 
 /// The range and stepping of one param slot.
@@ -233,15 +296,19 @@ impl ModuleDef {
     /// The param a slot belongs to, and whether it is the CV amount slot.
     pub fn slot_param(&self, slot: usize) -> Option<(&ParamDef, bool)> {
         if let Some(p) = self.params.get(slot) { return Some((p, false)); }
-        self.cv_params().nth(slot - self.params.len()).map(|(_, p)| (p, true))
+        self.cv_params().nth(slot.checked_sub(self.params.len())?).map(|(_, p)| (p, true))
     }
 
-    /// The file key of a slot: the param name, or `<name>.amount`.
+    /// The file key of a slot: the param name, `<name>.amount`, or a program action.
     pub fn slot_name(&self, slot: usize) -> Option<String> {
+        if let Some(action) = self.program_action(slot) { return Some(PROGRAM_ACTIONS[action].into()); }
         self.slot_param(slot).map(|(p, amount)| if amount { format!("{}.amount", p.name) } else { p.name.clone() })
     }
 
     pub fn slot_index(&self, key: &str) -> Option<usize> {
+        if self.family.is_some() && let Some(k) = PROGRAM_ACTIONS.iter().position(|a| *a == key) {
+            return Some(self.slot_count() + k);
+        }
         if let Some(name) = key.strip_suffix(".amount") {
             return self.cv_params().position(|(_, p)| p.name == name).map(|k| self.params.len() + k);
         }
@@ -251,6 +318,17 @@ impl ModuleDef {
     /// The amount slot of the param with index `param`, if it has CV.
     pub fn amount_slot(&self, param: usize) -> Option<usize> {
         self.cv_params().position(|(k, _)| k == param).map(|k| self.params.len() + k)
+    }
+
+    /// The program action a MIDI slot past the knob slots triggers, as an index into [`PROGRAM_ACTIONS`].
+    pub fn program_action(&self, slot: usize) -> Option<usize> {
+        let k = slot.checked_sub(self.slot_count())?;
+        (self.family.is_some() && k < PROGRAM_ACTIONS.len()).then_some(k)
+    }
+
+    /// How many slots a MIDI binding can target: the knob slots, then a program's actions.
+    pub fn midi_slot_count(&self) -> usize {
+        self.slot_count() + if self.family.is_some() { PROGRAM_ACTIONS.len() } else { 0 }
     }
 
     pub fn default_values(&self) -> Vec<f32> { (0..self.slot_count()).map(|s| self.slot_spec(s).default).collect() }
@@ -274,6 +352,10 @@ struct Header {
     kind: Option<String>,
     #[serde(default)]
     geometry: Option<GeometryHeader>,
+    #[serde(default)]
+    family: Option<String>,
+    #[serde(default)]
+    labels: Option<Vec<String>>,
     #[serde(default)]
     inputs: Vec<PortHeader>,
     #[serde(default)]
@@ -414,6 +496,17 @@ fn build(source: &str) -> Result<ModuleDef, String> {
         (other, _) => return Err(format!("unknown type '{other}'")),
     };
     if params.len() > MAX_PARAMS { return Err(format!("at most {MAX_PARAMS} params")); }
+    let family = header.family.map(|id| {
+        let family = Family::parse(&id).ok_or(format!("unknown family '{id}'"))?;
+        program(family, &inputs, &params, &outputs, geometry.is_some()).map(|()| family)
+    }).transpose()?;
+    if let Some(labels) = header.labels {
+        if family.is_none() { return Err("labels needs a family".into()); }
+        if labels.len() != 3 { return Err("labels needs three names, for a, b and c".into()); }
+        for (name, label) in ["a", "b", "c"].into_iter().zip(labels) {
+            if let Some(p) = params.iter_mut().find(|p| p.name == name) { p.label = label; }
+        }
+    }
     let history = header.history.map(|h| {
         let source = match (h.input, h.output) {
             (Some(name), None) if inputs.iter().any(|p| p.name == name) => HistorySource::Input(name),
@@ -426,7 +519,35 @@ fn build(source: &str) -> Result<ModuleDef, String> {
         Ok(History { source, frames: h.frames })
     }).transpose()?;
     Ok(ModuleDef { id: header.id, name: header.name, category, description: header.description, inputs, params, outputs,
-        history, settings: Vec::new(), body: Body::Shader(source.to_owned()), revision: 0, audio: header.audio, geometry })
+        history, settings: Vec::new(), body: Body::Shader(source.to_owned()), revision: 0, audio: header.audio, geometry, family })
+}
+
+/// Checks a program against its family's interface.
+fn program(family: Family, inputs: &[PortDef], params: &[ParamDef], outputs: &[PortDef], geometry: bool) -> Result<(), String> {
+    let id = family.id();
+    if family.geometry() != geometry {
+        return Err(format!("family '{id}' needs type = \"{}\"", if family.geometry() { "geometry" } else { "shader" }));
+    }
+    let wanted = family.inputs();
+    if inputs.len() != wanted.len() || !inputs.iter().zip(wanted).all(|(p, (name, kind))| p.name == *name && p.kind == *kind) {
+        let names: Vec<_> = wanted.iter().map(|(name, _)| format!("'{name}'")).collect();
+        return Err(if names.is_empty() { format!("family '{id}' takes no inputs") }
+            else { format!("family '{id}' takes the inputs {}", names.join(", ")) });
+    }
+    for name in PROGRAM_PARAMS {
+        match params.iter().find(|p| p.name == name) {
+            None => return Err(format!("family '{id}' needs param '{name}'")),
+            Some(p) if !p.cv => return Err(format!("family '{id}': param '{name}' needs cv = true")),
+            Some(_) => {}
+        }
+    }
+    if let Some(p) = params.iter().find(|p| p.cv && !PROGRAM_PARAMS.contains(&p.name.as_str())) {
+        return Err(format!("family '{id}': only a, b, c and speed have cv, not '{}'", p.name));
+    }
+    if outputs.len() != 1 || outputs[0].name != "out" || outputs[0].kind != PortKind::Rgb {
+        return Err(format!("family '{id}' needs one rgb output 'out'"));
+    }
+    Ok(())
 }
 
 /// Checks a geometry header and adds the `blend` and `background` params.

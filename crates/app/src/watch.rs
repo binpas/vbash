@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Watches the user modules folder for changed `*.wgsl` files.
+//! Watches the user modules folder, subfolders included, for changed `*.wgsl` files.
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,6 @@ pub fn watch(dir: &Path) -> Option<(notify::RecommendedWatcher, async_channel::R
             let _ = tx.try_send(path);
         }
     }).ok()?;
-    watcher.watch(dir, notify::RecursiveMode::NonRecursive).ok()?;
+    watcher.watch(dir, notify::RecursiveMode::Recursive).ok()?;
     Some((watcher, rx))
 }

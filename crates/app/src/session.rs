@@ -10,8 +10,8 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use vbash_core::{def::PortKind, patch::{Change, Edit, MidiBinding, ModuleId, Patch}};
-use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format};
+use vbash_core::{def::{Family, PortKind}, patch::{Change, Edit, MidiBinding, ModuleId, Patch}};
+use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MidiEvent};
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -30,8 +30,15 @@ pub enum Command {
     ToggleRelative,
     LearnTarget(ModuleId, u16),
     ClearBinding,
-    Midi { channel: u8, cc: u8, value: u8 },
+    /// A MIDI message: MIDI modules get every one; control changes also drive learn and bindings.
+    Midi(MidiEvent),
+    /// The next control change sets this MIDI module's CC and channel; again to cancel.
+    LearnCc(ModuleId),
     ModulesChanged(Vec<PathBuf>),
+    /// Adds a random program of a family.
+    AddProgram { family: Family, position: Option<[u16; 2]> },
+    /// Swaps a program for the previous, next or a random one of its family: an index into `PROGRAM_ACTIONS`.
+    Program { module: ModuleId, action: usize },
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -78,6 +85,10 @@ pub struct Session {
     /// The user modules folder the watcher follows.
     pub modules_dir: PathBuf,
     settings_path: Option<PathBuf>,
+    /// For random programs.
+    rng: u64,
+    /// The MIDI module whose CC the next control change sets.
+    pub cc_learn: Option<ModuleId>,
 }
 
 impl Session {
@@ -94,7 +105,9 @@ impl Session {
         let status = if engine.is_none() { NO_GPU.to_owned() } else { String::new() };
         let mut session = Session { patch: Patch::default(), registry: Registry::load(&modules_dir), engine, path: None,
             modified: false, format, audio_device, learning: false, learn: None, learn_last: None, encoder_positions: HashMap::new(),
-            recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path };
+            recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path,
+            rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
+            cc_learn: None };
         session.send(EngineMsg::SetFormat(format));
         session.send(EngineMsg::SetAudioDevice(session.audio_device.clone()));
         if let Some(path) = settings.last_patch.filter(|p| p.exists()) {
@@ -178,7 +191,22 @@ impl Session {
             Command::ClearBinding => {
                 if let Some((module, slot)) = self.learn { self.edit(Edit::Unbind { module, slot })?; }
             }
-            Command::Midi { channel, cc, value } => self.midi(channel, cc, value)?,
+            Command::Midi(event) => {
+                self.send(EngineMsg::Midi(event));
+                if !event.is_cc() { return Ok(()); }
+                match self.cc_learn.take() {
+                    Some(module) => {
+                        let slots = self.patch.module(module).map(|m| (m.def.slot_index("cc"), m.def.slot_index("channel")));
+                        if let Some((Some(cc), Some(channel))) = slots {
+                            self.edit(Edit::SetParam { module, slot: cc as u16, value: f32::from(event.data1) })?;
+                            self.edit(Edit::SetParam { module, slot: channel as u16, value: f32::from(event.channel + 1) })?;
+                            self.status = format!("MIDI: CC{} on channel {}", event.data1, event.channel + 1);
+                        }
+                    }
+                    None => self.midi(event.channel, event.data1, event.data2)?,
+                }
+            }
+            Command::LearnCc(module) => self.cc_learn = if self.cc_learn == Some(module) { None } else { Some(module) },
             Command::ModulesChanged(paths) => {
                 for path in paths {
                     match self.registry.reload_file(&path) {
@@ -195,6 +223,13 @@ impl Session {
                 }
                 self.load();
             }
+            Command::AddProgram { family, position } => {
+                let programs = self.registry.family(family);
+                if programs.is_empty() { return Err(format!("No {} programs", family.label())); }
+                let kind = programs[self.random(programs.len())].clone();
+                self.edit(Edit::Add { kind, position })?;
+            }
+            Command::Program { module, action } => self.program(module, action)?,
         }
         Ok(())
     }
@@ -222,6 +257,35 @@ impl Session {
         (module.values[slot] == def.slot_spec(slot).default).then_some((to.0, slot as u16))
     }
 
+    /// A random index below `n`.
+    fn random(&mut self, n: usize) -> usize {
+        // xorshift64
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng % n as u64) as usize
+    }
+
+    /// Swaps a program: action 0 the previous of its family, 1 the next, 2 a random other one.
+    fn program(&mut self, module: ModuleId, action: usize) -> Result<(), String> {
+        let Some(family) = self.patch.module(module).and_then(|m| m.def.family) else { return Ok(()) };
+        let programs = self.registry.family(family);
+        let kind = &self.patch.module(module).expect("module exists").kind;
+        let current = programs.iter().position(|d| d.id == *kind);
+        let n = programs.len();
+        let index = match (action, current) {
+            (_, _) if n == 0 => return Ok(()),
+            (0, Some(i)) => (i + n - 1) % n,
+            (1, Some(i)) => (i + 1) % n,
+            (2, Some(i)) if n > 1 => (i + 1 + self.random(n - 1)) % n,
+            (_, Some(i)) => i,
+            (_, None) => 0,
+        };
+        let kind = programs[index].clone();
+        self.status = format!("{}: {}", family.label(), kind.name);
+        self.edit(Edit::Swap { module, kind })
+    }
+
     fn midi(&mut self, channel: u8, cc: u8, value: u8) -> Result<(), String> {
         if self.learning {
             let Some((module, slot)) = self.learn else { return Ok(()) };
@@ -231,10 +295,17 @@ impl Session {
             self.learn_last = Some((channel, cc, value));
             return self.edit(Edit::Bind(MidiBinding { channel, cc, module, slot, relative: repeat || known }));
         }
+        let mut actions = Vec::new();
         let targets: Vec<(ModuleId, u16, f32, Option<f32>)> = self.patch.midi.iter().filter(|b| (b.channel, b.cc) == (channel, cc))
             .filter_map(|b| {
                 let module = self.patch.module(b.module)?;
                 let slot = usize::from(b.slot);
+                if let Some(action) = module.def.program_action(slot) {
+                    // Buttons act on press; encoders turned down run next and previous the other way.
+                    let steps = if b.relative { relative_steps(value) } else { i32::from(value > 0) };
+                    if steps != 0 { actions.push((b.module, if steps < 0 && action < 2 { 1 - action } else { action })); }
+                    return None;
+                }
                 let spec = module.def.slot_spec(slot);
                 if !b.relative { return Some((b.module, b.slot, spec.from_unit(f32::from(value) / 127.0), None)); }
                 let current = *module.values.get(slot)?;
@@ -248,6 +319,7 @@ impl Session {
             if let Some(position) = position { self.encoder_positions.insert((module, slot), position); }
             self.edit(Edit::SetParam { module, slot, value })?;
         }
+        for (module, action) in actions { self.program(module, action)?; }
         Ok(())
     }
 
@@ -322,7 +394,19 @@ mod tests {
     }
 
     fn midi(session: &mut Session, values: &[u8]) {
-        for &value in values { session.apply(Command::Midi { channel: 0, cc: 71, value }).unwrap(); }
+        for &value in values { session.apply(Command::Midi(MidiEvent::cc(0, 71, value))).unwrap(); }
+    }
+
+    #[test]
+    fn learn_cc_sets_a_midi_modules_cc_and_channel() {
+        let mut s = session_with("midi");
+        s.apply(Command::LearnCc(ModuleId(1))).unwrap();
+        s.apply(Command::Midi(MidiEvent::parse(&[0x92, 60, 100]).unwrap())).unwrap();
+        assert_eq!(s.cc_learn, Some(ModuleId(1)));
+        s.apply(Command::Midi(MidiEvent::cc(2, 74, 10))).unwrap();
+        let m = &s.patch.modules[0];
+        assert_eq!((m.values[m.def.slot_index("cc").unwrap()], m.values[m.def.slot_index("channel").unwrap()]), (74.0, 3.0));
+        assert_eq!(s.cc_learn, None);
     }
 
     #[test]
@@ -348,7 +432,7 @@ mod tests {
         let octaves = s.patch.modules[0].def.slot_index("octaves").unwrap() as u16;
         s.apply(Command::LearnMode(true)).unwrap();
         s.apply(Command::LearnTarget(ModuleId(1), octaves)).unwrap();
-        s.apply(Command::Midi { channel: 0, cc: 71, value: 1 }).unwrap();
+        s.apply(Command::Midi(MidiEvent::cc(0, 71, 1))).unwrap();
         s.apply(Command::ToggleRelative).unwrap();
         s.apply(Command::LearnMode(false)).unwrap();
         // Octaves 1..6 from 3: one octave is 40 ticks of 1/200, and the value rounds over halfway, after 20.

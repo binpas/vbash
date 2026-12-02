@@ -100,7 +100,8 @@ impl Fit {
 }
 
 const BLIT_WGSL: &str = r#"
-struct Fit { scale: vec2f, offset: vec2f }
+// grade: brightness, hue turn, saturation, and 1 to apply them.
+struct Fit { scale: vec2f, offset: vec2f, grade: vec4f }
 @group(0) @binding(0) var<uniform> fit: Fit;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
@@ -115,13 +116,25 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 @fragment fn fs(v: V) -> @location(0) vec4f {
     let uv = v.uv * fit.scale + fit.offset;
     if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return vec4f(0.0, 0.0, 0.0, 1.0); }
-    return vec4f(textureSampleLevel(src, samp, uv, 0.0).rgb, 1.0);
+    var c = textureSampleLevel(src, samp, uv, 0.0).rgb;
+    if (fit.grade.w > 0.5) {
+        // Turn the hue in YIQ, then set saturation and brightness.
+        let y = dot(c, vec3f(0.299, 0.587, 0.114));
+        let iq = vec2f(dot(c, vec3f(0.596, -0.274, -0.322)), dot(c, vec3f(0.211, -0.523, 0.312)));
+        let a = fit.grade.y * 6.283185307179586;
+        let t = vec2f(iq.x * cos(a) - iq.y * sin(a), iq.x * sin(a) + iq.y * cos(a)) * fit.grade.z;
+        c = max(vec3f(y + 0.956 * t.x + 0.621 * t.y, y - 0.272 * t.x - 0.647 * t.y, y - 1.106 * t.x + 1.703 * t.y), vec3f(0.0))
+            * fit.grade.x;
+    }
+    return vec4f(c, 1.0);
 }
 "#;
 
 /// Uniform slots per frame; each blit takes one.
 const BLIT_SLOTS: u64 = 1024;
 const SLOT: u64 = 256;
+/// The blit uniform: the fit transform and the grade.
+const UNIFORM: u64 = 32;
 
 /// Fits a texture into a target, one pipeline per target format.
 pub struct Blitter {
@@ -143,7 +156,7 @@ impl Blitter {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(16) },
+                        min_binding_size: wgpu::BufferSize::new(UNIFORM) },
                     count: None,
                 },
                 texture_entry(1, wgpu::TextureViewDimension::D2),
@@ -171,19 +184,34 @@ impl Blitter {
     pub fn blit(&self, encoder: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, src_size: [u32; 2], dst: Target<'_>,
         rect: Option<[u32; 4]>, fit: Fit)
     {
+        self.draw(encoder, src, src_size, dst, rect, fit, [1.0, 0.0, 1.0, 0.0]);
+    }
+
+    /// Stretches `src` over `dst` with brightness, a hue turn (−0.5..0.5) and saturation.
+    pub fn blit_graded(&self, encoder: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, src_size: [u32; 2], dst: Target<'_>,
+        [brightness, hue, saturation]: [f32; 3])
+    {
+        let identity = brightness == 1.0 && hue == 0.0 && saturation == 1.0;
+        self.draw(encoder, src, src_size, dst, None, Fit::Stretch, [brightness, hue, saturation, if identity { 0.0 } else { 1.0 }]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(&self, encoder: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, src_size: [u32; 2], dst: Target<'_>,
+        rect: Option<[u32; 4]>, fit: Fit, grade: [f32; 4])
+    {
         let Some((_, pipeline)) = self.pipelines.iter().find(|(f, _)| *f == dst.format) else { return };
         let offset = self.cursor.get();
         if offset >= BLIT_SLOTS * SLOT { return; }
         self.cursor.set(offset + SLOT);
         let area = rect.unwrap_or([0, 0, dst.size[0], dst.size[1]]);
-        let transform = fit.transform(src_size, [area[2], area[3]]);
-        self.queue.write_buffer(&self.arena, offset, bytemuck::cast_slice(&transform));
+        let [a, b, c, d] = fit.transform(src_size, [area[2], area[3]]);
+        self.queue.write_buffer(&self.arena, offset, bytemuck::cast_slice(&[a, b, c, d, grade[0], grade[1], grade[2], grade[3]]));
         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blit"),
             layout: &self.layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &self.arena, offset: 0, size: wgpu::BufferSize::new(16) }) },
+                    buffer: &self.arena, offset: 0, size: wgpu::BufferSize::new(UNIFORM) }) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(src) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],

@@ -23,7 +23,7 @@ use std::{
 
 use vbash_core::patch::{ModuleId, Patch};
 
-pub use natives::{audio::list_audio_inputs, media::list_cameras};
+pub use natives::{audio::list_audio_inputs, media::list_cameras, midi::MidiEvent};
 pub use readback::{MAIN_PREVIEW, TILE};
 pub use record::{recording_path, NO_ENCODER};
 
@@ -48,6 +48,8 @@ pub enum EngineMsg {
     SetAudioDevice(String),
     StartRecording(PathBuf),
     StopRecording,
+    /// A MIDI message for MIDI modules.
+    Midi(MidiEvent),
     Shutdown,
 }
 

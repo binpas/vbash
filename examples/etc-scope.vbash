@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "scope_bloom", "params": { "a": 0.3, "b": 0.6, "c": 0.55, "speed": 0.8 }, "settings": {} },
+    { "id": 2, "kind": "audio", "params": {}, "settings": {} },
+    { "id": 3, "kind": "trig_circles", "params": { "a": 0.8, "b": 0.35, "c": 0.1, "speed": 1.2 }, "settings": {} },
+    { "id": 4, "kind": "mixer", "params": { "gain_a": 1.0, "gain_b": 1.0 }, "settings": {} },
+    { "id": 5, "kind": "feedback", "params": { "amount": 0.85, "zoom": 1.02, "mode": 1.0 }, "settings": {} },
+    { "id": 6, "kind": "output", "params": { "hue": 0.05 }, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 2, "port": "beat" }, "to": { "module": 3, "port": "trigger" } },
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 4, "port": "a" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "b" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "in" } },
+    { "from": { "module": 5, "port": "out" }, "to": { "module": 6, "port": "in" } }
+  ],
+  "midi": []
+}

@@ -11,14 +11,14 @@ use gpui_kit::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 use gpui_kit::component::{button::ButtonVariants, ActiveTheme, Selectable};
-use vbash_core::{def::ModuleDef, patch::{Edit, ModuleId}};
+use vbash_core::{def::{Family, ModuleDef}, patch::{Edit, ModuleId}};
 use vbash_engine::{FrameBundle, Format, Stats, MAIN_PREVIEW};
 
 use super::{
     controls::{button, dim, sender, Choice, ChoiceOwner, Owner},
     images::{convert, PreviewImages},
     output_window::OutputWindow,
-    patch_view::{module_info, Devices, ModuleLibrary, PatchView},
+    patch_view::{family_info, module_info, Devices, ModuleLibrary, PatchView},
     CancelLearn, APP_ID,
 };
 use crate::{midi::Midi, session::{Command, Session}, watch::watch};
@@ -105,11 +105,11 @@ impl VbashWindow {
                 }
             }).detach();
         }
-        let (midi, ccs) = Midi::start();
+        let (midi, events) = Midi::start();
         self.midi = Some(midi);
         cx.spawn_in(window, async move |this, cx| {
-            while let Ok((channel, cc, value)) = ccs.recv().await {
-                let sent = this.update_in(cx, |this, window, cx| this.send(Command::Midi { channel, cc, value }, window, cx));
+            while let Ok(event) = events.recv().await {
+                let sent = this.update_in(cx, |this, window, cx| this.send(Command::Midi(event), window, cx));
                 if sent.is_err() { break; }
             }
         }).detach();
@@ -291,6 +291,10 @@ impl VbashWindow {
         let learning = session.learning;
         let learn_text = session.learn.and_then(|(module, slot)| {
             let module = session.patch.module(module)?;
+            if let Some(action) = module.def.program_action(usize::from(slot)) {
+                let what = ["previous program", "next program", "random program"][action];
+                return Some(format!("Learning {} {what} — press a button", module.def.name));
+            }
             let (param, amount) = module.def.slot_param(usize::from(slot))?;
             Some(format!("Learning {}.{}{} — move a control", module.def.name, param.label, if amount { " amount" } else { "" }))
         });
@@ -348,7 +352,11 @@ impl Render for VbashWindow {
         let Self { session, images, patch_view, open_choice, devices, .. } = self;
         let board = patch_view.render(session, images, open_choice, devices, window, cx);
         let main = images.main_preview();
-        let info = module_info(self.info_def(), cx);
+        let family = self.pointed.borrow().as_deref().and_then(|k| k.strip_prefix("family:")).and_then(Family::parse);
+        let info = match family {
+            Some(family) => family_info(family, &self.session.registry.family(family), cx),
+            None => module_info(self.info_def(), cx),
+        };
         let theme = cx.theme();
         div().id("vbash-window").track_focus(&self.focus).key_context("VbashWindow")
             .on_action(cx.listener(|this: &mut Self, _: &CancelLearn, window, cx| this.send(Command::LearnMode(false), window, cx)))

@@ -2,7 +2,8 @@
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{px, size, AnyWindowHandle, App, AppContext, Bounds, Entity, Point, TestAppContext, Window, WindowBounds, WindowOptions};
-use vbash_core::patch::{MidiBinding, ModuleId, VIDEO_INTO_CONTROL};
+use vbash_core::{def::Family, patch::{MidiBinding, ModuleId, VIDEO_INTO_CONTROL}};
+use vbash_engine::MidiEvent;
 
 use super::{bind_keys, controls::Owner, window::VbashWindow};
 use crate::session::{Command, Session};
@@ -70,14 +71,32 @@ fn midi_learn_binds_and_moves_a_knob(cx: &mut TestAppContext) {
     send(cx, handle, &main, Command::LearnMode(true));
     act(cx, handle, |window, cx| window.click("knob-1-0", cx));
     assert_eq!(read(cx, &main, |s| s.learn), Some((ModuleId(1), 0)));
-    send(cx, handle, &main, Command::Midi { channel: 0, cc: 21, value: 127 });
+    send(cx, handle, &main, Command::Midi(MidiEvent::cc(0, 21, 127)));
     assert_eq!(read(cx, &main, |s| s.patch.midi.clone()),
         [MidiBinding { channel: 0, cc: 21, module: ModuleId(1), slot: 0, relative: false }]);
     send(cx, handle, &main, Command::LearnMode(false));
-    send(cx, handle, &main, Command::Midi { channel: 0, cc: 21, value: 0 });
+    send(cx, handle, &main, Command::Midi(MidiEvent::cc(0, 21, 0)));
     let (value, min) = read(cx, &main, |s| {
         let m = &s.patch.modules[0];
         (m.values[0], m.def.slot_spec(0).min)
     });
     assert_eq!(value, min);
+}
+
+#[gpui_kit::test]
+fn programs_add_from_the_library_and_step_by_button_and_midi(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| window.drag_to("module-library-family-gen", "patch-board", cx));
+    let gens: Vec<String> = read(cx, &main, |s| s.registry.family(Family::Gen).iter().map(|d| d.id.clone()).collect());
+    let at = gens.iter().position(|g| *g == kinds(cx, &main)[0].1).expect("a gen program");
+    act(cx, handle, |window, cx| window.click("program-next-1", cx));
+    assert_eq!(kinds(cx, &main)[0].1, gens[(at + 1) % gens.len()]);
+    send(cx, handle, &main, Command::LearnMode(true));
+    act(cx, handle, |window, cx| window.click("program-prev-1", cx));
+    send(cx, handle, &main, Command::Midi(MidiEvent::cc(0, 30, 127)));
+    send(cx, handle, &main, Command::LearnMode(false));
+    // A button press steps back once; its release does nothing.
+    send(cx, handle, &main, Command::Midi(MidiEvent::cc(0, 30, 127)));
+    send(cx, handle, &main, Command::Midi(MidiEvent::cc(0, 30, 0)));
+    assert_eq!(kinds(cx, &main)[0].1, gens[at]);
 }

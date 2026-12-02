@@ -6,6 +6,7 @@
 pub mod audio;
 pub mod lfo;
 pub mod media;
+pub mod midi;
 
 use std::collections::BTreeMap;
 
@@ -31,6 +32,8 @@ pub struct FrameTime {
     pub time: f64,
     /// `None` without an audio input.
     pub audio: Option<AudioLevels>,
+    /// MIDI messages since the last frame.
+    pub midi: Vec<midi::MidiEvent>,
 }
 
 pub trait ControlModule: Send {
@@ -62,7 +65,7 @@ fn def(native: Native, id: &str, name: &str, category: Category, description: &s
 {
     ModuleDef { id: id.into(), name: name.into(), category, description: description.into(), inputs, params, outputs,
         history: None, settings, body: Body::Native(native), revision: 0,
-        audio: matches!(native, Native::Audio | Native::Spectrum), geometry: None }
+        audio: matches!(native, Native::Audio | Native::Spectrum), geometry: None, family: None }
 }
 
 const FIT: [&str; 3] = ["stretch", "contain", "cover"];
@@ -86,13 +89,27 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![param("gain", "Gain dB", -24.0, 24.0, 0.0), param("release", "Release s", 0.01, 1.0, 0.2)],
             (1..=audio::BANDS).map(|k| port(&format!("b{k}"), PortKind::Control)).collect(),
             Vec::new()),
+        def(Native::Midi, "midi", "MIDI", Category::Control,
+            "Notes, one control change and pitch bend from any MIDI input, as control values 0 to 1. Gate is 1 while a key is held.",
+            Vec::new(),
+            vec![ParamDef { integer: true, choices: std::iter::once("omni".to_owned()).chain((1..=16).map(|c| c.to_string())).collect(),
+                    ..param("channel", "Channel", 0.0, 16.0, 0.0) },
+                ParamDef { integer: true, ..param("cc", "CC", 0.0, 127.0, 1.0) },
+                choice("mode", "Mode", &["absolute", "relative"], 0.0), param("glide", "Glide s", 0.0, 1.0, 0.0)],
+            ["cc", "gate", "velocity", "note", "bend"].iter().map(|n| port(n, PortKind::Control)).collect(),
+            Vec::new()),
         def(Native::Camera, "camera", "Camera", Category::Source, "Live video from a camera.",
             Vec::new(), vec![choice("fit", "Fit", &FIT, 2.0)], vec![port("out", PortKind::Rgb)], vec![setting("device", "Camera")]),
         def(Native::Movie, "movie", "Movie", Category::Source, "Plays a movie in a loop, or shows a still image.",
             Vec::new(), vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0)],
             vec![port("out", PortKind::Rgb)], vec![setting("path", "File")]),
-        def(Native::Output, "output", "Output", Category::Output, "The main image: the output window and recordings show it.",
-            vec![port("in", PortKind::Rgb)], Vec::new(), Vec::new(), Vec::new()),
+        def(Native::Output, "output", "Output", Category::Output,
+            "The main image: the output window and recordings show it. Brightness down to 0 blacks it out.",
+            vec![port("in", PortKind::Rgb)],
+            vec![ParamDef { cv: true, ..param("brightness", "Brightness", 0.0, 1.0, 1.0) },
+                ParamDef { cv: true, ..param("hue", "Hue", -0.5, 0.5, 0.0) },
+                ParamDef { cv: true, ..param("saturation", "Saturation", 0.0, 2.0, 1.0) }],
+            Vec::new(), Vec::new()),
         def(Native::Blur, "blur", "Blur", Category::Processor,
             "A soft blur, or a glow that blooms the bright parts back over the image.",
             vec![port("in", PortKind::Rgb)],
@@ -107,6 +124,7 @@ pub fn control(native: Native) -> Option<Box<dyn ControlModule>> {
         Native::Lfo => Some(Box::new(lfo::Lfo::default())),
         Native::Audio => Some(Box::new(audio::AudioModule::default())),
         Native::Spectrum => Some(Box::new(audio::SpectrumModule::default())),
+        Native::Midi => Some(Box::new(midi::MidiModule::default())),
         _ => None,
     }
 }

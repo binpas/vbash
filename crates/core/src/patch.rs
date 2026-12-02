@@ -65,6 +65,8 @@ pub enum Edit {
     SetParam { module: ModuleId, slot: u16, value: f32 },
     SetSetting { module: ModuleId, key: String, value: String },
     Bind(MidiBinding),
+    /// Replaces a program with another of its family.
+    Swap { module: ModuleId, kind: Arc<ModuleDef> },
     Unbind { module: ModuleId, slot: u16 },
 }
 
@@ -82,6 +84,7 @@ pub const UNKNOWN: &str = "Unknown module or port";
 pub const VIDEO_INTO_CONTROL: &str = "Video outputs cannot patch into control inputs";
 pub const ONE_OUTPUT: &str = "Only one Output module per patch";
 pub const FULL: &str = "The patch is full";
+pub const SWAP_FAMILY: &str = "Programs can only swap within their family";
 
 impl Patch {
     pub fn module(&self, id: ModuleId) -> Option<&Module> { self.modules.iter().find(|m| m.id == id) }
@@ -160,10 +163,18 @@ impl Patch {
             }
             Edit::Bind(binding) => {
                 let m = self.module(binding.module).ok_or(UNKNOWN)?;
-                if usize::from(binding.slot) >= m.values.len() { return Err(UNKNOWN.into()); }
+                if usize::from(binding.slot) >= m.def.midi_slot_count() { return Err(UNKNOWN.into()); }
                 self.midi.retain(|b| (b.channel, b.cc) != (binding.channel, binding.cc) && (b.module, b.slot) != (binding.module, binding.slot));
                 self.midi.push(binding);
                 Ok(Change::Meta)
+            }
+            Edit::Swap { module, kind } => {
+                let index = self.modules.iter().position(|m| m.id == module).ok_or(UNKNOWN)?;
+                let m = &mut self.modules[index];
+                if m.def.family.is_none() || m.def.family != kind.family { return Err(SWAP_FAMILY.into()); }
+                m.kind = kind.id.clone();
+                self.remap(index, kind);
+                Ok(Change::Structure)
             }
             Edit::Unbind { module, slot } => {
                 self.midi.retain(|b| (b.module, b.slot) != (module, slot));
@@ -175,41 +186,47 @@ impl Patch {
     /// Moves every module of `def.id` onto the new definition, keeping what
     /// survives by name.
     pub fn redefine(&mut self, def: Arc<ModuleDef>) {
-        let Self { modules, cables, midi, .. } = self;
-        for m in modules.iter_mut().filter(|m| m.kind == def.id) {
-            let old = std::mem::replace(&mut m.def, def.clone());
-            let values = (0..def.slot_count()).map(|slot| {
-                let name = def.slot_name(slot).expect("slot in range");
-                match old.slot_index(&name) {
-                    Some(k) => def.slot_spec(slot).clamp(m.values[k]),
-                    None => def.slot_spec(slot).default,
-                }
-            }).collect();
-            let slot_map = |slot: u16| old.slot_name(usize::from(slot)).and_then(|name| def.slot_index(&name)).map(|s| s as u16);
-            m.values = values;
-            let id = m.id;
-            midi.retain_mut(|b| {
-                if b.module != id { return true; }
-                slot_map(b.slot).map(|slot| b.slot = slot).is_some()
-            });
-            cables.retain_mut(|c| {
-                if c.to.0 == id {
-                    let name = old.input_jack(usize::from(c.to.1)).map(|(n, _)| n);
-                    match name.and_then(|n| def.input_jack_index(n)) {
-                        Some(j) => c.to.1 = j as u8,
-                        None => return false,
-                    }
-                }
-                if c.from.0 == id {
-                    let name = old.outputs.get(usize::from(c.from.1)).map(|p| p.name.as_str());
-                    match name.and_then(|n| def.output_index(n)) {
-                        Some(j) => c.from.1 = j as u8,
-                        None => return false,
-                    }
-                }
-                true
-            });
+        for index in 0..self.modules.len() {
+            if self.modules[index].kind == def.id { self.remap(index, def.clone()); }
         }
+    }
+
+    /// Moves one module onto `def`: values, cables and bindings survive by name.
+    fn remap(&mut self, index: usize, def: Arc<ModuleDef>) {
+        let Self { modules, cables, midi, .. } = self;
+        let m = &mut modules[index];
+        let old = std::mem::replace(&mut m.def, def.clone());
+        let values = (0..def.slot_count()).map(|slot| {
+            let name = def.slot_name(slot).expect("slot in range");
+            match old.slot_index(&name) {
+                Some(k) => def.slot_spec(slot).clamp(m.values[k]),
+                None => def.slot_spec(slot).default,
+            }
+        }).collect();
+        let slot_map = |slot: u16| old.slot_name(usize::from(slot)).and_then(|name| def.slot_index(&name)).map(|s| s as u16);
+        m.values = values;
+        let id = m.id;
+        midi.retain_mut(|b| {
+            if b.module != id { return true; }
+            slot_map(b.slot).map(|slot| b.slot = slot).is_some()
+        });
+        cables.retain_mut(|c| {
+            if c.to.0 == id {
+                let name = old.input_jack(usize::from(c.to.1)).map(|(n, _)| n);
+                match name.and_then(|n| def.input_jack_index(n)) {
+                    Some(j) => c.to.1 = j as u8,
+                    None => return false,
+                }
+            }
+            if c.from.0 == id {
+                let name = old.outputs.get(usize::from(c.from.1)).map(|p| p.name.as_str());
+                match name.and_then(|n| def.output_index(n)) {
+                    Some(j) => c.from.1 = j as u8,
+                    None => return false,
+                }
+            }
+            true
+        });
         // A kind change can turn a video-to-control cable invalid.
         let snapshot = self.clone();
         self.cables.retain(|c| {
@@ -353,7 +370,8 @@ pub(crate) mod tests {
             integer: false, choices: Vec::new(), cv: true };
         Arc::new(ModuleDef { id: "lfo".into(), name: "LFO".into(), category: Category::Control, description: String::new(),
             inputs: Vec::new(), params: vec![rate], outputs: vec![PortDef { name: "out".into(), kind: PortKind::Control, default: 0.0 }],
-            history: None, settings: Vec::new(), body: Body::Native(Native::Lfo), revision: 0, audio: false, geometry: None })
+            history: None, settings: Vec::new(), body: Body::Native(Native::Lfo), revision: 0, audio: false, geometry: None,
+            family: None })
     }
 
     fn add(patch: &mut Patch, def: &Arc<ModuleDef>) -> ModuleId {
@@ -444,5 +462,46 @@ pub(crate) mod tests {
         let mut patch = Patch::default();
         add(&mut patch, &output);
         assert_eq!(patch.apply(Edit::Add { kind: output, position: None }).unwrap_err(), ONE_OUTPUT);
+    }
+
+    fn program(id: &str, family: &str, input: Option<&str>, extra: &str) -> Arc<ModuleDef> {
+        let mut text = format!("//! id = \"{id}\"\n//! name = \"{id}\"\n//! category = \"generator\"\n//! family = \"{family}\"\n");
+        if let Some(name) = input { text += &format!("//! [[inputs]]\n//! name = \"{name}\"\n//! kind = \"rgb\"\n"); }
+        for name in ["a", "b", "c", "speed"].into_iter().chain((!extra.is_empty()).then_some(extra)) {
+            let cv = if name == extra { "" } else { "//! cv = true\n" };
+            text += &format!("//! [[params]]\n//! name = \"{name}\"\n//! min = 0\n//! max = 1\n//! default = 0.5\n{cv}");
+        }
+        text += "//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n";
+        Arc::new(parse_shader("p.wgsl", &text).unwrap())
+    }
+
+    #[test]
+    fn swap_keeps_cables_values_and_bindings_within_a_family() {
+        let (plasma, rings, mirror) = (program("plasma", "gen", None, "warp"), program("rings", "gen", None, ""),
+            program("mirror", "efx", Some("in"), ""));
+        let mut patch = Patch::default();
+        let (lfo, g, efx) = (add(&mut patch, &lfo()), add(&mut patch, &plasma), add(&mut patch, &mirror));
+        patch.apply(Edit::Connect { from: (g, 0), to: (efx, 0) }).unwrap();
+        let c_jack = plasma.input_jack_index("c").unwrap() as u8;
+        patch.apply(Edit::Connect { from: (lfo, 0), to: (g, c_jack) }).unwrap();
+        patch.apply(Edit::SetParam { module: g, slot: 1, value: 0.9 }).unwrap();
+        let next = plasma.slot_index("program.next").unwrap() as u16;
+        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 20, module: g, slot: 1, relative: false })).unwrap();
+        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 21, module: g, slot: next, relative: false })).unwrap();
+
+        assert_eq!(patch.apply(Edit::Swap { module: g, kind: mirror.clone() }).unwrap_err(), SWAP_FAMILY);
+        assert_eq!(patch.apply(Edit::Swap { module: lfo, kind: rings.clone() }).unwrap_err(), SWAP_FAMILY);
+        patch.apply(Edit::Swap { module: g, kind: rings.clone() }).unwrap();
+
+        let m = patch.module(g).unwrap();
+        assert_eq!((m.kind.as_str(), m.values.len()), ("rings", rings.slot_count()));
+        assert_eq!(m.values[1], 0.9);
+        assert_eq!(patch.source((efx, 0)), Some((g, 0)));
+        assert_eq!(patch.source((g, rings.input_jack_index("c").unwrap() as u8)), Some((lfo, 0)));
+        assert_eq!(patch.binding(g, 1).map(|b| b.cc), Some(20));
+        assert_eq!(patch.binding(g, rings.slot_index("program.next").unwrap() as u16).map(|b| b.cc), Some(21));
+        let defs = [plasma.clone(), rings.clone(), mirror.clone(), self::lfo()];
+        let reloaded = Patch::from_json(&patch.to_json(), |id| defs.iter().find(|d| d.id == id).cloned()).unwrap();
+        assert_eq!(reloaded.midi, patch.midi);
     }
 }

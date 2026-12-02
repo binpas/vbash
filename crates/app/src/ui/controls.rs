@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Controls shared by the views: a dropdown choice and a rotary knob that
-//! send commands to the session.
+//! Controls shared by the views: a dropdown choice, a rotary knob and text
+//! fields that send commands to the session.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::{Cell, RefCell}, rc::Rc};
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    anchored, canvas, deferred, div, fill, point, prelude::*, px, AnyElement, Bounds, ClickEvent, Context, DragMoveEvent,
-    FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollEvent, SharedString, Window,
+    anchored, canvas, deferred, div, fill, point, prelude::*, px, AnyElement, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
+    FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollEvent, SharedString,
+    Subscription, Window,
 };
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     ActiveTheme, Selectable, Sizable,
 };
 
@@ -26,8 +28,9 @@ pub(super) trait ChoiceOwner: 'static + Sized {
 /// A view whose controls send commands to the session.
 pub(super) trait Owner: ChoiceOwner {
     fn send(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>);
-    /// Asks for a movie or still file for a Movie module.
-    fn pick_movie(&mut self, module: vbash_core::patch::ModuleId, window: &mut Window, cx: &mut Context<Self>);
+    /// Asks for a file for the setting `key` of `module`: a dialog titled `title`, filtered by `extensions` unless empty.
+    fn pick_file(&mut self, module: vbash_core::patch::ModuleId, key: String, title: String, extensions: Vec<String>,
+        window: &mut Window, cx: &mut Context<Self>);
 }
 
 /// A click handler that sends the command `make` builds.
@@ -284,4 +287,55 @@ pub(super) fn heading(text: impl Into<SharedString>) -> impl IntoElement {
 /// Secondary text.
 pub(super) fn dim(text: impl Into<SharedString>, cx: &gpui_kit::App) -> impl IntoElement {
     div().text_sm().text_color(cx.theme().muted_foreground).child(text.into())
+}
+
+enum FieldState {
+    Line(Entity<InputState>),
+    Lines(Entity<TextareaState>),
+}
+
+/// A text setting. One line commits on Enter; several lines commit on Ctrl+Enter (Cmd+Enter on macOS).
+/// Both commit when they lose focus, and only when the text changed.
+pub(super) struct TextField {
+    state: FieldState,
+    _subscription: Subscription,
+}
+
+impl TextField {
+    pub fn new<V: Owner>(lines: bool, value: &str, window: &mut Window, cx: &mut Context<V>,
+        commit: impl Fn(&mut V, String, &mut Window, &mut Context<V>) + 'static) -> Self
+    {
+        let last = Rc::new(RefCell::new(value.to_owned()));
+        let changed = move |text: String| {
+            if *last.borrow() == text { return None; }
+            *last.borrow_mut() = text.clone();
+            Some(text)
+        };
+        let value = value.to_owned();
+        if lines {
+            let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).default_value(value));
+            let subscription = cx.subscribe_in(&state, window, move |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { secondary: true, .. }) {
+                    if let Some(text) = changed(state.read(cx).value().to_string()) { commit(this, text, window, cx); }
+                }
+            });
+            Self { state: FieldState::Lines(state), _subscription: subscription }
+        } else {
+            let state = cx.new(|cx| InputState::new(window, cx).default_value(value));
+            let subscription = cx.subscribe_in(&state, window, move |this, state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    if let Some(text) = changed(state.read(cx).value().to_string()) { commit(this, text, window, cx); }
+                }
+            });
+            Self { state: FieldState::Line(state), _subscription: subscription }
+        }
+    }
+
+    pub fn render(&self, id: impl Into<SharedString>) -> AnyElement {
+        let field = div().id(id.into()).test_support().flex_1().min_w_0();
+        match &self.state {
+            FieldState::Line(state) => field.child(Input::new(state).small()).into_any_element(),
+            FieldState::Lines(state) => field.child(Textarea::new(state).small()).into_any_element(),
+        }
+    }
 }

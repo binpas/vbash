@@ -392,7 +392,8 @@ mod tests {
         let values = [0.0, 0.2];
         samples.chunks((RATE / FPS) as usize).enumerate().map(|(frame, chunk)| {
             for &sample in chunk { analyzer.push_sample(sample); }
-            let t = FrameTime { dt: 1.0 / FPS, time: f64::from(frame as f32 / FPS), audio: Some(analyzer.analyze()), midi: Vec::new() };
+            let t = FrameTime { dt: 1.0 / FPS, time: f64::from(frame as f32 / FPS), audio: Some(analyzer.analyze()), midi: Vec::new(),
+                osc: Vec::new() };
             let mut out = [0.0; 5];
             module.process(&t, &values, &[], &mut out);
             out

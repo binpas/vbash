@@ -22,7 +22,7 @@ use crate::{
     natives::{
         self,
         audio::{AudioInput, AudioSource, Beat, Follower, SPECTRUM, SYSTEM_OUTPUT, WAVE},
-        midi::MidiEvent, AudioLevels, ControlModule, FrameTime, SourceModule,
+        midi::MidiEvent, osc::OscMessage, AudioLevels, ControlModule, FrameTime, SourceModule,
     },
     readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
     record::Recorder,
@@ -302,6 +302,8 @@ pub struct Renderer {
     recorded_sound: Vec<f32>,
     /// MIDI messages since the last frame, for MIDI modules.
     midi: Vec<MidiEvent>,
+    /// OSC messages since the last frame, for OSC modules.
+    osc: Vec<OscMessage>,
     events: Arc<Mutex<Vec<EngineEvent>>>,
     frame: u64,
     start: Instant,
@@ -325,7 +327,8 @@ impl Renderer {
         let now = Instant::now();
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, main, atlas, main_preview, readback,
-            full_readback: false, recorder: None, recorded_sound: Vec::new(), midi: Vec::new(), events: Arc::default(), frame: 0, start: now,
+            full_readback: false, recorder: None, recorded_sound: Vec::new(), midi: Vec::new(), osc: Vec::new(),
+            events: Arc::default(), frame: 0, start: now,
             audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, feed: AudioFeed::default(),
             last: now, frame_times: Vec::new(), frame_ms: 0.0 }
     }
@@ -384,6 +387,7 @@ impl Renderer {
                 if let Some(recorder) = self.recorder.take() { recorder.stop(self.events.clone()); }
             }
             EngineMsg::Midi(event) => self.midi.push(event),
+            EngineMsg::Osc(message) => self.osc.push(message),
             EngineMsg::Shutdown => (),
         }
     }
@@ -457,12 +461,12 @@ impl Renderer {
                     (Instance::Shader(inst), result)
                 }
                 Some(Native::Output) => (Instance::Output, Ok(())),
-                Some(native @ (Native::Lfo | Native::Audio | Native::Spectrum | Native::Midi)) => {
-                    let module = natives::control(native).expect("a control native");
-                    (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, Ok(()))
+                Some(native @ (Native::Lfo | Native::Audio | Native::Spectrum | Native::Midi | Native::Osc | Native::OscOut)) => {
+                    let (module, result) = natives::control(native, &m.settings_with_defaults()).expect("a control native");
+                    (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, result)
                 }
                 Some(native @ (Native::Camera | Native::Movie)) => {
-                    let module = natives::source(native, &m.settings).expect("a source native");
+                    let module = natives::source(native, &m.settings_with_defaults()).expect("a source native");
                     let out = OutputTex::field(&self.gpu.device, size);
                     clear(&mut encoder, &out.view, 0.0);
                     (Instance::Source { module, out }, Ok(()))
@@ -575,7 +579,7 @@ impl Renderer {
             recorder.push_audio(rate.map(|rate| (self.recorded_sound.as_slice(), rate)), now);
         }
         let audio_error = self.audio.as_ref().and_then(AudioSource::error).map(str::to_owned);
-        let frame_time = FrameTime { dt, time, audio, midi: std::mem::take(&mut self.midi) };
+        let frame_time = FrameTime { dt, time, audio, midi: std::mem::take(&mut self.midi), osc: std::mem::take(&mut self.osc) };
         for k in 0..self.order.len() {
             let id = self.order[k];
             let Some(module) = self.patch.module(id) else { continue };

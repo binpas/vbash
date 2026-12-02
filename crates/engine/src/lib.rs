@@ -23,7 +23,7 @@ use std::{
 
 use vbash_core::patch::{ModuleId, Patch};
 
-pub use natives::{audio::list_audio_inputs, media::list_cameras, midi::MidiEvent};
+pub use natives::{audio::list_audio_inputs, media::list_cameras, midi::MidiEvent, osc::OscMessage};
 pub use readback::{MAIN_PREVIEW, TILE};
 pub use record::{recording_path, NO_ENCODER};
 
@@ -50,6 +50,8 @@ pub enum EngineMsg {
     StopRecording,
     /// A MIDI message for MIDI modules.
     Midi(MidiEvent),
+    /// An OSC message for OSC modules.
+    Osc(OscMessage),
     Shutdown,
 }
 

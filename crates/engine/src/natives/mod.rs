@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Modules written in Rust: control sources (LFO, audio), media sources
-//! (camera, movie), and the output.
+//! Modules written in Rust: control sources (LFO, audio, MIDI, OSC), media
+//! sources (camera, movie), and the output.
 
 pub mod audio;
 pub mod lfo;
 pub mod media;
 pub mod midi;
+pub mod osc;
 
 use std::collections::BTreeMap;
 
-use vbash_core::def::{Body, Category, ModuleDef, Native, ParamDef, PortDef, PortKind, Scale, SettingDef};
+use vbash_core::def::{Body, Category, ModuleDef, Native, ParamDef, PortDef, PortKind, Scale, SettingDef, SettingKind};
 
 use crate::gpu::{Gpu, OutputTex};
 
@@ -34,6 +35,8 @@ pub struct FrameTime {
     pub audio: Option<AudioLevels>,
     /// MIDI messages since the last frame.
     pub midi: Vec<midi::MidiEvent>,
+    /// OSC messages since the last frame.
+    pub osc: Vec<osc::OscMessage>,
 }
 
 pub trait ControlModule: Send {
@@ -57,7 +60,13 @@ fn choice(name: &str, label: &str, choices: &[&str], default: f32) -> ParamDef {
 
 fn port(name: &str, kind: PortKind) -> PortDef { PortDef { name: name.into(), kind, default: 0.0 } }
 
-fn setting(key: &str, label: &str) -> SettingDef { SettingDef { key: key.into(), label: label.into() } }
+fn setting(key: &str, label: &str, kind: SettingKind, default: &str) -> SettingDef {
+    SettingDef { key: key.into(), label: label.into(), kind, default: default.into() }
+}
+
+fn file(title: &str, extensions: &[&str]) -> SettingKind {
+    SettingKind::File { title: title.into(), extensions: extensions.iter().map(|e| (*e).to_owned()).collect() }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn def(native: Native, id: &str, name: &str, category: Category, description: &str, inputs: Vec<PortDef>,
@@ -98,11 +107,22 @@ pub fn defs() -> Vec<ModuleDef> {
                 choice("mode", "Mode", &["absolute", "relative"], 0.0), param("glide", "Glide s", 0.0, 1.0, 0.0)],
             ["cc", "gate", "velocity", "note", "bend"].iter().map(|n| port(n, PortKind::Control)).collect(),
             Vec::new()),
+        def(Native::Osc, "osc", "OSC", Category::Control,
+            "Messages to one OSC address as control values: value 0 to 1, gate while it is 0.5 or more, \
+             and a one-frame trigger per message. End the address with * to match every address it starts.",
+            Vec::new(), Vec::new(), ["value", "gate", "trigger"].iter().map(|n| port(n, PortKind::Control)).collect(),
+            vec![setting("address", "Address", SettingKind::Text, "/vbash/1")]),
+        def(Native::OscOut, "osc_out", "OSC Out", Category::Control,
+            "Sends its four control inputs as OSC floats to another app, as <address>/a to /d, whenever they change.",
+            ["a", "b", "c", "d"].iter().map(|n| port(n, PortKind::Control)).collect(), Vec::new(), Vec::new(),
+            vec![setting("target", "Target", SettingKind::Text, "127.0.0.1:9000"),
+                setting("address", "Address", SettingKind::Text, "/vbash")]),
         def(Native::Camera, "camera", "Camera", Category::Source, "Live video from a camera.",
-            Vec::new(), vec![choice("fit", "Fit", &FIT, 2.0)], vec![port("out", PortKind::Rgb)], vec![setting("device", "Camera")]),
+            Vec::new(), vec![choice("fit", "Fit", &FIT, 2.0)], vec![port("out", PortKind::Rgb)],
+            vec![setting("device", "Camera", SettingKind::Camera, "")]),
         def(Native::Movie, "movie", "Movie", Category::Source, "Plays a movie in a loop, or shows a still image.",
             Vec::new(), vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0)],
-            vec![port("out", PortKind::Rgb)], vec![setting("path", "File")]),
+            vec![port("out", PortKind::Rgb)], vec![setting("path", "File", file("Open movie or image", &[]), "")]),
         def(Native::Output, "output", "Output", Category::Output,
             "The main image: the output window and recordings show it. Brightness down to 0 blacks it out.",
             vec![port("in", PortKind::Rgb)],
@@ -119,12 +139,20 @@ pub fn defs() -> Vec<ModuleDef> {
     ]
 }
 
-pub fn control(native: Native) -> Option<Box<dyn ControlModule>> {
+/// A control module, and the error to show when its settings are unusable.
+pub fn control(native: Native, settings: &BTreeMap<String, String>) -> Option<(Box<dyn ControlModule>, Result<(), String>)> {
+    let get = |key: &str| settings.get(key).map_or("", String::as_str);
+    let ok = |module: Box<dyn ControlModule>| Some((module, Ok(())));
     match native {
-        Native::Lfo => Some(Box::new(lfo::Lfo::default())),
-        Native::Audio => Some(Box::new(audio::AudioModule::default())),
-        Native::Spectrum => Some(Box::new(audio::SpectrumModule::default())),
-        Native::Midi => Some(Box::new(midi::MidiModule::default())),
+        Native::Lfo => ok(Box::new(lfo::Lfo::default())),
+        Native::Audio => ok(Box::new(audio::AudioModule::default())),
+        Native::Spectrum => ok(Box::new(audio::SpectrumModule::default())),
+        Native::Midi => ok(Box::new(midi::MidiModule::default())),
+        Native::Osc => ok(Box::new(osc::OscModule::new(get("address")))),
+        Native::OscOut => {
+            let (module, result) = osc::OscOut::new(get("target"), get("address"));
+            Some((Box::new(module), result))
+        }
         _ => None,
     }
 }

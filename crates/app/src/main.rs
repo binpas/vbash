@@ -3,6 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod midi;
+mod osc;
 mod session;
 mod ui;
 mod watch;

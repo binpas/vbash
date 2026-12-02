@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The patch: modules, cables between their jacks, and MIDI bindings, with
-//! the `.vbash` JSON file format.
+//! The patch: modules, cables between their jacks, and MIDI and OSC bindings,
+//! with the `.vbash` JSON file format.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -26,6 +26,20 @@ pub struct Module {
     pub position: Option<[u16; 2]>,
 }
 
+impl Module {
+    /// A setting's value, or its default when the patch has none.
+    pub fn setting(&self, key: &str) -> &str {
+        self.settings.get(key).map(String::as_str)
+            .or_else(|| self.def.settings.iter().find(|s| s.key == key).map(|s| s.default.as_str()))
+            .unwrap_or("")
+    }
+
+    /// Every setting, defaults filled in.
+    pub fn settings_with_defaults(&self) -> BTreeMap<String, String> {
+        self.def.settings.iter().map(|s| (s.key.clone(), self.setting(&s.key).to_owned())).collect()
+    }
+}
+
 /// A cable from an output jack to an input jack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cable {
@@ -43,16 +57,25 @@ pub struct MidiBinding {
     pub relative: bool,
 }
 
+/// An OSC address bound to a knob slot or a program action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OscBinding {
+    pub address: String,
+    pub module: ModuleId,
+    pub slot: u16,
+}
+
 #[derive(Clone, Debug)]
 pub struct Patch {
     pub modules: Vec<Module>,
     pub cables: Vec<Cable>,
     pub midi: Vec<MidiBinding>,
+    pub osc: Vec<OscBinding>,
     pub next_id: u32,
 }
 
 impl Default for Patch {
-    fn default() -> Self { Self { modules: Vec::new(), cables: Vec::new(), midi: Vec::new(), next_id: 1 } }
+    fn default() -> Self { Self { modules: Vec::new(), cables: Vec::new(), midi: Vec::new(), osc: Vec::new(), next_id: 1 } }
 }
 
 #[derive(Clone, Debug)]
@@ -65,8 +88,11 @@ pub enum Edit {
     SetParam { module: ModuleId, slot: u16, value: f32 },
     SetSetting { module: ModuleId, key: String, value: String },
     Bind(MidiBinding),
+    /// Binds an OSC address, replacing other bindings of the address or the slot.
+    BindOsc(OscBinding),
     /// Replaces a program with another of its family.
     Swap { module: ModuleId, kind: Arc<ModuleDef> },
+    /// Removes the MIDI and OSC bindings of a slot.
     Unbind { module: ModuleId, slot: u16 },
 }
 
@@ -102,6 +128,10 @@ impl Patch {
         self.midi.iter().find(|b| b.module == module && b.slot == slot)
     }
 
+    pub fn osc_binding(&self, module: ModuleId, slot: u16) -> Option<&OscBinding> {
+        self.osc.iter().find(|b| b.module == module && b.slot == slot)
+    }
+
     pub fn output_kind(&self, (id, jack): (ModuleId, u8)) -> Option<PortKind> {
         self.module(id)?.def.outputs.get(usize::from(jack)).map(|p| p.kind)
     }
@@ -124,6 +154,7 @@ impl Patch {
                 self.modules.remove(index);
                 self.cables.retain(|c| c.from.0 != id && c.to.0 != id);
                 self.midi.retain(|b| b.module != id);
+                self.osc.retain(|b| b.module != id);
                 Ok(Change::Structure)
             }
             Edit::Arrange(id, position) => {
@@ -168,6 +199,13 @@ impl Patch {
                 self.midi.push(binding);
                 Ok(Change::Meta)
             }
+            Edit::BindOsc(binding) => {
+                let m = self.module(binding.module).ok_or(UNKNOWN)?;
+                if usize::from(binding.slot) >= m.def.midi_slot_count() { return Err(UNKNOWN.into()); }
+                self.osc.retain(|b| b.address != binding.address && (b.module, b.slot) != (binding.module, binding.slot));
+                self.osc.push(binding);
+                Ok(Change::Meta)
+            }
             Edit::Swap { module, kind } => {
                 let index = self.modules.iter().position(|m| m.id == module).ok_or(UNKNOWN)?;
                 let m = &mut self.modules[index];
@@ -178,6 +216,7 @@ impl Patch {
             }
             Edit::Unbind { module, slot } => {
                 self.midi.retain(|b| (b.module, b.slot) != (module, slot));
+                self.osc.retain(|b| (b.module, b.slot) != (module, slot));
                 Ok(Change::Meta)
             }
         }
@@ -193,7 +232,7 @@ impl Patch {
 
     /// Moves one module onto `def`: values, cables and bindings survive by name.
     fn remap(&mut self, index: usize, def: Arc<ModuleDef>) {
-        let Self { modules, cables, midi, .. } = self;
+        let Self { modules, cables, midi, osc, .. } = self;
         let m = &mut modules[index];
         let old = std::mem::replace(&mut m.def, def.clone());
         let values = (0..def.slot_count()).map(|slot| {
@@ -207,6 +246,10 @@ impl Patch {
         m.values = values;
         let id = m.id;
         midi.retain_mut(|b| {
+            if b.module != id { return true; }
+            slot_map(b.slot).map(|slot| b.slot = slot).is_some()
+        });
+        osc.retain_mut(|b| {
             if b.module != id { return true; }
             slot_map(b.slot).map(|slot| b.slot = slot).is_some()
         });
@@ -253,6 +296,8 @@ impl Patch {
             }).collect(),
             midi: self.midi.iter().filter_map(|b| Some(WireMidi { channel: b.channel, cc: b.cc, module: b.module.0,
                 param: self.module(b.module)?.def.slot_name(usize::from(b.slot))?, relative: b.relative })).collect(),
+            osc: self.osc.iter().filter_map(|b| Some(WireOsc { address: b.address.clone(), module: b.module.0,
+                param: self.module(b.module)?.def.slot_name(usize::from(b.slot))? })).collect(),
         };
         let mut text = serde_json::to_string_pretty(&wire).expect("patch serializes");
         text.push('\n');
@@ -300,6 +345,12 @@ impl Patch {
                     relative: b.relative }));
             }
         }
+        for b in &wire.osc {
+            let slot = patch.module(ModuleId(b.module)).and_then(|m| m.def.slot_index(&b.param));
+            if let Some(slot) = slot {
+                let _ = patch.apply(Edit::BindOsc(OscBinding { address: b.address.clone(), module: ModuleId(b.module), slot: slot as u16 }));
+            }
+        }
         patch.next_id = patch.modules.iter().map(|m| m.id.0).max().unwrap_or(0) + 1;
         Ok(patch)
     }
@@ -318,6 +369,8 @@ struct WirePatch {
     cables: Vec<WireCable>,
     #[serde(default)]
     midi: Vec<WireMidi>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    osc: Vec<WireOsc>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -350,6 +403,14 @@ struct WireMidi {
     param: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     relative: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireOsc {
+    address: String,
+    module: u32,
+    param: String,
 }
 
 #[cfg(test)]
@@ -452,6 +513,26 @@ pub(crate) mod tests {
         assert_eq!(module.values, [1.5, 1.0, -0.5, 1.0]);
         assert_eq!(patch.cables, [Cable { from: (src, 0), to: (m, 0) }]);
         assert_eq!(patch.midi, [MidiBinding { channel: 0, cc: 7, module: m, slot: 2, relative: false }]);
+    }
+
+    #[test]
+    fn osc_bindings_round_trip_and_follow_redefines() {
+        let old = shader("fx", &[], &["gain", "tilt"], &["out"]);
+        let mut patch = Patch::default();
+        let m = add(&mut patch, &old);
+        let bind = |address: &str, slot| Edit::BindOsc(OscBinding { address: address.into(), module: m, slot });
+        patch.apply(bind("/1/fader1", 1)).unwrap();
+        patch.apply(bind("/1/fader2", 0)).unwrap();
+        // Binding an address again moves it; binding a slot again replaces its address.
+        patch.apply(bind("/1/fader2", 1)).unwrap();
+        assert_eq!(patch.osc, [OscBinding { address: "/1/fader2".into(), module: m, slot: 1 }]);
+        let defs = [old.clone()];
+        let reloaded = Patch::from_json(&patch.to_json(), |id| defs.iter().find(|d| d.id == id).cloned()).unwrap();
+        assert_eq!(reloaded.osc, patch.osc);
+        patch.redefine(shader("fx", &[], &["tilt"], &["out"]));
+        assert_eq!(patch.osc, [OscBinding { address: "/1/fader2".into(), module: m, slot: 0 }]);
+        patch.apply(Edit::Unbind { module: m, slot: 0 }).unwrap();
+        assert!(patch.osc.is_empty());
     }
 
     #[test]

@@ -55,10 +55,26 @@ pub struct History {
 pub struct SettingDef {
     pub key: String,
     pub label: String,
+    pub kind: SettingKind,
+    /// The value until the patch sets one.
+    pub default: String,
+}
+
+/// How a setting is edited on the panel.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SettingKind {
+    /// A camera, picked from the connected ones.
+    Camera,
+    /// A file path, picked in a dialog titled `title`; `extensions` filter it (empty: any file).
+    File { title: String, extensions: Vec<String> },
+    /// One line of text.
+    Text,
+    /// Several lines of text.
+    Lines,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Native { Lfo, Audio, Spectrum, Midi, Camera, Movie, Output, Blur }
+pub enum Native { Lfo, Audio, Spectrum, Midi, Osc, OscOut, Camera, Movie, Output, Blur }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {

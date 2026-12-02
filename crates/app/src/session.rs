@@ -10,8 +10,8 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use vbash_core::{def::{Family, PortKind}, patch::{Change, Edit, MidiBinding, ModuleId, Patch}};
-use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MidiEvent};
+use vbash_core::{def::{Family, PortKind}, patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch}};
+use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MidiEvent, OscMessage};
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -34,6 +34,10 @@ pub enum Command {
     Midi(MidiEvent),
     /// The next control change sets this MIDI module's CC and channel; again to cancel.
     LearnCc(ModuleId),
+    /// An OSC message: OSC modules get every one; it also drives learn and OSC bindings.
+    Osc(OscMessage),
+    /// The UDP port OSC arrives on; 0 turns OSC input off.
+    SetOscPort(u16),
     ModulesChanged(Vec<PathBuf>),
     /// Adds a random program of a family.
     AddProgram { family: Family, position: Option<[u16; 2]> },
@@ -49,9 +53,13 @@ struct Settings {
     fps: Option<u32>,
     last_patch: Option<PathBuf>,
     audio_device: Option<String>,
+    osc_port: Option<u16>,
 }
 
 pub const NO_GPU: &str = "No GPU adapter found";
+
+/// The OSC port until the settings choose another: TouchOSC and most controllers send there.
+pub const DEFAULT_OSC_PORT: u16 = 9000;
 
 /// The amount a control output (audio, LFO) starts with on a CV jack: a quarter of the param's range.
 const CONTROL_AMOUNT: f32 = 0.25;
@@ -71,6 +79,8 @@ pub struct Session {
     pub format: Format,
     /// The audio input: a device name, empty for the default input, or "System output".
     pub audio_device: String,
+    /// The UDP port OSC arrives on; 0 is off.
+    pub osc_port: u16,
     pub learning: bool,
     pub learn: Option<(ModuleId, u16)>,
     /// The last control change seen while learning: a repeat marks a relative encoder.
@@ -102,9 +112,11 @@ impl Session {
             fps: settings.fps.unwrap_or(defaults.fps),
         };
         let audio_device = settings.audio_device.unwrap_or_else(|| vbash_engine::natives::audio::SYSTEM_OUTPUT.to_owned());
+        let osc_port = settings.osc_port.unwrap_or(DEFAULT_OSC_PORT);
         let status = if engine.is_none() { NO_GPU.to_owned() } else { String::new() };
         let mut session = Session { patch: Patch::default(), registry: Registry::load(&modules_dir), engine, path: None,
-            modified: false, format, audio_device, learning: false, learn: None, learn_last: None, encoder_positions: HashMap::new(),
+            modified: false, format, audio_device, osc_port, learning: false, learn: None, learn_last: None,
+            encoder_positions: HashMap::new(),
             recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path,
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
             cc_learn: None };
@@ -159,6 +171,10 @@ impl Session {
                 self.audio_device = device;
                 self.save_settings();
             }
+            Command::SetOscPort(port) => {
+                self.osc_port = port;
+                self.save_settings();
+            }
             Command::ToggleOutput => {
                 self.output_open = !self.output_open;
                 self.send(EngineMsg::FullReadback(self.output_open));
@@ -207,6 +223,7 @@ impl Session {
                 }
             }
             Command::LearnCc(module) => self.cc_learn = if self.cc_learn == Some(module) { None } else { Some(module) },
+            Command::Osc(message) => self.osc(message)?,
             Command::ModulesChanged(paths) => {
                 for path in paths {
                     match self.registry.reload_file(&path) {
@@ -286,6 +303,27 @@ impl Session {
         self.edit(Edit::Swap { module, kind })
     }
 
+    /// Sends an OSC message to OSC modules; it binds the learn target while learning, else moves bound knobs.
+    fn osc(&mut self, message: OscMessage) -> Result<(), String> {
+        self.send(EngineMsg::Osc(message.clone()));
+        let Some(value) = message.value else { return Ok(()) };
+        if self.learning {
+            let Some((module, slot)) = self.learn else { return Ok(()) };
+            self.status = format!("OSC {} learned", message.address);
+            return self.edit(Edit::BindOsc(OscBinding { address: message.address, module, slot }));
+        }
+        let targets: Vec<(ModuleId, u16)> = self.patch.osc.iter().filter(|b| b.address == message.address)
+            .map(|b| (b.module, b.slot)).collect();
+        for (module, slot) in targets {
+            let Some(def) = self.patch.module(module).map(|m| m.def.clone()) else { continue };
+            match def.program_action(usize::from(slot)) {
+                Some(action) => if value >= 0.5 { self.program(module, action)? },
+                None => self.edit(Edit::SetParam { module, slot, value: def.slot_spec(usize::from(slot)).from_unit(value) })?,
+            }
+        }
+        Ok(())
+    }
+
     fn midi(&mut self, channel: u8, cc: u8, value: u8) -> Result<(), String> {
         if self.learning {
             let Some((module, slot)) = self.learn else { return Ok(()) };
@@ -344,7 +382,7 @@ impl Session {
     fn save_settings(&self) {
         let Some(path) = &self.settings_path else { return };
         let settings = Settings { width: Some(self.format.width), height: Some(self.format.height), fps: Some(self.format.fps),
-            last_patch: self.path.clone(), audio_device: Some(self.audio_device.clone()) };
+            last_patch: self.path.clone(), audio_device: Some(self.audio_device.clone()), osc_port: Some(self.osc_port) };
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
         if let Ok(text) = serde_json::to_string_pretty(&settings) { let _ = std::fs::write(path, text); }
     }
@@ -465,5 +503,27 @@ mod tests {
         s.apply(Command::Edit(Edit::SetParam { module: ModuleId(1), slot, value: 0.6 })).unwrap();
         connect(&mut s, (ModuleId(2), 0), "x");
         assert_eq!(amount(&s, "x"), 0.6);
+    }
+
+    #[test]
+    fn osc_learn_binds_and_messages_move_knobs_and_programs() {
+        let mut s = session_with("ramps");
+        let osc = |address: &str, value| Command::Osc(OscMessage { address: address.into(), value: Some(value) });
+        s.apply(Command::LearnMode(true)).unwrap();
+        s.apply(Command::LearnTarget(ModuleId(1), 0)).unwrap();
+        s.apply(osc("/1/fader1", 0.2)).unwrap();
+        assert_eq!(s.patch.osc, [OscBinding { address: "/1/fader1".into(), module: ModuleId(1), slot: 0 }]);
+        s.apply(Command::LearnMode(false)).unwrap();
+        s.apply(osc("/1/fader1", 1.0)).unwrap();
+        assert_eq!(s.patch.modules[0].values[0], s.patch.modules[0].def.slot_spec(0).max);
+        // A program's next button bound to an OSC push steps on press only.
+        s.apply(Command::AddProgram { family: Family::Gen, position: None }).unwrap();
+        let next = s.patch.modules[1].def.slot_index("program.next").unwrap() as u16;
+        s.apply(Command::Edit(Edit::BindOsc(OscBinding { address: "/1/push".into(), module: ModuleId(2), slot: next }))).unwrap();
+        let before = s.patch.modules[1].kind.clone();
+        s.apply(osc("/1/push", 0.0)).unwrap();
+        assert_eq!(s.patch.modules[1].kind, before);
+        s.apply(osc("/1/push", 1.0)).unwrap();
+        assert_ne!(s.patch.modules[1].kind, before);
     }
 }

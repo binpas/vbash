@@ -100,3 +100,16 @@ fn programs_add_from_the_library_and_step_by_button_and_midi(cx: &mut TestAppCon
     send(cx, handle, &main, Command::Midi(MidiEvent::cc(0, 30, 0)));
     assert_eq!(kinds(cx, &main)[0].1, gens[at]);
 }
+
+#[gpui_kit::test]
+fn text_settings_commit_on_enter(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| window.drag_to("module-library-osc", "patch-board", cx));
+    act(cx, handle, |window, cx| {
+        window.click("setting-1-address", cx);
+        window.press("ctrl-a", cx);
+        window.input("/fader/7", cx);
+        window.press("enter", cx);
+    });
+    assert_eq!(read(cx, &main, |s| s.patch.modules[0].setting("address").to_owned()), "/fader/7");
+}

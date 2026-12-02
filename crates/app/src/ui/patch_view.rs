@@ -18,12 +18,12 @@ use gpui_kit::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{button::{Button, ButtonVariants}, tooltip::Tooltip, ActiveTheme, Selectable, Sizable, Theme};
 use vbash_core::{
-    def::{Category, Family, ModuleDef, Native, PortKind, Scale, SlotSpec, PROGRAM_ACTIONS},
-    patch::{Edit, Module, ModuleId},
+    def::{Category, Family, ModuleDef, Native, PortKind, Scale, SettingKind, SlotSpec, PROGRAM_ACTIONS},
+    patch::{Edit, Module, ModuleId, Patch},
 };
 
 use super::{
-    controls::{button, dim, heading, sender, Choice, Knob, KnobLearn, Owner},
+    controls::{button, dim, heading, sender, Choice, Knob, KnobLearn, Owner, TextField},
     images::PreviewImages,
     palette,
 };
@@ -147,9 +147,41 @@ fn knobs(module: &Module, cx: &mut App) -> Vec<Option<Knob>> {
     }).collect()
 }
 
+/// What a slot is bound to, for its label: `CC21`, `CC21 rel`, or an OSC address.
+fn binding_label(patch: &Patch, module: ModuleId, slot: u16) -> Option<String> {
+    patch.binding(module, slot).map(|b| if b.relative { format!("CC{} rel", b.cc) } else { format!("CC{}", b.cc) })
+        .or_else(|| patch.osc_binding(module, slot).map(|b| b.address.clone()))
+}
+
+/// The controls of one module that keep state between frames, rebuilt when its definition changes.
+struct Controls {
+    id: ModuleId,
+    def: Arc<ModuleDef>,
+    knobs: Vec<Option<Knob>>,
+    /// Text fields for the `Text` and `Lines` settings, by setting key.
+    fields: Vec<(String, TextField)>,
+}
+
+/// Text fields for a module's text settings.
+fn fields<V: Owner>(module: &Module, window: &mut Window, cx: &mut Context<V>) -> Vec<(String, TextField)> {
+    let id = module.id;
+    module.def.settings.iter().filter_map(|s| {
+        let lines = match s.kind {
+            SettingKind::Text => false,
+            SettingKind::Lines => true,
+            _ => return None,
+        };
+        let value = module.settings.get(&s.key).map_or("", String::as_str);
+        let key = s.key.clone();
+        let field = TextField::new(lines, value, window, cx, move |this: &mut V, value, window, cx| {
+            this.send(Command::Edit(Edit::SetSetting { module: id, key: key.clone(), value }), window, cx);
+        });
+        Some((s.key.clone(), field))
+    }).collect()
+}
+
 pub(super) struct PatchView {
-    /// Knobs per module, rebuilt when its definition changes.
-    knobs: Vec<(ModuleId, Arc<ModuleDef>, Vec<Option<Knob>>)>,
+    controls: Vec<Controls>,
     surface: Surface,
     /// Jack centres of the current frame, in window coordinates, recorded at prepaint.
     jacks: Rc<RefCell<HashMap<JackKey, Point<Pixels>>>>,
@@ -164,29 +196,29 @@ pub(super) struct PatchView {
 impl PatchView {
     /// `pointed` is shared with the library: the kind the info panel describes.
     pub fn new(pointed: Rc<RefCell<Option<String>>>) -> Self {
-        Self { knobs: Vec::new(), surface: Surface::default(), jacks: Rc::default(), dragging: Rc::default(),
+        Self { controls: Vec::new(), surface: Surface::default(), jacks: Rc::default(), dragging: Rc::default(),
             pointed_output: Rc::default(), pointed }
     }
 
-    fn sync(&mut self, session: &Session, cx: &mut App) {
+    fn sync<V: Owner>(&mut self, session: &Session, window: &mut Window, cx: &mut Context<V>) {
         let modules = &session.patch.modules;
-        if self.knobs.iter().map(|(id, def, _)| (*id, def)).eq(modules.iter().map(|m| (m.id, &m.def))) { return; }
-        let mut old = std::mem::take(&mut self.knobs);
-        self.knobs = modules.iter().map(|m| match old.iter().position(|(id, def, _)| *id == m.id && Arc::ptr_eq(def, &m.def)) {
+        if self.controls.iter().map(|c| (c.id, &c.def)).eq(modules.iter().map(|m| (m.id, &m.def))) { return; }
+        let mut old = std::mem::take(&mut self.controls);
+        self.controls = modules.iter().map(|m| match old.iter().position(|c| c.id == m.id && Arc::ptr_eq(&c.def, &m.def)) {
             Some(k) => old.swap_remove(k),
-            None => (m.id, m.def.clone(), knobs(m, cx)),
+            None => Controls { id: m.id, def: m.def.clone(), knobs: knobs(m, cx), fields: fields(m, window, cx) },
         }).collect();
     }
 
     pub fn render<V: Owner>(&mut self, session: &Session, images: &PreviewImages, open: &Option<SharedString>, devices: &Devices,
         window: &mut Window, cx: &mut Context<V>) -> AnyElement
     {
-        self.sync(session, cx);
+        self.sync(session, window, cx);
         self.jacks.borrow_mut().clear();
         let theme = cx.theme().clone();
-        let panels = session.patch.modules.iter().zip(&self.knobs)
-            .map(|(module, (_, _, knobs))| (module.id, module.position,
-                self.module(module, knobs, session, images, open, devices, &theme, window, cx)))
+        let panels = session.patch.modules.iter().zip(&self.controls)
+            .map(|(module, controls)| (module.id, module.position,
+                self.module(module, controls, session, images, open, devices, &theme, window, cx)))
             .collect::<Vec<_>>();
         let empty = panels.is_empty();
         let surface = self.surface.clone();
@@ -221,10 +253,10 @@ impl PatchView {
 
     /// One module panel.
     #[allow(clippy::too_many_arguments)]
-    fn module<V: Owner>(&self, module: &Module, knobs: &[Option<Knob>], session: &Session, images: &PreviewImages,
+    fn module<V: Owner>(&self, module: &Module, controls: &Controls, session: &Session, images: &PreviewImages,
         open: &Option<SharedString>, devices: &Devices, theme: &Theme, window: &Window, cx: &mut Context<V>) -> AnyElement
     {
-        let (id, def) = (module.id, &module.def);
+        let (id, def, knobs) = (module.id, &module.def, &controls.knobs);
         let surface = self.surface.clone();
         let grip = div().flex().gap(px(2.)).children((0..2).map(|_| div().flex().flex_col().gap(px(2.))
             .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(theme.foreground.opacity(0.35))))));
@@ -246,8 +278,8 @@ impl PatchView {
                 let name = ["prev", "next", "random"][k];
                 let button = Button::new(SharedString::from(format!("program-{name}-{}", id.0))).ghost().xsmall();
                 let button = match k { 0 => button.icon(IconName::ChevronLeft), 1 => button.icon(IconName::ChevronRight), _ => button.label("?") };
-                let tip = match session.patch.binding(id, slot) {
-                    Some(b) => format!("{} (CC{})", tips[k], b.cc),
+                let tip = match binding_label(&session.patch, id, slot) {
+                    Some(label) => format!("{} ({label})", tips[k]),
                     None => tips[k].to_owned(),
                 };
                 let learning = session.learning;
@@ -270,8 +302,7 @@ impl PatchView {
         let learn = |slot: usize| KnobLearn {
             pick: session.learning.then_some(Command::LearnTarget(id, slot as u16)),
             target: session.learn == Some((id, slot as u16)),
-            binding: session.patch.binding(id, slot as u16)
-                .map(|b| if b.relative { format!("CC{} rel", b.cc) } else { format!("CC{}", b.cc) }),
+            binding: binding_label(&session.patch, id, slot as u16),
         };
         let dials = def.params.iter().enumerate().map(|(slot, param)| {
             let value = module.values[slot];
@@ -316,7 +347,7 @@ impl PatchView {
             .when(show_preview, |body| body.child(preview(image)))
             .child(div().mx_auto().grid().grid_cols(columns(def) as u16).gap_x_1().gap_y_2().children(dials))
             .child(jacks)
-            .children(self.settings(module, open, devices, cx))
+            .children(self.settings(module, &controls.fields, open, devices, cx))
             .children(error.map(|error| div().text_xs().text_color(theme.danger).child(error)));
         let focused = session.learn.is_some_and(|(m, _)| m == id);
         let border = if focused { theme.ring } else { theme.border };
@@ -333,35 +364,46 @@ impl PatchView {
             .into_any_element()
     }
 
-    /// The string settings of camera, movie and audio modules.
-    fn settings<V: Owner>(&self, module: &Module, open: &Option<SharedString>, devices: &Devices, cx: &mut Context<V>) -> Option<AnyElement> {
+    /// The string settings, each edited as its kind says.
+    fn settings<V: Owner>(&self, module: &Module, fields: &[(String, TextField)], open: &Option<SharedString>, devices: &Devices,
+        cx: &mut Context<V>) -> Option<AnyElement>
+    {
         let id = module.id;
-        let current = |key: &str| module.settings.get(key).cloned().unwrap_or_default();
-        let device_choice = |names: &[String], cx: &mut Context<V>| {
-            let selected = current("device");
-            let label = if selected.is_empty() { "Default".to_owned() } else { selected };
-            let mut options = vec![SharedString::from("Default")];
-            options.extend(names.iter().map(|n| SharedString::from(n.clone())));
-            let names = names.to_vec();
-            Choice::new(format!("setting-{}-device", id.0), label, options).render(open, cx, move |this: &mut V, k, window, cx| {
-                let value = if k == 0 { String::new() } else { names[k - 1].clone() };
-                this.send(Command::Edit(Edit::SetSetting { module: id, key: "device".into(), value }), window, cx);
-            })
-        };
-        let element = match module.def.native()? {
-            Native::Camera => device_choice(&devices.cameras, cx),
-            Native::Movie => {
-                let path = current("path");
-                let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("No file".into());
-                div().flex().items_center().gap_2()
-                    .child(button(format!("movie-open-{}", id.0), "Open…")
-                        .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| this.pick_movie(id, window, cx))))
-                    .child(div().text_xs().truncate().child(name))
-                    .into_any_element()
+        let rows = module.def.settings.iter().map(|setting| {
+            let key = setting.key.clone();
+            let current = module.settings.get(&key).cloned().unwrap_or_default();
+            match &setting.kind {
+                SettingKind::Camera => {
+                    let label = if current.is_empty() { "Default".to_owned() } else { current };
+                    let mut options = vec![SharedString::from("Default")];
+                    options.extend(devices.cameras.iter().map(|n| SharedString::from(n.clone())));
+                    let names = devices.cameras.clone();
+                    Choice::new(format!("setting-{}-{key}", id.0), label, options).render(open, cx, move |this: &mut V, k, window, cx| {
+                        let value = if k == 0 { String::new() } else { names[k - 1].clone() };
+                        this.send(Command::Edit(Edit::SetSetting { module: id, key: key.clone(), value }), window, cx);
+                    })
+                }
+                SettingKind::File { title, extensions } => {
+                    let name = std::path::Path::new(&current).file_name().map_or("No file".into(), |n| n.to_string_lossy().into_owned());
+                    let (title, extensions) = (title.clone(), extensions.clone());
+                    div().flex().items_center().gap_2()
+                        .child(button(format!("setting-{}-{key}-open", id.0), "Open…")
+                            .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| {
+                                this.pick_file(id, key.clone(), title.clone(), extensions.clone(), window, cx);
+                            })))
+                        .child(div().text_xs().truncate().child(name))
+                        .into_any_element()
+                }
+                SettingKind::Text | SettingKind::Lines => match fields.iter().find(|(k, _)| *k == key) {
+                    Some((_, field)) => div().flex().items_center().gap_2()
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(setting.label.clone()))
+                        .child(field.render(format!("setting-{}-{key}", id.0)))
+                        .into_any_element(),
+                    None => div().into_any_element(),
+                },
             }
-            _ => return None,
-        };
-        Some(element)
+        }).collect::<Vec<_>>();
+        (!rows.is_empty()).then(|| div().flex().flex_col().gap_1().children(rows).into_any_element())
     }
 
     /// A jack socket with its label. Outputs start cables; inputs take them

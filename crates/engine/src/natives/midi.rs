@@ -86,7 +86,7 @@ mod tests {
         let mut module = MidiModule::default();
         let mut outputs = [0.0; 5];
         let frame = |module: &mut MidiModule, midi: Vec<MidiEvent>, outputs: &mut [f32; 5]| {
-            let t = FrameTime { dt: 1.0 / 60.0, time: 0.0, audio: None, midi };
+            let t = FrameTime { dt: 1.0 / 60.0, time: 0.0, audio: None, midi, osc: Vec::new() };
             module.process(&t, &[0.0, 21.0, 0.0, 0.0], &[], outputs);
         };
         let on = MidiEvent::parse(&[0x90, 60, 100]).unwrap();

@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use gpui_kit::component::{button::ButtonVariants, ActiveTheme, Selectable};
 use vbash_core::{def::{Family, ModuleDef}, patch::{Edit, ModuleId}};
-use vbash_engine::{FrameBundle, Format, Stats, MAIN_PREVIEW};
+use vbash_engine::{FrameBundle, Format, OscMessage, Stats, MAIN_PREVIEW};
 
 use super::{
     controls::{button, dim, sender, Choice, ChoiceOwner, Owner},
@@ -21,10 +21,12 @@ use super::{
     patch_view::{family_info, module_info, Devices, ModuleLibrary, PatchView},
     CancelLearn, APP_ID,
 };
-use crate::{midi::Midi, session::{Command, Session}, watch::watch};
+use crate::{midi::Midi, osc::OscListener, session::{Command, Session}, watch::watch};
 
 const RESOLUTIONS: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (3840, 2160)];
 const RATES: [u32; 2] = [30, 60];
+/// The OSC input ports to pick from; 0 is off.
+const OSC_PORTS: [u16; 6] = [0, 7000, 8000, 9000, 9001, 10000];
 
 pub(super) struct VbashWindow {
     pub(super) session: Session,
@@ -45,6 +47,10 @@ pub(super) struct VbashWindow {
     stats: Stats,
     recording_since: Option<Instant>,
     midi: Option<Midi>,
+    /// The OSC listener, its port, and where it sends messages (set once the window starts).
+    osc: Option<OscListener>,
+    osc_bound: u16,
+    osc_tx: Option<async_channel::Sender<OscMessage>>,
     _watcher: Option<notify::RecommendedWatcher>,
     title: String,
     choosing: bool,
@@ -60,14 +66,17 @@ impl Owner for VbashWindow {
         self.follow_up(window, cx);
     }
 
-    fn pick_movie(&mut self, module: ModuleId, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_file(&mut self, module: ModuleId, key: String, title: String, extensions: Vec<String>, window: &mut Window,
+        cx: &mut Context<Self>)
+    {
         if mem::replace(&mut self.choosing, true) { return; }
-        let dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open movie or image");
+        let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title(title);
+        if !extensions.is_empty() { dialog = dialog.add_filter("Supported files", &extensions); }
         cx.spawn_in(window, async move |this, cx| {
             let file = dialog.pick_file().await.map(|f| f.path().to_string_lossy().into_owned());
             let _ = this.update_in(cx, |this, window, cx| {
                 this.choosing = false;
-                if let Some(value) = file { this.send(Command::Edit(Edit::SetSetting { module, key: "path".into(), value }), window, cx); }
+                if let Some(value) = file { this.send(Command::Edit(Edit::SetSetting { module, key, value }), window, cx); }
             });
         }).detach();
     }
@@ -89,7 +98,7 @@ impl VbashWindow {
         let library = ModuleLibrary::new(pointed.clone());
         let mut this = Self { session, images: PreviewImages::default(), patch_view, library, pointed, open_choice: None, focus,
             output: None, output_display: None, devices: Devices::default(), devices_for: None, stats: Stats::default(),
-            recording_since: None, midi: None,
+            recording_since: None, midi: None, osc: None, osc_bound: 0, osc_tx: None,
             _watcher: None, title: String::new(), choosing: false };
         this.follow_up(window, cx);
         this
@@ -116,6 +125,14 @@ impl VbashWindow {
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             if this.update(cx, |this, _| { if let Some(midi) = &mut this.midi { midi.rescan(); } }).is_err() { break; }
+        }).detach();
+        let (osc_tx, osc_rx) = async_channel::unbounded();
+        self.osc_tx = Some(osc_tx);
+        self.listen_osc();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(message) = osc_rx.recv().await {
+                if this.update_in(cx, |this, window, cx| this.send(Command::Osc(message), window, cx)).is_err() { break; }
+            }
         }).detach();
         if let Some((watcher, changes)) = watch(&self.session.modules_dir) {
             self._watcher = Some(watcher);
@@ -145,7 +162,20 @@ impl VbashWindow {
         self.follow_up(window, cx);
     }
 
+    /// (Re)binds the OSC port the session asks for; port 0 is off.
+    fn listen_osc(&mut self) {
+        let Some(tx) = self.osc_tx.clone() else { return };
+        self.osc = None;
+        self.osc_bound = self.session.osc_port;
+        if self.osc_bound == 0 { return; }
+        match OscListener::start(self.osc_bound, tx) {
+            Ok(listener) => self.osc = Some(listener),
+            Err(error) => self.session.status = error,
+        }
+    }
+
     fn follow_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.osc_tx.is_some() && self.session.osc_port != self.osc_bound { self.listen_osc(); }
         let title = self.session.title();
         if title != self.title {
             window.set_window_title(&title);
@@ -283,6 +313,10 @@ impl VbashWindow {
             .render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| {
                 this.reopen_output(k.checked_sub(1).map(|k| ids[k]), window, cx);
             });
+        let port_label = |port: u16| if port == 0 { SharedString::from("Off") } else { SharedString::from(port.to_string()) };
+        let osc_port = Choice::new("osc-port", format!("OSC: {}", port_label(session.osc_port)),
+            OSC_PORTS.iter().map(|&p| port_label(p)).collect())
+            .render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| this.send(Command::SetOscPort(OSC_PORTS[k]), window, cx));
         let recording = session.recording;
         let elapsed = self.recording_since.map_or(0, |t| t.elapsed().as_secs());
         let record_label = if recording { format!("● {:02}:{:02}", elapsed / 60, elapsed % 60) } else { "Record".into() };
@@ -311,6 +345,7 @@ impl VbashWindow {
             .child(resolution)
             .child(rate)
             .child(audio)
+            .child(osc_port)
             .child(div().w(px(12.)))
             .child(button("output-toggle", "Output").selected(session.output_open).on_click(sender(cx, || Command::ToggleOutput)))
             .child(target)

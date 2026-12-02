@@ -88,11 +88,14 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![port("out", PortKind::Control)], Vec::new()),
         def(Native::Audio, "audio", "Audio", Category::Control,
             "Follows the audio input chosen in the toolbar: overall level, low, mid and high bands, each auto-ranged to swing 0 to 1 \
-             with the recent music. Beat is a short gate on kicks; pulse jumps to 1 on each beat and fades over Release. \
-             Gain lifts the bands within their range; Sensitivity catches softer kicks.",
+             with the recent music. Beat is a short gate on kicks; pulse jumps to 1 on each beat and fades over Pulse s. \
+             Gain lifts every band within its range and each band's dB knob trims it; Release smooths the bands' fall; \
+             Sensitivity catches softer kicks.",
             Vec::new(),
             vec![param("gain", "Gain dB", -24.0, 24.0, 0.0), param("release", "Release s", 0.01, 1.0, 0.2),
-                param("sensitivity", "Sensitivity", 0.0, 1.0, 0.5)],
+                param("level_trim", "Level dB", -24.0, 24.0, 0.0), param("low_trim", "Low dB", -24.0, 24.0, 0.0),
+                param("mid_trim", "Mid dB", -24.0, 24.0, 0.0), param("high_trim", "High dB", -24.0, 24.0, 0.0),
+                param("sensitivity", "Sensitivity", 0.0, 1.0, 0.5), param("pulse", "Pulse s", 0.01, 1.0, 0.2)],
             ["level", "low", "mid", "high", "beat", "pulse"].iter().map(|n| port(n, PortKind::Control)).collect(),
             Vec::new()),
         def(Native::Spectrum, "spectrum", "Spectrum", Category::Control,

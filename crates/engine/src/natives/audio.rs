@@ -290,8 +290,8 @@ impl<const N: usize> Default for Follower<N> {
 }
 
 impl<const N: usize> Follower<N> {
-    /// One frame of amplitudes: `gain_db` lifts the values within the range; instant attack, release over `release` seconds.
-    pub fn step(&mut self, amplitudes: [f32; N], gain_db: f32, release: f32, dt: f32) -> [f32; N] {
+    /// One frame of amplitudes: `gains_db` lift each channel within its range; instant attack, release over `release` seconds.
+    pub fn step(&mut self, amplitudes: [f32; N], gains_db: [f32; N], release: f32, dt: f32) -> [f32; N] {
         let fall = (-dt / release.max(0.01)).exp();
         let adapt = ADAPT_DB_PER_S * dt;
         for k in 0..N {
@@ -306,7 +306,7 @@ impl<const N: usize> Follower<N> {
                 (self.ceiling[k], self.floor[k]) = (ceiling, floor);
                 let middle = (ceiling + floor) / 2.0;
                 let (top, bottom) = (ceiling.max(middle + MIN_RANGE_DB / 2.0), floor.min(middle - MIN_RANGE_DB / 2.0));
-                ((db + gain_db - bottom) / (top - bottom)).clamp(0.0, 1.0)
+                ((db + gains_db[k] - bottom) / (top - bottom)).clamp(0.0, 1.0)
             };
             self.raw[k] = x;
             self.smooth[k] = if x >= self.smooth[k] { x } else { x + (self.smooth[k] - x) * fall };
@@ -349,7 +349,8 @@ impl Beat {
     pub fn since(&self, time: f64) -> f32 { self.last.map_or(1e6, |beat| (time - beat) as f32) }
 }
 
-/// Slots: gain dB, release s, beat sensitivity. Outputs: level, low, mid, high, beat, pulse.
+/// Slots: gain dB, release s, level/low/mid/high trims in dB, beat sensitivity, pulse fade s.
+/// Outputs: level, low, mid, high, beat, pulse.
 #[derive(Default)]
 pub struct AudioModule {
     follower: Follower<4>,
@@ -362,13 +363,14 @@ impl ControlModule for AudioModule {
             outputs.fill(0.0);
             return;
         };
-        let release = values[1];
-        let smooth = self.follower.step([levels.level, levels.low, levels.mid, levels.high], values[0], release, t.dt);
-        self.beat.step(self.follower.raw(1), values[2], t.time);
+        let gain = values[0];
+        let gains = [values[2], values[3], values[4], values[5]].map(|trim| gain + trim);
+        let smooth = self.follower.step([levels.level, levels.low, levels.mid, levels.high], gains, values[1], t.dt);
+        self.beat.step(self.follower.raw(1), values[6], t.time);
         outputs[..4].copy_from_slice(&smooth);
         outputs[4] = if self.beat.on(t.time) { 1.0 } else { 0.0 };
-        // A punch on every beat that fades over the release time.
-        outputs[5] = (-self.beat.since(t.time) / release.max(0.01)).exp();
+        // A punch on every beat that fades over its own time.
+        outputs[5] = (-self.beat.since(t.time) / values[7].max(0.01)).exp();
     }
 }
 
@@ -384,7 +386,7 @@ impl ControlModule for SpectrumModule {
             outputs.fill(0.0);
             return;
         };
-        let bands = self.follower.step(levels.bands, values[0], values[1], t.dt);
+        let bands = self.follower.step(levels.bands, [values[0]; BANDS], values[1], t.dt);
         outputs[..BANDS].copy_from_slice(&bands);
     }
 }
@@ -412,11 +414,15 @@ mod tests {
         }).collect()
     }
 
-    /// The module's outputs, one row per frame.
-    fn follow(samples: &[f32]) -> Vec<[f32; 6]> {
+    /// The defaults: gain, release, the four trims, sensitivity, pulse fade.
+    const DEFAULTS: [f32; 8] = [0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.5, 0.2];
+
+    /// The module's outputs with its defaults, one row per frame.
+    fn follow(samples: &[f32]) -> Vec<[f32; 6]> { follow_with(samples, DEFAULTS) }
+
+    fn follow_with(samples: &[f32], values: [f32; 8]) -> Vec<[f32; 6]> {
         let mut analyzer = Analyzer::new(RATE);
         let mut module = AudioModule::default();
-        let values = [0.0, 0.2, 0.5];
         samples.chunks((RATE / FPS) as usize).enumerate().map(|(frame, chunk)| {
             for &sample in chunk { analyzer.push_sample(sample); }
             let t = FrameTime { dt: 1.0 / FPS, time: f64::from(frame as f32 / FPS), audio: Some(analyzer.analyze()), midi: Vec::new(),
@@ -425,6 +431,20 @@ mod tests {
             module.process(&t, &values, &[], &mut out);
             out
         }).collect()
+    }
+
+    #[test]
+    fn trims_tune_only_their_own_output() {
+        let samples = music(3.0);
+        let mean = |rows: &[[f32; 6]], k: usize| rows[60..].iter().map(|r| r[k]).sum::<f32>() / (rows.len() - 60) as f32;
+        let plain = follow(&samples);
+        let mut values = DEFAULTS;
+        values[5] = -12.0;
+        values[7] = 0.05;
+        let tuned = follow_with(&samples, values);
+        assert!(mean(&tuned, 3) < mean(&plain, 3) - 0.2, "high {} vs {}", mean(&tuned, 3), mean(&plain, 3));
+        assert!(mean(&tuned, 5) < mean(&plain, 5) / 2.0, "pulse {} vs {}", mean(&tuned, 5), mean(&plain, 5));
+        for k in [0, 1, 2, 4] { assert_eq!(mean(&tuned, k), mean(&plain, k), "output {k} moved"); }
     }
 
     /// Beat onsets in seconds.

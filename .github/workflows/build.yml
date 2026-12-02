@@ -61,17 +61,21 @@ jobs:
         run: |
           $env:APPDATA = Join-Path $env:RUNNER_TEMP 'vbash-config'
           $exe = Resolve-Path build/vbash-windows-x64/vbash.exe
-          $app = Start-Process -FilePath $exe -PassThru
+          $log = Join-Path $env:RUNNER_TEMP 'vbash-stderr.txt'
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $app = Start-Process -FilePath $exe -PassThru -RedirectStandardError $log
           try {
-            for ($i = 0; $i -lt 40; $i++) {
+            while ($clock.Elapsed.TotalSeconds -lt 60) {
               $app.Refresh()
               if ($app.HasExited) { throw "vbash exited at startup: $($app.ExitCode)" }
               if ($app.MainWindowTitle -like 'vbash*') { break }
               Start-Sleep -Milliseconds 250
             }
-            if ($app.MainWindowTitle -notlike 'vbash*') { throw 'The vbash window did not open' }
+            if ($app.MainWindowTitle -notlike 'vbash*') { throw "The vbash window did not open within 60 s (CPU $($app.TotalProcessorTime))" }
+            "The window '$($app.MainWindowTitle)' opened after $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s"
           } finally {
             if (!$app.HasExited -and (!$app.CloseMainWindow() -or !$app.WaitForExit(5000))) { $app.Kill() }
+            if (Test-Path $log) { Get-Content $log }
           }
       - uses: actions/upload-artifact@v4
         with:

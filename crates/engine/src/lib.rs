@@ -130,11 +130,16 @@ impl Engine {
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         })).map_err(|e| format!("Cannot open the GPU: {e}"))?;
         device.on_uncaptured_error(Arc::new(|error| eprintln!("vbash: GPU error: {error}")));
-        gstreamer::init().map_err(|e| format!("GStreamer: {e}"))?;
         let (tx, rx) = mpsc::channel();
         let (frames_tx, frames) = async_channel::bounded(2);
         let thread = std::thread::Builder::new().name("vbash-engine".into()).spawn(move || {
             let fatal = frames_tx.clone();
+            // A cold plugin registry takes seconds to scan (much longer on Windows), so it happens here,
+            // not before the window opens. Media modules and recording need it; the rest runs without.
+            if let Err(error) = gstreamer::init() {
+                let _ = fatal.send_blocking(FrameBundle { main: None, main_preview: None, previews: Vec::new(),
+                    stats: Stats::default(), events: vec![EngineEvent::Fatal(format!("GStreamer: {error}"))] });
+            }
             let run = std::panic::AssertUnwindSafe(move || frame::Renderer::new(gpu::Gpu::new(device, queue), format).run(rx, frames_tx));
             if let Err(panic) = std::panic::catch_unwind(run) {
                 let reason = panic.downcast_ref::<&str>().map(|s| s.to_string())

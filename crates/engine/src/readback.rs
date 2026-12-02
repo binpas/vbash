@@ -72,6 +72,7 @@ struct Ticket {
 /// What one frame copied into a set.
 pub struct Copied {
     pub frame: u64,
+    rendered: std::time::Instant,
     /// The preview tiles in atlas order.
     pub keys: Vec<PortKey>,
     atlas_rows: u32,
@@ -83,6 +84,8 @@ pub struct Copied {
 /// The images of one frame.
 pub struct Images {
     pub frame: u64,
+    /// When the frame rendered.
+    pub rendered: std::time::Instant,
     pub previews: Vec<(PortKey, image::RgbaImage)>,
     pub main_preview: Option<image::RgbaImage>,
     pub main: Option<image::RgbaImage>,
@@ -109,6 +112,7 @@ pub struct ReadbackSet {
 /// What to copy this frame.
 pub struct Request<'a> {
     pub frame: u64,
+    pub rendered: std::time::Instant,
     /// The atlas and its tile keys, on preview frames.
     pub atlas: Option<(&'a wgpu::Texture, Vec<PortKey>)>,
     pub preview: Option<&'a wgpu::Texture>,
@@ -138,7 +142,7 @@ impl ReadbackSet {
             if self.main.as_ref().is_none_or(|m| m.size != size) { self.main = Some(Readback::new(device, size)); }
             if let Some(main) = &self.main { main.copy(encoder, texture, size[1]); }
         }
-        self.copied = Some(Copied { frame: request.frame, keys, atlas_rows, preview: request.preview.is_some(),
+        self.copied = Some(Copied { frame: request.frame, rendered: request.rendered, keys, atlas_rows, preview: request.preview.is_some(),
             main: request.main.is_some(), ticket: Arc::default() });
     }
 
@@ -169,6 +173,6 @@ impl ReadbackSet {
             }).collect(),
             None => Vec::new(),
         };
-        Some(Images { frame: copied.frame, previews, main_preview, main })
+        Some(Images { frame: copied.frame, rendered: copied.rendered, previews, main_preview, main })
     }
 }

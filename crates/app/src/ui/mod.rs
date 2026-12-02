@@ -44,14 +44,16 @@ pub fn run(patch: Option<PathBuf>) {
         apply_appearance(cx);
         let config = dirs::config_dir().map(|d| d.join("vbash"));
         let modules_dir = registry::user_dir().unwrap_or_else(|| std::env::temp_dir().join("vbash-modules"));
-        let engine = match Engine::spawn(Format::default()) {
-            Ok(engine) => Some(engine),
+        let (engine, failure) = match Engine::spawn(Format::default()) {
+            Ok(engine) => (Some(engine), None),
             Err(error) => {
                 eprintln!("vbash: {error}");
-                None
+                (None, Some(error))
             }
         };
         let mut session = Session::new(config.map(|d| d.join("settings.json")), modules_dir, engine);
+        // Windows hides stderr: the status line is where a GPU or GStreamer failure shows.
+        if let Some(error) = failure { session.status = error; }
         if let Some(path) = patch {
             if let Err(error) = session.apply(Command::Open(path)) { session.status = error; }
         }

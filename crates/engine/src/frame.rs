@@ -18,7 +18,7 @@ use vbash_core::{
 use crate::{
     block_on,
     gpu::{begin_pass, clear, next_serial, render_pipeline, sampler_entry, texture_entry, Fit, Gpu, OutputTex, Target, FIELD},
-    natives::{self, audio::{AudioInput, NO_DEVICE}, ControlModule, FrameTime, SourceModule},
+    natives::{self, audio::AudioSource, ControlModule, FrameTime, SourceModule},
     readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
     record::Recorder,
     shader::{self, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, UNIFORM_SLOTS},
@@ -199,13 +199,15 @@ pub struct Renderer {
     prev: HashMap<PortKey, OutputTex>,
     /// 1×1 swatches of control outputs, for previews.
     swatches: HashMap<PortKey, OutputTex>,
-    audio: Option<Result<AudioInput, String>>,
+    audio: Option<AudioSource>,
     main: OutputTex,
     atlas: OutputTex,
     main_preview: OutputTex,
     readback: [ReadbackSet; 2],
     full_readback: bool,
     recorder: Option<Recorder>,
+    /// This frame's sound for the recorder, as interleaved stereo.
+    recorded_sound: Vec<f32>,
     events: Arc<Mutex<Vec<EngineEvent>>>,
     frame: u64,
     start: Instant,
@@ -229,8 +231,8 @@ impl Renderer {
         let now = Instant::now();
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, main, atlas, main_preview, readback,
-            full_readback: false, recorder: None, events: Arc::default(), frame: 0, start: now, last: now,
-            frame_times: Vec::new(), frame_ms: 0.0 }
+            full_readback: false, recorder: None, recorded_sound: Vec::new(), events: Arc::default(), frame: 0, start: now,
+            last: now, frame_times: Vec::new(), frame_ms: 0.0 }
     }
 
     fn size(&self) -> [u32; 2] { [self.format.width, self.format.height] }
@@ -288,10 +290,17 @@ impl Renderer {
 
     fn start_recording(&mut self, path: std::path::PathBuf) {
         if let Some(old) = self.recorder.take() { old.stop(self.events.clone()); }
-        match Recorder::start(&path, self.format) {
-            Ok(recorder) => {
+        if let Some(source) = &mut self.audio { source.poll(); }
+        let (audio_rate, waiting) = match &self.audio {
+            None => (None, None),
+            Some(AudioSource::Open(input)) => (Some(input.sample_rate), None),
+            Some(AudioSource::Opening { .. }) => (None, Some("no sound: the audio input is still starting".to_owned())),
+            Some(AudioSource::Failed { error, .. }) => (None, Some(format!("no sound: {error}"))),
+        };
+        match Recorder::start(&path, self.format, audio_rate) {
+            Ok((recorder, note)) => {
                 self.recorder = Some(recorder);
-                self.push_event(EngineEvent::Recording { path });
+                self.push_event(EngineEvent::Recording { path, note: waiting.or(note) });
             }
             Err(error) => self.push_event(EngineEvent::RecordingStopped { path, error: Some(error) }),
         }
@@ -387,8 +396,7 @@ impl Renderer {
         match audio_device {
             None => self.audio = None,
             Some(device) => {
-                let current = match &self.audio { Some(Ok(input)) => Some(&input.device), _ => None };
-                if current != Some(&device) { self.audio = Some(AudioInput::open(&device)); }
+                if self.audio.as_ref().map(AudioSource::device) != Some(device.as_str()) { self.audio = Some(AudioSource::open(&device)); }
             }
         }
         self.patch = patch;
@@ -424,11 +432,16 @@ impl Renderer {
         self.gpu.blitter.begin_frame();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let mut events = Vec::new();
-        let audio = match &mut self.audio {
-            Some(Ok(input)) => Some(input.analyze()),
-            _ => None,
+        let recording_sound = self.recorder.as_ref().is_some_and(Recorder::records_audio);
+        self.recorded_sound.clear();
+        let (audio, rate) = match self.audio.as_mut().and_then(|source| { source.poll(); source.input() }) {
+            Some(input) => (Some(input.analyze(recording_sound.then_some(&mut self.recorded_sound))), Some(input.sample_rate)),
+            None => (None, None),
         };
-        let audio_error = matches!(self.audio, Some(Err(_)));
+        if let Some(recorder) = &mut self.recorder {
+            recorder.push_audio(rate.map(|rate| (self.recorded_sound.as_slice(), rate)), now);
+        }
+        let audio_error = self.audio.as_ref().and_then(AudioSource::error).map(str::to_owned);
         let frame_time = FrameTime { dt, time, audio };
         for k in 0..self.order.len() {
             let id = self.order[k];
@@ -447,7 +460,7 @@ impl Renderer {
                     let slot = self.slots.get_mut(&id).expect("slot exists");
                     if let Instance::Control { module, outputs } = &mut slot.instance { module.process(&frame_time, &values, &inputs, outputs); }
                     if def.native() == Some(Native::Audio) {
-                        slot.report(id, if audio_error { Err(NO_DEVICE.into()) } else { Ok(()) }, &mut events);
+                        slot.report(id, audio_error.clone().map_or(Ok(()), Err), &mut events);
                     }
                 }
                 2 => {
@@ -476,6 +489,7 @@ impl Renderer {
         if copied {
             let request = Request {
                 frame: self.frame,
+                rendered: now,
                 atlas: previews.then_some((&self.atlas.texture, tiles)),
                 preview: previews.then_some(&self.main_preview.texture),
                 main: full.then_some((&self.main.texture, size)),
@@ -611,7 +625,9 @@ impl Renderer {
         for set in order {
             let Some(images) = self.readback[set].collect() else { continue };
             if let (Some(recorder), Some(main)) = (&mut self.recorder, &images.main) {
-                if [main.width(), main.height()] == [recorder.format.width, recorder.format.height] { recorder.push(main.as_raw()); }
+                if [main.width(), main.height()] == [recorder.format.width, recorder.format.height] {
+                    recorder.push_video(main.as_raw(), images.rendered);
+                }
             }
             if let Some(error) = self.recorder.as_ref().and_then(Recorder::error) {
                 let recorder = self.recorder.take().expect("checked above");

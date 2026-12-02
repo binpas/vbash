@@ -41,37 +41,73 @@ fn movie_plays() {
     }
 }
 
-#[test]
-#[ignore = "needs an H.264 encoder and gst-discoverer-1.0"]
-fn recording_writes_h264() {
-    let format = Format { width: 320, height: 180, fps: 30 };
-    let path = build_dir().join("record-test.mp4");
+/// Records `patch` for 2 s, `settle` after loading it, and returns the Recording note and gst-discoverer's report.
+fn record(patch: Patch, settle: Duration, name: &str) -> (Option<String>, String) {
+    let path = build_dir().join(name);
     let _ = std::fs::remove_file(&path);
-    let engine = Engine::spawn(format).unwrap();
-    let registry = Registry::builtins();
-    let mut patch = Patch::default();
-    patch.apply(Edit::Add { kind: registry.get("ramps").unwrap(), position: None }).unwrap();
-    patch.apply(Edit::Add { kind: registry.get("output").unwrap(), position: None }).unwrap();
-    patch.apply(Edit::Connect { from: (patch.modules[0].id, 0), to: (patch.modules[1].id, 0) }).unwrap();
+    let engine = Engine::spawn(Format { width: 320, height: 180, fps: 30 }).unwrap();
     engine.send(EngineMsg::Load(Arc::new(patch)));
+    std::thread::sleep(settle);
     engine.send(EngineMsg::StartRecording(path.clone()));
-    let started = Instant::now();
-    let mut stopped = false;
-    let mut result = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut started, mut note, mut result) = (None::<Instant>, None, None);
     while result.is_none() {
-        assert!(started.elapsed() < Duration::from_secs(10), "the recording did not stop");
-        if !stopped && started.elapsed() > Duration::from_secs(2) {
+        assert!(Instant::now() < deadline, "the recording did not stop");
+        if started.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
             engine.send(EngineMsg::StopRecording);
-            stopped = true;
+            started = None;
         }
-        let bundle = engine.frames().recv_blocking().unwrap();
-        for event in bundle.events {
-            if let EngineEvent::RecordingStopped { error, .. } = event { result = Some(error); }
+        for event in engine.frames().recv_blocking().unwrap().events {
+            match event {
+                EngineEvent::Recording { note: n, .. } => (note, started) = (n, Some(Instant::now())),
+                EngineEvent::RecordingStopped { error, .. } => result = Some(error),
+                _ => (),
+            }
         }
     }
     assert_eq!(result, Some(None));
     let output = Command::new("gst-discoverer-1.0").arg(&path).output().expect("gst-discoverer-1.0");
-    let report = String::from_utf8_lossy(&output.stdout);
+    (note, String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn ramps_patch(registry: &Registry) -> Patch {
+    let mut patch = Patch::default();
+    patch.apply(Edit::Add { kind: registry.get("ramps").unwrap(), position: None }).unwrap();
+    patch.apply(Edit::Add { kind: registry.get("output").unwrap(), position: None }).unwrap();
+    patch.apply(Edit::Connect { from: (patch.modules[0].id, 0), to: (patch.modules[1].id, 0) }).unwrap();
+    patch
+}
+
+#[test]
+#[ignore = "needs an H.264 encoder and gst-discoverer-1.0"]
+fn recording_writes_h264() {
+    let (note, report) = record(ramps_patch(&Registry::builtins()), Duration::ZERO, "record-test.mp4");
+    assert_eq!(note, None);
     assert!(report.contains("H.264"), "{report}");
     assert!(report.contains("Width: 320") && report.contains("Height: 180"), "{report}");
+    assert!(!report.contains("audio #"), "{report}");
+}
+
+/// The file length gst-discoverer reports, in seconds.
+fn seconds(report: &str) -> f64 {
+    let text = report.lines().find_map(|l| l.trim().strip_prefix("Duration: ")).expect("a duration");
+    text.split(':').fold(0.0, |total, part| total * 60.0 + part.parse::<f64>().unwrap_or(0.0))
+}
+
+/// Records the Audio module's device: `VBASH_AUDIO_DEVICE`, or the system output.
+#[test]
+#[ignore = "needs an audio session, an AAC encoder and gst-discoverer-1.0"]
+fn recording_includes_the_audio_module_sound() {
+    let registry = Registry::builtins();
+    let mut patch = ramps_patch(&registry);
+    patch.apply(Edit::Add { kind: registry.get("audio").unwrap(), position: None }).unwrap();
+    let device = std::env::var("VBASH_AUDIO_DEVICE").unwrap_or_else(|_| "System output".to_owned());
+    let audio = patch.modules[2].id;
+    patch.apply(Edit::SetSetting { module: audio, key: "device".into(), value: device }).unwrap();
+    // The input takes about two seconds to start.
+    let (note, report) = record(patch, Duration::from_secs(3), "record-audio-test.mp4");
+    assert_eq!(note, None);
+    assert!(report.contains("H.264"), "{report}");
+    assert!(report.contains("audio #") && report.contains("AAC"), "{report}");
+    assert!(seconds(&report) > 1.5, "{report}");
 }

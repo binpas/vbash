@@ -74,7 +74,8 @@ pub struct Stats {
 pub enum EngineEvent {
     ModuleError { module: ModuleId, message: String },
     ModuleOk { module: ModuleId },
-    Recording { path: PathBuf },
+    /// `note` says why the recording has no sound, when an Audio module is open but cannot be recorded.
+    Recording { path: PathBuf, note: Option<String> },
     RecordingStopped { path: PathBuf, error: Option<String> },
     Fatal(String),
 }

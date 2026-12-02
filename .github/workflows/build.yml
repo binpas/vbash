@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Builds the Windows x64 app on every push. Tests run locally on Linux (`make test`).
+name: Build
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: build/cargo
+  GSTREAMER_VERSION: "1.28.9"
+  GSTREAMER: C:\gstreamer
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache GStreamer
+        id: gstreamer
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.GSTREAMER }}
+          key: gstreamer-msvc-x86_64-${{ env.GSTREAMER_VERSION }}
+      - name: Install GStreamer
+        if: steps.gstreamer.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'gstreamer.exe'
+          Invoke-WebRequest "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GSTREAMER_VERSION/msvc/gstreamer-1.0-msvc-x86_64-$env:GSTREAMER_VERSION.exe" -OutFile $installer
+          Start-Process $installer -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS', '/TYPE=devel', "/DIR=$env:GSTREAMER"
+          if (!(Test-Path "$env:GSTREAMER\bin\pkg-config.exe")) { throw 'GStreamer did not install' }
+      - name: Use GStreamer
+        shell: pwsh
+        run: |
+          "$env:GSTREAMER\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "PKG_CONFIG_PATH=$env:GSTREAMER\lib\pkgconfig" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build/cargo"
+      - name: Build
+        run: |
+          set -euo pipefail
+          rustc -vV | grep -E '^host: x86_64-pc-windows-msvc$'
+          cargo build --locked --release -p vbash
+      - name: Package
+        shell: pwsh
+        run: |
+          $bundle = 'build/vbash-windows-x64'
+          New-Item -ItemType Directory -Force $bundle | Out-Null
+          Copy-Item build/cargo/release/vbash.exe $bundle
+          Copy-Item -Recurse examples $bundle
+          Compress-Archive -Path "$bundle/*" -DestinationPath build/vbash-windows-x64.zip -Force
+      - name: Smoke-test the app
+        shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'vbash-config'
+          $exe = Resolve-Path build/vbash-windows-x64/vbash.exe
+          $app = Start-Process -FilePath $exe -PassThru
+          try {
+            for ($i = 0; $i -lt 40; $i++) {
+              $app.Refresh()
+              if ($app.HasExited) { throw "vbash exited at startup: $($app.ExitCode)" }
+              if ($app.MainWindowTitle -like 'vbash*') { break }
+              Start-Sleep -Milliseconds 250
+            }
+            if ($app.MainWindowTitle -notlike 'vbash*') { throw 'The vbash window did not open' }
+          } finally {
+            if (!$app.HasExited -and (!$app.CloseMainWindow() -or !$app.WaitForExit(5000))) { $app.Kill() }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vbash-windows-x64
+          path: build/vbash-windows-x64.zip
+          if-no-files-found: error

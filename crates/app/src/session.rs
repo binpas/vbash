@@ -273,9 +273,12 @@ impl Session {
                 self.module_errors.insert(module, message);
             }
             EngineEvent::ModuleOk { module } => { self.module_errors.remove(&module); }
-            EngineEvent::Recording { path } => {
+            EngineEvent::Recording { path, note } => {
                 self.recording = true;
-                self.status = format!("Recording to {}", path.display());
+                self.status = match note {
+                    Some(note) => format!("Recording to {} ({note})", path.display()),
+                    None => format!("Recording to {}", path.display()),
+                };
             }
             EngineEvent::RecordingStopped { path, error } => {
                 self.recording = false;

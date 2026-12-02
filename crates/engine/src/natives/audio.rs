@@ -2,14 +2,18 @@
 
 //! The audio input: a cpal stream into a lock-free ring, analysed once per
 //! frame, and the Audio module that turns the analysis into control values.
+//!
+//! Each stream lives on its own thread: starting a PulseAudio capture blocks
+//! for about two seconds, which must not stall the picture.
 
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use realfft::{RealFftPlanner, RealToComplex};
 
 use super::{AudioLevels, ControlModule, FrameTime};
 
+/// Stereo frames the ring holds: about a third of a second.
 const RING: usize = 16384;
 const WINDOW: usize = 2048;
 pub const NO_DEVICE: &str = "No audio input device";
@@ -28,63 +32,148 @@ pub fn list_audio_inputs() -> Vec<String> {
     std::iter::once(SYSTEM_OUTPUT.to_owned()).chain(inputs).collect()
 }
 
+/// A started audio input. Dropping it stops its stream.
 pub struct AudioInput {
     pub device: String,
-    _stream: cpal::Stream,
-    samples: rtrb::Consumer<f32>,
+    pub sample_rate: u32,
+    /// Left and right of each frame; mono inputs repeat the one channel.
+    frames: rtrb::Consumer<[f32; 2]>,
     analyzer: Analyzer,
+    _stop: mpsc::Sender<()>,
 }
 
-fn build<T: cpal::SizedSample + cpal::Sample>(device: &cpal::Device, config: cpal::StreamConfig, mut producer: rtrb::Producer<f32>)
+/// What the stream thread hands over once the stream runs.
+pub struct Started {
+    sample_rate: u32,
+    frames: rtrb::Consumer<[f32; 2]>,
+    stop: mpsc::Sender<()>,
+}
+
+/// The input of the Audio modules: starting, running, or failed.
+pub enum AudioSource {
+    Opening { device: String, started: mpsc::Receiver<Result<Started, String>> },
+    Open(AudioInput),
+    Failed { device: String, error: String },
+}
+
+fn build<T: cpal::SizedSample + cpal::Sample>(device: &cpal::Device, config: cpal::StreamConfig, mut producer: rtrb::Producer<[f32; 2]>)
     -> Result<cpal::Stream, String>
 where f32: cpal::FromSample<T>
 {
     let channels = usize::from(config.channels.max(1));
     device.build_input_stream(config, move |data: &[T], _: &_| {
         for frame in data.chunks(channels) {
-            let sum: f32 = frame.iter().map(|s| f32::from_sample_(*s)).sum();
-            let _ = producer.push(sum / channels as f32);
+            let left = f32::from_sample_(frame[0]);
+            let right = frame.get(1).map_or(left, |s| f32::from_sample_(*s));
+            let _ = producer.push([left, right]);
         }
     }, |error| eprintln!("vbash: audio input: {error}"), None).map_err(|e| e.to_string())
 }
 
 use cpal::FromSample as _;
 
-impl AudioInput {
-    /// Opens the named input device, the default one when `name` is empty, or the
-    /// monitor of the default output for [`SYSTEM_OUTPUT`].
-    pub fn open(name: &str) -> Result<Self, String> {
-        let host = cpal::default_host();
-        let find = |wanted: &str| host.input_devices().ok().and_then(|mut devices| devices.find(|d| device_name(d) == wanted));
-        let device = match name {
-            "" => host.default_input_device().ok_or(NO_DEVICE)?,
-            // PulseAudio and PipeWire name the loopback of an output "Monitor of <output>".
-            SYSTEM_OUTPUT => host.default_output_device().and_then(|sink| find(&format!("Monitor of {}", device_name(&sink))))
-                .ok_or(NO_MONITOR)?,
-            _ => find(name).ok_or(NO_DEVICE)?,
-        };
-        let supported = device.default_input_config().map_err(|e| e.to_string())?;
-        let config = supported.config();
-        let sample_rate = config.sample_rate as f32;
-        let (producer, consumer) = rtrb::RingBuffer::new(RING);
-        let stream = match supported.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, config, producer),
-            cpal::SampleFormat::I16 => build::<i16>(&device, config, producer),
-            cpal::SampleFormat::U16 => build::<u16>(&device, config, producer),
-            cpal::SampleFormat::I32 => build::<i32>(&device, config, producer),
-            other => Err(format!("Unsupported audio sample format {other}")),
-        }?;
-        stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { device: name.to_owned(), _stream: stream, samples: consumer, analyzer: Analyzer::new(sample_rate) })
+/// Opens the named input device, the default one when `name` is empty, or the
+/// monitor of the default output for [`SYSTEM_OUTPUT`], and starts it.
+fn start(name: &str) -> Result<(cpal::Stream, u32, rtrb::Consumer<[f32; 2]>), String> {
+    let host = cpal::default_host();
+    let find = |wanted: &str| host.input_devices().ok().and_then(|mut devices| devices.find(|d| device_name(d) == wanted));
+    let device = match name {
+        "" => host.default_input_device().ok_or(NO_DEVICE)?,
+        // PulseAudio and PipeWire name the loopback of an output "Monitor of <output>".
+        SYSTEM_OUTPUT => host.default_output_device().and_then(|sink| find(&format!("Monitor of {}", device_name(&sink))))
+            .ok_or(NO_MONITOR)?,
+        _ => find(name).ok_or(NO_DEVICE)?,
+    };
+    let supported = device.default_input_config().map_err(|e| e.to_string())?;
+    let config = supported.config();
+    let sample_rate = config.sample_rate;
+    let (producer, consumer) = rtrb::RingBuffer::new(RING);
+    let stream = match supported.sample_format() {
+        cpal::SampleFormat::F32 => build::<f32>(&device, config, producer),
+        cpal::SampleFormat::I16 => build::<i16>(&device, config, producer),
+        cpal::SampleFormat::U16 => build::<u16>(&device, config, producer),
+        cpal::SampleFormat::I32 => build::<i32>(&device, config, producer),
+        other => Err(format!("Unsupported audio sample format {other}")),
+    }?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok((stream, sample_rate, consumer))
+}
+
+impl AudioSource {
+    /// Starts opening `device` on its own thread.
+    pub fn open(device: &str) -> Self {
+        let (sender, started) = mpsc::channel();
+        let name = device.to_owned();
+        let spawned = std::thread::Builder::new().name("vbash-audio".into()).spawn(move || {
+            let (stop, stopped) = mpsc::channel::<()>();
+            match start(&name) {
+                Ok((stream, sample_rate, frames)) => {
+                    // Keep the stream until the input drops its end of `stop`.
+                    if sender.send(Ok(Started { sample_rate, frames, stop })).is_ok() { let _ = stopped.recv(); }
+                    drop(stream);
+                }
+                Err(error) => { let _ = sender.send(Err(error)); }
+            }
+        });
+        match spawned {
+            Ok(_) => Self::Opening { device: device.to_owned(), started },
+            Err(error) => Self::Failed { device: device.to_owned(), error: error.to_string() },
+        }
     }
 
-    /// Drains the ring and analyses the newest 2048 samples.
-    pub fn analyze(&mut self) -> AudioLevels {
-        let available = self.samples.slots();
-        if let Ok(chunk) = self.samples.read_chunk(available) {
+    pub fn device(&self) -> &str {
+        match self { Self::Opening { device, .. } | Self::Failed { device, .. } => device, Self::Open(input) => &input.device }
+    }
+
+    /// Takes the stream once it has started.
+    pub fn poll(&mut self) {
+        let Self::Opening { device, started } = self else { return };
+        let result = match started.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("The audio thread stopped".into()),
+        };
+        let device = std::mem::take(device);
+        *self = match result {
+            Ok(Started { sample_rate, frames, stop }) => Self::Open(AudioInput { device, sample_rate, frames,
+                analyzer: Analyzer::new(sample_rate as f32), _stop: stop }),
+            Err(error) => Self::Failed { device, error },
+        };
+    }
+
+    /// Blocks until the input has started or failed.
+    pub fn wait(mut self) -> Result<AudioInput, String> {
+        while matches!(self, Self::Opening { .. }) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            self.poll();
+        }
+        match self {
+            Self::Open(input) => Ok(input),
+            Self::Failed { error, .. } => Err(error),
+            Self::Opening { .. } => Err("The audio input is still starting".into()),
+        }
+    }
+
+    pub fn input(&mut self) -> Option<&mut AudioInput> {
+        match self { Self::Open(input) => Some(input), _ => None }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self { Self::Failed { error, .. } => Some(error), _ => None }
+    }
+}
+
+impl AudioInput {
+    /// Drains the ring and analyses the newest 2048 samples. With `record`,
+    /// the drained frames are appended to it as interleaved stereo.
+    pub fn analyze(&mut self, mut record: Option<&mut Vec<f32>>) -> AudioLevels {
+        let available = self.frames.slots();
+        if let Ok(chunk) = self.frames.read_chunk(available) {
             let (a, b) = chunk.as_slices();
-            self.analyzer.push(a);
-            self.analyzer.push(b);
+            for &[left, right] in a.iter().chain(b) {
+                self.analyzer.push_sample(0.5 * (left + right));
+                if let Some(record) = record.as_deref_mut() { record.extend([left, right]); }
+            }
             chunk.commit_all();
         }
         self.analyzer.analyze()
@@ -110,11 +199,9 @@ impl Analyzer {
         Self { window: vec![0.0; WINDOW], head: 0, fft, input, spectrum, sample_rate }
     }
 
-    pub fn push(&mut self, samples: &[f32]) {
-        for &s in samples {
-            self.window[self.head] = s;
-            self.head = (self.head + 1) % WINDOW;
-        }
+    pub fn push_sample(&mut self, sample: f32) {
+        self.window[self.head] = sample;
+        self.head = (self.head + 1) % WINDOW;
     }
 
     pub fn analyze(&mut self) -> AudioLevels {
@@ -215,7 +302,7 @@ mod tests {
         let mut module = AudioModule::default();
         let values = [0.0, 0.2];
         samples.chunks((RATE / FPS) as usize).enumerate().map(|(frame, chunk)| {
-            analyzer.push(chunk);
+            for &sample in chunk { analyzer.push_sample(sample); }
             let t = FrameTime { dt: 1.0 / FPS, time: f64::from(frame as f32 / FPS), audio: Some(analyzer.analyze()) };
             let mut out = [0.0; 5];
             module.process(&t, &values, &[], &mut out);

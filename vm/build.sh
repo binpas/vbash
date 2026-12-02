@@ -30,6 +30,7 @@ vm_scp "$VM_USER@127.0.0.1:C:/vbash/target/release/vbash.exe" "$out/"
 chmod 755 "$out/vbash.exe"
 tar -xf "$tarball" -C "$out" examples
 # The zip matches the CI artifact: vbash.exe and examples/ at the top level.
-bsdtar --format zip -cf "$out.zip.tmp" -C "$out" vbash.exe examples
-mv -f "$out.zip.tmp" "$out.zip"
+rm -f "$out.tmp.zip"
+(cd "$out" && zip -qr ../vbash-windows-x64.tmp.zip vbash.exe examples)
+mv -f "$out.tmp.zip" "$out.zip"
 echo "Windows build: $out/vbash.exe, packaged as $out.zip"

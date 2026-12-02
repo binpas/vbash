@@ -131,7 +131,9 @@ pub enum Change {
 
 pub const UNKNOWN: &str = "Unknown module or port";
 pub const VIDEO_INTO_CONTROL: &str = "Video outputs cannot patch into control inputs";
-pub const ONE_OUTPUT: &str = "Only one Output module per patch";
+/// Output modules per patch: one window or display each.
+pub const MAX_OUTPUTS: usize = 4;
+pub const TOO_MANY_OUTPUTS: &str = "At most 4 Output modules per patch";
 pub const FULL: &str = "The patch is full";
 pub const SWAP_FAMILY: &str = "Programs can only swap within their family";
 
@@ -198,12 +200,19 @@ impl Patch {
         self.module(id)?.def.outputs.get(usize::from(jack)).map(|p| p.kind)
     }
 
+    /// The Output modules by id: the first is the main output, which the preview and recordings show.
+    pub fn outputs(&self) -> Vec<ModuleId> {
+        let mut ids: Vec<ModuleId> = self.modules.iter().filter(|m| m.def.native() == Some(Native::Output)).map(|m| m.id).collect();
+        ids.sort();
+        ids
+    }
+
     pub fn apply(&mut self, edit: Edit) -> Result<Change, String> {
         match edit {
             Edit::Add { kind, position } => {
                 if self.modules.len() >= MAX_MODULES { return Err(FULL.into()); }
-                if kind.native() == Some(Native::Output) && self.modules.iter().any(|m| m.def.native() == Some(Native::Output)) {
-                    return Err(ONE_OUTPUT.into());
+                if kind.native() == Some(Native::Output) && self.outputs().len() >= MAX_OUTPUTS {
+                    return Err(TOO_MANY_OUTPUTS.into());
                 }
                 let id = ModuleId(self.next_id);
                 self.next_id += 1;
@@ -631,13 +640,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn one_output_module() {
+    fn at_most_four_outputs_and_the_lowest_id_is_main() {
         let mut output = (*lfo()).clone();
         output.body = Body::Native(Native::Output);
         let output = Arc::new(output);
         let mut patch = Patch::default();
+        add(&mut patch, &lfo());
+        let ids: Vec<ModuleId> = (0..MAX_OUTPUTS).map(|_| add(&mut patch, &output)).collect();
+        assert_eq!(patch.apply(Edit::Add { kind: output.clone(), position: None }).unwrap_err(), TOO_MANY_OUTPUTS);
+        patch.apply(Edit::Remove(ids[0])).unwrap();
+        assert_eq!(patch.outputs(), ids[1..]);
         add(&mut patch, &output);
-        assert_eq!(patch.apply(Edit::Add { kind: output, position: None }).unwrap_err(), ONE_OUTPUT);
+        assert_eq!(patch.outputs()[0], ids[1]);
     }
 
     fn program(id: &str, family: &str, input: Option<&str>, extra: &str) -> Arc<ModuleDef> {

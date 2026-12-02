@@ -1,13 +1,34 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The output window: the main image on black, fitted to the window. `f` or
-//! a double click toggles fullscreen; Escape leaves it.
+//! Output windows: an Output module's image on black, fitted to the window. `f`
+//! or a double click toggles fullscreen; Escape leaves it.
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
-use gpui_kit::{div, img, prelude::*, rgb, Context, FocusHandle, MouseButton, MouseDownEvent, ObjectFit, RenderImage, Window};
+use gpui_kit::{
+    div, img, prelude::*, rgb, App, Context, FocusHandle, MouseButton, MouseDownEvent, ObjectFit, PlatformDisplay, RenderImage,
+    SharedString, Window,
+};
 
 use super::{LeaveFullscreen, ToggleFullscreen};
+
+/// A connected display: its key for the Output `display` setting, its label, and the display.
+pub(super) struct Display {
+    pub key: String,
+    pub label: SharedString,
+    pub display: Rc<dyn PlatformDisplay>,
+}
+
+/// The connected displays. A key is the display's uuid, or its number where the platform has none
+/// (X11 shows all monitors as one display).
+pub(super) fn displays(cx: &App) -> Vec<Display> {
+    cx.displays().into_iter().enumerate().map(|(k, display)| {
+        let key = display.uuid().ok().filter(|uuid| !uuid.is_nil()).map_or_else(|| (k + 1).to_string(), |uuid| uuid.to_string());
+        let size = display.bounds().size;
+        let label = format!("Display {} ({}×{})", k + 1, f32::from(size.width), f32::from(size.height)).into();
+        Display { key, label, display }
+    }).collect()
+}
 
 pub(super) struct OutputWindow {
     image: Option<Arc<RenderImage>>,

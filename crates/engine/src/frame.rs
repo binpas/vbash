@@ -12,7 +12,7 @@ use std::{
 use vbash_core::{
     def::{Family, HistorySource, ModuleDef, Native, PortKind, MAX_VERTICES},
     graph,
-    patch::{ModuleId, Patch},
+    patch::{ModuleId, Patch, PATCH},
 };
 
 use crate::{
@@ -292,7 +292,10 @@ pub struct Renderer {
     /// 1×1 swatches of control outputs, for previews.
     swatches: HashMap<PortKey, OutputTex>,
     audio: Option<AudioSource>,
+    /// The main output: the lowest-id Output module, black without one. The preview and recordings show it.
     main: OutputTex,
+    /// The other Output modules' images.
+    outputs: Vec<(ModuleId, OutputTex)>,
     atlas: OutputTex,
     main_preview: OutputTex,
     readback: [ReadbackSet; 2],
@@ -326,7 +329,7 @@ impl Renderer {
         let readback = [ReadbackSet::new(&gpu.device), ReadbackSet::new(&gpu.device)];
         let now = Instant::now();
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
-            prev: HashMap::new(), swatches: HashMap::new(), audio: None, main, atlas, main_preview, readback,
+            prev: HashMap::new(), swatches: HashMap::new(), audio: None, main, outputs: Vec::new(), atlas, main_preview, readback,
             full_readback: false, recorder: None, recorded_sound: Vec::new(), midi: Vec::new(), osc: Vec::new(),
             events: Arc::default(), frame: 0, start: now,
             audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, feed: AudioFeed::default(),
@@ -436,6 +439,7 @@ impl Renderer {
                 clear(&mut encoder, &prev.view, 0.0);
             }
             self.main = main_texture(&self.gpu.device, size);
+            self.outputs.clear();
             self.gpu.queue.submit([encoder.finish()]);
         }
         if let Some(recorder) = self.recorder.take() {
@@ -619,19 +623,22 @@ impl Renderer {
                 encoder.copy_texture_to_texture(src.texture.as_image_copy(), prev.texture.as_image_copy(), prev.texture.size());
             }
         }
-        self.draw_main(&mut encoder);
+        self.draw_outputs(&mut encoder);
         let previews = self.frame % 2 == 0;
         let tiles = if previews { self.draw_previews(&mut encoder) } else { Vec::new() };
         let set = (self.frame % 2) as usize;
-        let full = self.full_readback || self.recorder.is_some();
-        let copied = !self.readback[set].busy() && (previews || full);
+        let recording = self.recorder.is_some();
+        let copied = !self.readback[set].busy() && (previews || recording || self.full_readback);
         if copied {
+            // The main output goes first; recording reads only it back.
+            let main = (self.full_readback || recording).then(|| (self.patch.outputs().first().copied().unwrap_or(PATCH), &self.main.texture, size));
+            let others = self.outputs.iter().filter(|_| self.full_readback).map(|(id, tex)| (*id, &tex.texture, size));
             let request = Request {
                 frame: self.frame,
                 rendered: now,
                 atlas: previews.then_some((&self.atlas.texture, tiles)),
                 preview: previews.then_some(&self.main_preview.texture),
-                main: full.then_some((&self.main.texture, size)),
+                outputs: main.into_iter().chain(others).collect(),
             };
             self.readback[set].copy(&self.gpu.device, &mut encoder, request);
         }
@@ -747,13 +754,26 @@ impl Renderer {
         }
     }
 
-    fn draw_main(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let output = self.patch.modules.iter().find(|m| m.def.native() == Some(Native::Output));
-        let (mode, constant, view) = output.map_or((0.0, 0.0, None), |m| self.jack((m.id, 0), 0.0));
-        let grade = output.map_or([1.0, 0.0, 1.0], |m| [0, 1, 2].map(|p| self.modulated(m.id, &m.def, &m.values, p)));
-        match view {
-            Some((view, _)) if mode == 1.0 => self.gpu.blitter.blit_graded(encoder, &view, self.size(), self.main.target(), grade),
-            _ => clear(encoder, &self.main.view, if mode == 2.0 { constant * grade[0] } else { 0.0 }),
+    /// Grades each Output module's input into its image, and the main one into the preview.
+    fn draw_outputs(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let ids = self.patch.outputs();
+        let size = self.size();
+        let draws: Vec<_> = ids.iter().filter_map(|&id| {
+            let m = self.patch.module(id)?;
+            let (mode, constant, view) = self.jack((id, 0), 0.0);
+            Some((id, mode, constant, view, [0, 1, 2].map(|p| self.modulated(id, &m.def, &m.values, p))))
+        }).collect();
+        self.outputs.retain(|(id, _)| ids[1..].contains(id));
+        for &id in ids.iter().skip(1) {
+            if !self.outputs.iter().any(|(o, _)| *o == id) { self.outputs.push((id, main_texture(&self.gpu.device, size))); }
+        }
+        if draws.is_empty() { clear(encoder, &self.main.view, 0.0); }
+        for (k, (id, mode, constant, view, grade)) in draws.into_iter().enumerate() {
+            let target = if k == 0 { &self.main } else { &self.outputs.iter().find(|(o, _)| *o == id).expect("added above").1 };
+            match view {
+                Some((view, _)) if mode == 1.0 => self.gpu.blitter.blit_graded(encoder, &view, size, target.target(), grade),
+                _ => clear(encoder, &target.view, if mode == 2.0 { constant * grade[0] } else { 0.0 }),
+            }
         }
         self.gpu.blitter.blit(encoder, &self.main.view, self.main.size, self.main_preview.target(), None, Fit::Contain);
     }
@@ -791,7 +811,8 @@ impl Renderer {
         order.sort_by_key(|&s| self.readback[s].copied_frame().unwrap_or(u64::MAX));
         for set in order {
             let Some(images) = self.readback[set].collect() else { continue };
-            if let (Some(recorder), Some(main)) = (&mut self.recorder, &images.main) {
+            // The main output comes first; it is the one recorded.
+            if let (Some(recorder), Some((_, main))) = (&mut self.recorder, images.outputs.first()) {
                 if [main.width(), main.height()] == [recorder.format.width, recorder.format.height] {
                     recorder.push_video(main.as_raw(), images.rendered);
                 }
@@ -803,7 +824,7 @@ impl Renderer {
             }
             let events = self.events.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
             let bundle = FrameBundle {
-                main: images.main,
+                outputs: images.outputs,
                 main_preview: images.main_preview,
                 previews: images.previews,
                 stats: Stats { fps: self.frame_times.len() as f32, frame_ms: self.frame_ms, frame: images.frame },

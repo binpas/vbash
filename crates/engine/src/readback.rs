@@ -3,7 +3,9 @@
 //! GPU-to-CPU copies of BGRA textures through mappable staging buffers.
 //! Two sets alternate, so a frame's copies map while the next frame renders.
 
-use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc};
+use std::{collections::HashMap, sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc}};
+
+use vbash_core::patch::ModuleId;
 
 use crate::PortKey;
 
@@ -77,7 +79,8 @@ pub struct Copied {
     pub keys: Vec<PortKey>,
     atlas_rows: u32,
     preview: bool,
-    main: bool,
+    /// The full-resolution outputs, main first.
+    outputs: Vec<ModuleId>,
     ticket: Arc<Ticket>,
 }
 
@@ -88,7 +91,8 @@ pub struct Images {
     pub rendered: std::time::Instant,
     pub previews: Vec<(PortKey, image::RgbaImage)>,
     pub main_preview: Option<image::RgbaImage>,
-    pub main: Option<image::RgbaImage>,
+    /// Full-resolution images by Output module, main first.
+    pub outputs: Vec<(ModuleId, image::RgbaImage)>,
 }
 
 /// The preview atlas layout.
@@ -105,7 +109,7 @@ pub fn tile_rect(index: usize) -> [u32; 4] {
 pub struct ReadbackSet {
     atlas: Readback,
     preview: Readback,
-    main: Option<Readback>,
+    outputs: HashMap<ModuleId, Readback>,
     copied: Option<Copied>,
 }
 
@@ -116,13 +120,13 @@ pub struct Request<'a> {
     /// The atlas and its tile keys, on preview frames.
     pub atlas: Option<(&'a wgpu::Texture, Vec<PortKey>)>,
     pub preview: Option<&'a wgpu::Texture>,
-    /// The full-resolution main image and its size.
-    pub main: Option<(&'a wgpu::Texture, [u32; 2])>,
+    /// Full-resolution output textures and their size, main first.
+    pub outputs: Vec<(ModuleId, &'a wgpu::Texture, [u32; 2])>,
 }
 
 impl ReadbackSet {
     pub fn new(device: &wgpu::Device) -> Self {
-        Self { atlas: Readback::new(device, ATLAS), preview: Readback::new(device, MAIN_PREVIEW), main: None, copied: None }
+        Self { atlas: Readback::new(device, ATLAS), preview: Readback::new(device, MAIN_PREVIEW), outputs: HashMap::new(), copied: None }
     }
 
     pub fn busy(&self) -> bool { self.copied.is_some() }
@@ -138,12 +142,15 @@ impl ReadbackSet {
             keys = tiles;
         }
         if let Some(texture) = request.preview { self.preview.copy(encoder, texture, MAIN_PREVIEW[1]); }
-        if let Some((texture, size)) = request.main {
-            if self.main.as_ref().is_none_or(|m| m.size != size) { self.main = Some(Readback::new(device, size)); }
-            if let Some(main) = &self.main { main.copy(encoder, texture, size[1]); }
+        // Buffers of outputs no longer read back go, so closing the windows frees them.
+        self.outputs.retain(|id, _| request.outputs.iter().any(|(o, _, _)| o == id));
+        for &(id, texture, size) in &request.outputs {
+            let buffer = self.outputs.entry(id).or_insert_with(|| Readback::new(device, size));
+            if buffer.size != size { *buffer = Readback::new(device, size); }
+            buffer.copy(encoder, texture, size[1]);
         }
         self.copied = Some(Copied { frame: request.frame, rendered: request.rendered, keys, atlas_rows, preview: request.preview.is_some(),
-            main: request.main.is_some(), ticket: Arc::default() });
+            outputs: request.outputs.iter().map(|(id, _, _)| *id).collect(), ticket: Arc::default() });
     }
 
     /// Starts mapping what [`ReadbackSet::copy`] recorded.
@@ -151,7 +158,7 @@ impl ReadbackSet {
         let Some(copied) = &self.copied else { return };
         if copied.atlas_rows > 0 { self.atlas.map(&copied.ticket); }
         if copied.preview { self.preview.map(&copied.ticket); }
-        if copied.main && let Some(main) = &self.main { main.map(&copied.ticket); }
+        for id in &copied.outputs { if let Some(buffer) = self.outputs.get(id) { buffer.map(&copied.ticket); } }
     }
 
     pub fn copied_frame(&self) -> Option<u64> { self.copied.as_ref().map(|c| c.frame) }
@@ -164,7 +171,10 @@ impl ReadbackSet {
         let failed = copied.ticket.failed.load(Ordering::Acquire);
         let atlas = (copied.atlas_rows > 0).then(|| self.atlas.read(copied.atlas_rows)).flatten();
         let main_preview = copied.preview.then(|| self.preview.read(MAIN_PREVIEW[1])).flatten();
-        let main = if copied.main { self.main.as_ref().and_then(|m| m.read(m.size[1])) } else { None };
+        let outputs = copied.outputs.iter().filter_map(|id| {
+            let buffer = self.outputs.get(id)?;
+            Some((*id, buffer.read(buffer.size[1])?))
+        }).collect();
         if failed { return None; }
         let previews = match atlas {
             Some(atlas) => copied.keys.iter().enumerate().map(|(k, key)| {
@@ -173,6 +183,6 @@ impl ReadbackSet {
             }).collect(),
             None => Vec::new(),
         };
-        Some(Images { frame: copied.frame, rendered: copied.rendered, previews, main_preview, main })
+        Some(Images { frame: copied.frame, rendered: copied.rendered, previews, main_preview, outputs })
     }
 }

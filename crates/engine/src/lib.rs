@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! The vbash video engine: renders a patch on its own wgpu device and thread,
-//! and sends back preview images, the main image, and events.
+//! and sends back preview images, the output images, and events.
 
 mod blur;
 mod frame;
@@ -42,7 +42,7 @@ pub enum EngineMsg {
     Load(Arc<Patch>),
     SetParam { module: ModuleId, slot: u16, value: f32 },
     SetFormat(Format),
-    /// Read the full-resolution main image back every frame.
+    /// Read every Output module's full-resolution image back every frame.
     FullReadback(bool),
     /// The audio input: a device name, empty for the default input, or "System output".
     SetAudioDevice(String),
@@ -59,8 +59,9 @@ pub enum EngineMsg {
 pub type PortKey = (ModuleId, u8);
 
 pub struct FrameBundle {
-    /// BGRA bytes at the engine resolution, while full readback or a recording is on.
-    pub main: Option<image::RgbaImage>,
+    /// BGRA bytes at the engine resolution by Output module, main first, while full readback is on;
+    /// only the main one while recording. The main output is [`vbash_core::patch::PATCH`] without an Output module.
+    pub outputs: Vec<(ModuleId, image::RgbaImage)>,
     /// BGRA bytes, 480×270.
     pub main_preview: Option<image::RgbaImage>,
     /// BGRA bytes, 160×90 each.
@@ -139,14 +140,14 @@ impl Engine {
             // A cold plugin registry takes seconds to scan (much longer on Windows), so it happens here,
             // not before the window opens. Media modules and recording need it; the rest runs without.
             if let Err(error) = gstreamer::init() {
-                let _ = fatal.send_blocking(FrameBundle { main: None, main_preview: None, previews: Vec::new(),
+                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(),
                     stats: Stats::default(), events: vec![EngineEvent::Fatal(format!("GStreamer: {error}"))] });
             }
             let run = std::panic::AssertUnwindSafe(move || frame::Renderer::new(gpu::Gpu::new(device, queue), format).run(rx, frames_tx));
             if let Err(panic) = std::panic::catch_unwind(run) {
                 let reason = panic.downcast_ref::<&str>().map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-                let _ = fatal.send_blocking(FrameBundle { main: None, main_preview: None, previews: Vec::new(),
+                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(),
                     stats: Stats::default(), events: vec![EngineEvent::Fatal(format!("The engine stopped: {reason}"))] });
             }
         }).map_err(|e| e.to_string())?;

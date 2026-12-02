@@ -128,3 +128,19 @@ fn scene_buttons_store_and_recall(cx: &mut TestAppContext) {
     act(cx, handle, |window, cx| window.click("scene-3", cx));
     assert_eq!(read(cx, &main, |s| s.patch.modules[0].values[0]), stored);
 }
+
+#[gpui_kit::test]
+fn output_opens_a_window_per_output_module(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let output = read(cx, &main, |s| s.registry.get("output").unwrap());
+    for _ in 0..2 { send(cx, handle, &main, Command::Edit(Edit::Add { kind: output.clone(), position: None })); }
+    act(cx, handle, |window, cx| window.click("output-toggle", cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 3);
+    send(cx, handle, &main, Command::Edit(Edit::Remove(ModuleId(1))));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    act(cx, handle, |window, cx| window.click("output-toggle", cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+}

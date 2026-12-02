@@ -37,19 +37,29 @@ fn connect(patch: &mut Patch, from: (ModuleId, &str), to: (ModuleId, &str)) {
 
 fn load(engine: &Engine, patch: &Patch) { engine.send(EngineMsg::Load(Arc::new(patch.clone()))); }
 
-/// The next bundle with a main image.
+/// The next bundle with output images.
 fn next(engine: &Engine) -> FrameBundle {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        assert!(Instant::now() < deadline, "no main image within 5 s");
+        assert!(Instant::now() < deadline, "no output image within 5 s");
         let bundle = engine.frames().recv_blocking().expect("engine running");
-        if bundle.main.is_some() { return bundle; }
+        if !bundle.outputs.is_empty() { return bundle; }
     }
 }
 
-/// The BGRA bytes of one pixel.
+/// The BGRA bytes of one pixel of the main output.
 fn pixel(bundle: &FrameBundle, x: u32, y: u32) -> [u8; 4] {
-    bundle.main.as_ref().unwrap().get_pixel(x, y).0
+    bundle.outputs[0].1.get_pixel(x, y).0
+}
+
+/// A bundle rendered `frames` frames after the newest one: messages sent before the call have arrived by then.
+fn later(engine: &Engine, frames: u64) -> FrameBundle {
+    while engine.frames().try_recv().is_ok() {}
+    let start = next(engine).stats.frame;
+    loop {
+        let bundle = next(engine);
+        if bundle.stats.frame >= start + frames { return bundle; }
+    }
 }
 
 /// Skips the frames rendered before the patch arrived.
@@ -73,6 +83,27 @@ fn ramps_h_is_a_horizontal_ramp() {
         let blue = f32::from(pixel(&bundle, x, 18)[0]);
         assert!((blue - expected).abs() <= 2.0, "x {x}: {blue} vs {expected}");
     }
+}
+
+#[test]
+fn each_output_shows_its_own_input() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let ramps = add(&mut patch, &registry, "ramps");
+    let main = add(&mut patch, &registry, "output");
+    let second = add(&mut patch, &registry, "output");
+    connect(&mut patch, (ramps, "h"), (main, "in"));
+    connect(&mut patch, (ramps, "v"), (second, "in"));
+    load(&engine, &patch);
+    let bundle = settled(&engine);
+    let ids: Vec<ModuleId> = bundle.outputs.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [main, second]);
+    let image = &bundle.outputs[1].1;
+    // The main output ramps left to right, the second one top to bottom.
+    assert!(pixel(&bundle, W - 1, 0)[0] > 200 && pixel(&bundle, 0, H - 1)[0] < 50);
+    assert!(image.get_pixel(W - 1, 0)[0].abs_diff(image.get_pixel(0, 0)[0]) <= 2);
+    assert!(image.get_pixel(0, 0)[0].abs_diff(image.get_pixel(0, H - 1)[0]) > 200);
 }
 
 #[test]
@@ -366,8 +397,7 @@ fn trigger_programs_count_rising_edges_from_a_midi_gate() {
     // Gate 0, 1, 0, 1: two rising edges.
     for message in [[0x90, 60, 100], [0x80, 60, 0], [0x90, 62, 90]] {
         engine.send(EngineMsg::Midi(MidiEvent::parse(&message).unwrap()));
-        next(&engine);
-        next(&engine);
+        later(&engine, 4);
     }
-    assert_eq!(pixel(&settled(&engine), 32, 18)[0], 2);
+    assert_eq!(pixel(&later(&engine, 4), 32, 18)[0], 2);
 }

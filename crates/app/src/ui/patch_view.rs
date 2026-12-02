@@ -25,6 +25,7 @@ use vbash_core::{
 use super::{
     controls::{button, dim, heading, sender, Choice, Knob, KnobLearn, Owner, TextField},
     images::PreviewImages,
+    output_window::displays,
     palette,
 };
 use crate::session::{Command, Session};
@@ -292,8 +293,10 @@ impl PatchView {
                 .selected(session.cc_learn == Some(id)).tooltip("Move a control: its CC and channel set this module's")
                 .on_click(sender(cx, move || Command::LearnCc(id)))
         });
+        // The main Output shows the graded main image; the others show what feeds them.
         let image = if def.native() == Some(Native::Output) {
-            images.main_preview()
+            if session.patch.outputs().first() == Some(&id) { images.main_preview() }
+            else { session.patch.source((id, 0)).and_then(|source| images.get(source)) }
         } else {
             let output = self.pointed_output.get().filter(|(m, _)| *m == id).map_or(0, |(_, k)| k);
             (!def.outputs.is_empty()).then(|| images.get((id, output))).flatten()
@@ -401,6 +404,20 @@ impl PatchView {
                         .into_any_element(),
                     None => div().into_any_element(),
                 },
+                SettingKind::Display => {
+                    let displays = displays(cx);
+                    let label = match displays.iter().find(|d| d.key == current) {
+                        Some(display) => display.label.clone(),
+                        None if current.is_empty() => "Window".into(),
+                        None => "Window (display missing)".into(),
+                    };
+                    let options = std::iter::once(SharedString::from("Window")).chain(displays.iter().map(|d| d.label.clone())).collect();
+                    let keys: Vec<String> = displays.into_iter().map(|d| d.key).collect();
+                    Choice::new(format!("setting-{}-{key}", id.0), label, options).render(open, cx, move |this: &mut V, k, window, cx| {
+                        let value = k.checked_sub(1).map_or(String::new(), |k| keys[k].clone());
+                        this.send(Command::Edit(Edit::SetSetting { module: id, key: key.clone(), value }), window, cx);
+                    })
+                }
             }
         }).collect::<Vec<_>>();
         (!rows.is_empty()).then(|| div().flex().flex_col().gap_1().children(rows).into_any_element())

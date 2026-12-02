@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "ramps", "params": { "zoom": 1.2 }, "settings": {} },
+    { "id": 2, "kind": "oscillator", "params": { "freq": 6.0, "speed": 0.3 }, "settings": {} },
+    { "id": 3, "kind": "colorize", "params": { "spread": 1.2, "hue": 0.1 }, "settings": {} },
+    { "id": 4, "kind": "feedback", "params": { "amount": 0.92, "zoom": 1.02, "rotate": -0.01, "rotate.amount": 0.2 }, "settings": {} },
+    { "id": 5, "kind": "output", "params": {}, "settings": {} },
+    { "id": 6, "kind": "lfo", "params": { "rate": 0.2 }, "settings": {} },
+    { "id": 7, "kind": "output", "params": { "hue": 0.3, "saturation": 1.5 }, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "h" }, "to": { "module": 2, "port": "phase" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "in" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "in" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "in" } },
+    { "from": { "module": 6, "port": "out" }, "to": { "module": 4, "port": "rotate" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 7, "port": "in" } }
+  ],
+  "midi": [],
+  "scenes": [
+    { "slot": 1, "values": { "2": { "freq": 6.0 }, "3": { "hue": 0.1 }, "4": { "amount": 0.92 } } },
+    { "slot": 2, "values": { "2": { "freq": 14.0 }, "3": { "hue": 0.6 }, "4": { "amount": 0.7 } } }
+  ],
+  "morph_seconds": 2.0
+}

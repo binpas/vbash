@@ -37,7 +37,7 @@ fn movie_plays() {
         for event in &bundle.events {
             if let EngineEvent::ModuleError { message, .. } = event { panic!("{message}"); }
         }
-        if bundle.main.is_some_and(|main| main.pixels().any(|p| p.0[..3] != [0, 0, 0])) { break; }
+        if bundle.outputs.first().is_some_and(|(_, main)| main.pixels().any(|p| p.0[..3] != [0, 0, 0])) { break; }
     }
 }
 

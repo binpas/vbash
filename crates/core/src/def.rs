@@ -71,6 +71,8 @@ pub enum SettingKind {
     Text,
     /// Several lines of text.
     Lines,
+    /// Where an Output shows: a display's key (see the app), or empty for a window.
+    Display,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

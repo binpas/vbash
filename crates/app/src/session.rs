@@ -12,7 +12,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use vbash_core::{
-    def::{Family, PortKind},
+    def::{Family, PortKind, SettingKind},
     patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch, MAX_MORPH, MORPH_SLOT, PATCH, SCENES},
 };
 use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MidiEvent, OscMessage};
@@ -62,6 +62,10 @@ struct Settings {
     last_patch: Option<PathBuf>,
     audio_device: Option<String>,
     osc_port: Option<u16>,
+    /// The folder the last patch was opened from or saved to.
+    patch_dir: Option<PathBuf>,
+    /// The folder of the last file a module setting picked (movies, models).
+    file_dir: Option<PathBuf>,
 }
 
 pub const NO_GPU: &str = "No GPU adapter found";
@@ -115,6 +119,10 @@ pub struct Session {
     /// The next scene button stores the current values.
     pub scene_store: bool,
     morph: Option<Morph>,
+    /// Where the Open and Save As dialogs start: the last patch's folder.
+    pub patch_dir: Option<PathBuf>,
+    /// Where module file dialogs start: the last picked file's folder.
+    pub file_dir: Option<PathBuf>,
 }
 
 /// A scene recall in progress: each knob goes from `from` to `to` over `seconds`.
@@ -137,12 +145,13 @@ impl Session {
         let audio_device = settings.audio_device.unwrap_or_else(|| vbash_engine::natives::audio::SYSTEM_OUTPUT.to_owned());
         let osc_port = settings.osc_port.unwrap_or(DEFAULT_OSC_PORT);
         let status = if engine.is_none() { NO_GPU.to_owned() } else { String::new() };
+        let patch_dir = settings.patch_dir.or_else(|| settings.last_patch.as_deref().and_then(Path::parent).map(Path::to_path_buf));
         let mut session = Session { patch: Patch::default(), registry: Registry::load(&modules_dir), engine, path: None,
             modified: false, format, audio_device, osc_port, learning: false, learn: None, learn_last: None,
             encoder_positions: HashMap::new(),
             recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path,
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
-            cc_learn: None, scene: None, scene_store: false, morph: None };
+            cc_learn: None, scene: None, scene_store: false, morph: None, patch_dir, file_dir: settings.file_dir };
         session.send(EngineMsg::SetFormat(format));
         session.send(EngineMsg::SetAudioDevice(session.audio_device.clone()));
         if let Some(path) = settings.last_patch.filter(|p| p.exists()) {
@@ -160,7 +169,14 @@ impl Session {
 
     pub fn apply(&mut self, cmd: Command) -> Result<(), String> {
         match cmd {
-            Command::Edit(edit) => self.edit(edit)?,
+            Command::Edit(edit) => {
+                let file_dir = self.file_setting_dir(&edit);
+                self.edit(edit)?;
+                if let Some(dir) = file_dir {
+                    self.file_dir = Some(dir);
+                    self.save_settings();
+                }
+            }
             Command::New => {
                 self.patch = Patch::default();
                 self.path = None;
@@ -184,6 +200,7 @@ impl Session {
                 let path = if path.extension().is_some_and(|e| e == "vbash") { path } else { path.with_extension("vbash") };
                 self.write(&path)?;
                 self.path = Some(path);
+                self.patch_dir = self.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
                 self.save_settings();
             }
             Command::SetFormat(format) => {
@@ -446,6 +463,7 @@ impl Session {
         let patch = Patch::from_json(&text, |kind| self.registry.get(kind))?;
         self.patch = patch;
         self.path = Some(path.to_owned());
+        self.patch_dir = path.parent().map(Path::to_path_buf);
         self.modified = false;
         self.module_errors.clear();
         self.learn = None;
@@ -461,10 +479,19 @@ impl Session {
         Ok(())
     }
 
+    /// The folder of a file a module setting is about to take, to open the next file dialog there.
+    fn file_setting_dir(&self, edit: &Edit) -> Option<PathBuf> {
+        let Edit::SetSetting { module, key, value } = edit else { return None };
+        let setting = self.patch.module(*module)?.def.settings.iter().find(|s| s.key == *key)?;
+        if !matches!(setting.kind, SettingKind::File { .. }) { return None; }
+        Path::new(value).parent().filter(|dir| !dir.as_os_str().is_empty()).map(Path::to_path_buf)
+    }
+
     fn save_settings(&self) {
         let Some(path) = &self.settings_path else { return };
         let settings = Settings { width: Some(self.format.width), height: Some(self.format.height), fps: Some(self.format.fps),
-            last_patch: self.path.clone(), audio_device: Some(self.audio_device.clone()), osc_port: Some(self.osc_port) };
+            last_patch: self.path.clone(), audio_device: Some(self.audio_device.clone()), osc_port: Some(self.osc_port),
+            patch_dir: self.patch_dir.clone(), file_dir: self.file_dir.clone() };
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
         if let Ok(text) = serde_json::to_string_pretty(&settings) { let _ = std::fs::write(path, text); }
     }
@@ -678,5 +705,21 @@ mod tests {
             loaded += 1;
         }
         assert_eq!(loaded, 13);
+    }
+
+    #[test]
+    fn file_dialogs_remember_their_folders_across_launches() {
+        let dir = std::env::temp_dir().join(format!("vbash-dirs-{}", std::process::id()));
+        let patches = dir.join("patches");
+        std::fs::create_dir_all(&patches).unwrap();
+        let (settings, modules) = (dir.join("settings.json"), std::env::temp_dir().join("vbash-no-user-modules"));
+        let mut s = Session::new(Some(settings.clone()), modules.clone(), None);
+        let movie = s.registry.get("movie").unwrap();
+        s.apply(Command::Edit(Edit::Add { kind: movie, position: None })).unwrap();
+        s.apply(Command::Edit(Edit::SetSetting { module: ModuleId(1), key: "path".into(), value: "/clips/night/a.mp4".into() })).unwrap();
+        s.apply(Command::SaveAs(patches.join("set"))).unwrap();
+        let next = Session::new(Some(settings), modules, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((next.patch_dir.as_deref(), next.file_dir.as_deref()), (Some(patches.as_path()), Some(Path::new("/clips/night"))));
     }
 }

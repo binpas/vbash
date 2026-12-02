@@ -9,7 +9,7 @@ use gpui_kit::{
     div, img, point, prelude::*, px, rgb, size, AnyElement, AnyWindowHandle, App, Bounds, Context, FocusHandle, ObjectFit, SharedString,
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
-use gpui_kit::component::{button::ButtonVariants, ActiveTheme, Selectable};
+use gpui_kit::component::{button::ButtonVariants, tooltip::Tooltip, ActiveTheme, Selectable};
 use vbash_core::{def::{Family, ModuleDef}, patch::{Edit, ModuleId, MAX_MORPH, MORPH_SLOT, PATCH, SCENES}};
 use vbash_engine::{FrameBundle, Format, OscMessage, Stats, MAIN_PREVIEW};
 
@@ -17,7 +17,7 @@ use super::{
     controls::{button, dim, sender, Choice, ChoiceOwner, Knob, KnobLearn, Owner},
     images::{convert, PreviewImages},
     output_window::{displays, OutputWindow},
-    patch_view::{binding_label, family_info, module_info, Devices, ModuleLibrary, PatchView},
+    patch_view::{binding_label, family_info, jack_legend, module_info, Devices, ModuleLibrary, PatchView},
     CancelLearn, APP_ID,
 };
 use crate::{midi::Midi, osc::OscListener, session::{Command, Session}, watch::watch};
@@ -26,6 +26,11 @@ const RESOLUTIONS: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (3840, 2160)];
 const RATES: [u32; 2] = [30, 60];
 /// The OSC input ports to pick from; 0 is off.
 const OSC_PORTS: [u16; 6] = [0, 7000, 8000, 9000, 9001, 10000];
+
+/// What the scene strip does, for its tooltip.
+const SCENES_HELP: &str = "Scenes save every knob in the patch. Click Store, then a number, to save; click a number to recall it. \
+    Recalling glides the knobs there over the Morph time (choices switch halfway). Scenes are saved with the patch, and \
+    MIDI Learn or OSC can bind the scene buttons and Morph.";
 
 pub(super) struct VbashWindow {
     pub(super) session: Session,
@@ -79,6 +84,7 @@ impl Owner for VbashWindow {
     {
         if mem::replace(&mut self.choosing, true) { return; }
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title(title);
+        if let Some(dir) = &self.session.file_dir { dialog = dialog.set_directory(dir); }
         if !extensions.is_empty() { dialog = dialog.add_filter("Supported files", &extensions); }
         cx.spawn_in(window, async move |this, cx| {
             let file = dialog.pick_file().await.map(|f| f.path().to_string_lossy().into_owned());
@@ -276,7 +282,8 @@ impl VbashWindow {
 
     fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if mem::replace(&mut self.choosing, true) { return; }
-        let dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open patch").add_filter("vbash patch", &["vbash"]);
+        let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open patch").add_filter("vbash patch", &["vbash"]);
+        if let Some(dir) = &self.session.patch_dir { dialog = dialog.set_directory(dir); }
         cx.spawn_in(window, async move |this, cx| {
             let file = dialog.pick_file().await.map(|f| f.path().to_path_buf());
             let _ = this.update_in(cx, |this, window, cx| {
@@ -289,8 +296,9 @@ impl VbashWindow {
     fn save_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if mem::replace(&mut self.choosing, true) { return; }
         let name = self.session.path.as_deref().and_then(|p| p.file_name()).map_or("Untitled.vbash".into(), |n| n.to_string_lossy().into_owned());
-        let dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Save patch").add_filter("vbash patch", &["vbash"])
+        let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Save patch").add_filter("vbash patch", &["vbash"])
             .set_file_name(name);
+        if let Some(dir) = &self.session.patch_dir { dialog = dialog.set_directory(dir); }
         cx.spawn_in(window, async move |this, cx| {
             let file: Option<PathBuf> = dialog.save_file().await.map(|f| f.path().to_path_buf());
             let _ = this.update_in(cx, |this, window, cx| {
@@ -399,14 +407,22 @@ impl VbashWindow {
             let slot = k as u16;
             let selected = if learning { session.learn == Some((PATCH, slot)) } else { session.scene == Some(k) };
             let mut b = button(format!("scene-{}", k + 1), format!("{}", k + 1)).selected(selected);
-            if session.patch.scenes[k].is_none() { b = b.ghost(); }
-            if let Some(label) = binding_label(&session.patch, PATCH, slot) { b = b.tooltip(label); }
-            b.on_click(sender(cx, move || if learning { Command::LearnTarget(PATCH, slot) } else { Command::Scene(k) }))
+            let stored = session.patch.scenes[k].is_some();
+            if !stored { b = b.ghost(); }
+            let mut tip = match (session.scene_store, stored) {
+                (true, _) => format!("Save every knob as scene {}", k + 1),
+                (false, true) => format!("Recall scene {}", k + 1),
+                (false, false) => format!("Scene {} is empty: click Store, then this button", k + 1),
+            };
+            if let Some(label) = binding_label(&session.patch, PATCH, slot) { tip = format!("{tip} ({label})"); }
+            b.tooltip(tip).on_click(sender(cx, move || if learning { Command::LearnTarget(PATCH, slot) } else { Command::Scene(k) }))
         }).collect::<Vec<_>>();
-        let store = button("scene-store", "Store").selected(session.scene_store).on_click(sender(cx, || Command::ToggleSceneStore));
+        let store = button("scene-store", "Store").selected(session.scene_store)
+            .tooltip("Click, then a scene number, to save every knob into it").on_click(sender(cx, || Command::ToggleSceneStore));
         let learn = KnobLearn { pick: learning.then_some(Command::LearnTarget(PATCH, MORPH_SLOT)),
             target: session.learn == Some((PATCH, MORPH_SLOT)), binding: binding_label(&session.patch, PATCH, MORPH_SLOT) };
-        let label = dim("Scenes", cx).into_any_element();
+        let label = div().id("scenes-help").child(dim("Scenes (?)", cx))
+            .tooltip(|window, cx| Tooltip::new(SCENES_HELP).build(window, cx)).into_any_element();
         let morph = self.morph_knob.render("scene-morph", "Morph", f64::from(session.patch.morph_seconds), learn, window, cx)
             .into_any_element();
         div().flex().items_center().gap_1().child(label).children(buttons).child(store).child(morph).into_any_element()
@@ -442,6 +458,7 @@ impl Render for VbashWindow {
                     .child(div().id("main-preview").w(px(MAIN_PREVIEW[0] as f32)).h(px(MAIN_PREVIEW[1] as f32)).bg(rgb(0x000000))
                         .children(main.map(|image| img(image).size_full().object_fit(ObjectFit::Contain))))
                     .child(dim(if self.session.engine.is_some() { "Main output" } else { "No engine" }, cx))
-                    .child(info)))
+                    .child(info)
+                    .child(jack_legend(cx))))
     }
 }

@@ -40,6 +40,7 @@ const MIN_FACE: f32 = 176.0;
 const PREVIEW: [f32; 2] = [160.0, 90.0];
 const RGB_CABLES: [u32; 3] = [0xff4fd8, 0x39d98a, 0x1ec8ff];
 const RGB_JACK: u32 = 0x1ec8ff;
+const MONO: u32 = 0xb38cff;
 const CONTROL: u32 = 0xffd23f;
 
 fn columns(def: &ModuleDef) -> usize { def.params.len().clamp(2, 4) }
@@ -108,8 +109,20 @@ fn led(color: Hsla) -> Div {
     div().size(px(9.)).flex_none().rounded_full().bg(color).border_1().border_color(color.opacity(0.5))
 }
 
-fn kind_color(kind: PortKind, theme: &Theme) -> Hsla {
-    match kind { PortKind::Mono => theme.foreground, PortKind::Rgb => rgb(RGB_JACK).into(), PortKind::Control => rgb(CONTROL).into() }
+fn kind_color(kind: PortKind) -> Hsla {
+    rgb(match kind { PortKind::Mono => MONO, PortKind::Rgb => RGB_JACK, PortKind::Control => CONTROL }).into()
+}
+
+/// What the jack colours mean, for under the info panel.
+pub(super) fn jack_legend(cx: &App) -> AnyElement {
+    let entry = |kind, name: &'static str, what: &'static str| div().flex().items_center().gap_1()
+        .child(div().size(px(10.)).rounded_full().border_2().border_color(kind_color(kind)))
+        .child(div().text_xs().child(name)).child(dim(what, cx));
+    div().flex().flex_wrap().gap_x_3().gap_y_1()
+        .child(entry(PortKind::Mono, "mono", "greyscale and CV"))
+        .child(entry(PortKind::Rgb, "rgb", "colour video"))
+        .child(entry(PortKind::Control, "control", "one value per frame"))
+        .into_any_element()
 }
 
 /// A jack: its module, whether it is an output, and its index.
@@ -439,7 +452,7 @@ impl PatchView {
         let (id, output, index) = key;
         let jacks = self.jacks.clone();
         let fill = if patched { theme.foreground.opacity(0.15) } else { gpui_kit::transparent_black() };
-        let socket = div().size(px(JACK)).flex_none().rounded_full().border_2().border_color(kind_color(kind, theme)).bg(fill)
+        let socket = div().size(px(JACK)).flex_none().rounded_full().border_2().border_color(kind_color(kind)).bg(fill)
             .child(canvas(move |bounds, _, _| { jacks.borrow_mut().insert(key, bounds.center()); }, |_, _, _, _| {}).size_full());
         let element_id = format!("jack-{}-{}-{index}", id.0, if output { "out" } else { "in" });
         let jack = div().id(SharedString::from(element_id)).test_support().w(px(48.)).flex().flex_col().items_center().gap_0p5()
@@ -478,8 +491,8 @@ impl PatchView {
         let wires = patch.cables.iter().enumerate().map(|(k, c)| {
             let color: Hsla = match patch.output_kind(c.from) {
                 Some(PortKind::Rgb) => rgb(RGB_CABLES[k % RGB_CABLES.len()]).into(),
-                Some(PortKind::Control) => rgb(CONTROL).into(),
-                _ => theme.foreground,
+                Some(kind) => kind_color(kind),
+                None => theme.foreground,
             };
             ((c.from.0, true, c.from.1), (c.to.0, false, c.to.1), color)
         }).collect::<Vec<(JackKey, JackKey, Hsla)>>();

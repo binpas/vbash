@@ -19,3 +19,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 async-channel = "2"
 chrono = "0.4"
 dirs = "6"
+
+# The PulseAudio host (pure Rust, also served by PipeWire) lists output monitors as inputs.
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", features = ["pulseaudio"] }

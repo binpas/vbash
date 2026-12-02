@@ -236,7 +236,8 @@ impl PatchView {
         let learn = |slot: usize| KnobLearn {
             pick: session.learning.then_some(Command::LearnTarget(id, slot as u16)),
             target: session.learn == Some((id, slot as u16)),
-            cc: session.patch.binding(id, slot as u16).map(|b| b.cc),
+            binding: session.patch.binding(id, slot as u16)
+                .map(|b| if b.relative { format!("CC{} rel", b.cc) } else { format!("CC{}", b.cc) }),
         };
         let dials = def.params.iter().enumerate().map(|(slot, param)| {
             let value = module.values[slot];

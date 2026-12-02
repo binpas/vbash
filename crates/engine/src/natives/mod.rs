@@ -13,7 +13,7 @@ use vbash_core::def::{Body, Category, ModuleDef, Native, ParamDef, PortDef, Port
 
 use crate::gpu::{Gpu, OutputTex};
 
-/// The audio analysis of this frame, in dBFS.
+/// The audio analysis of this frame: linear amplitudes, where a full-scale sine is 1.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioLevels { pub level: f32, pub low: f32, pub mid: f32, pub high: f32 }
 
@@ -67,7 +67,7 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![rate, choice("shape", "Shape", &["sine", "triangle", "saw", "square", "random"], 0.0), param("phase", "Phase", 0.0, 1.0, 0.0)],
             vec![port("out", PortKind::Control)], Vec::new()),
         def(Native::Audio, "audio", "Audio", Category::Control,
-            "Follows an audio input: overall level, low, mid and high bands, and a beat pulse.",
+            "Follows audio: overall level, low, mid and high bands, auto-levelled to swing 0 to 1 with the music, and a beat pulse on kicks.",
             Vec::new(),
             vec![param("gain", "Gain dB", -24.0, 24.0, 0.0), param("release", "Release s", 0.01, 1.0, 0.2)],
             ["level", "low", "mid", "high", "beat"].iter().map(|n| port(n, PortKind::Control)).collect(),

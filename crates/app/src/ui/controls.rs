@@ -137,8 +137,8 @@ pub(super) struct KnobLearn {
     pub pick: Option<Command>,
     /// The knob is the learn target.
     pub target: bool,
-    /// The bound controller number.
-    pub cc: Option<u8>,
+    /// The bound control, such as `CC21`.
+    pub binding: Option<String>,
 }
 
 /// A rotary control: an arc around the dial shows the value. Drag up or down to
@@ -232,7 +232,7 @@ impl Knob {
         let theme = cx.theme();
         div().w(px(self.width)).flex().flex_col().items_center().gap_0p5()
             .child(div().w_full().text_xs().text_center().truncate().text_color(theme.muted_foreground).child(label.into()))
-            .when_some(learn.cc, |knob, cc| knob.child(div().text_xs().text_color(theme.ring).child(format!("CC{cc}"))))
+            .when_some(learn.binding, |knob, binding| knob.child(div().text_xs().text_color(theme.ring).child(binding)))
             .child(div().p_0p5().rounded_full().border_1().border_color(ring).child(dial))
             .child(div().w_full().text_xs().text_center().truncate().text_color(value_color).child((self.format)(value)))
     }

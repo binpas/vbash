@@ -71,7 +71,8 @@ fn midi_learn_binds_and_moves_a_knob(cx: &mut TestAppContext) {
     act(cx, handle, |window, cx| window.click("knob-1-0", cx));
     assert_eq!(read(cx, &main, |s| s.learn), Some((ModuleId(1), 0)));
     send(cx, handle, &main, Command::Midi { channel: 0, cc: 21, value: 127 });
-    assert_eq!(read(cx, &main, |s| s.patch.midi.clone()), [MidiBinding { channel: 0, cc: 21, module: ModuleId(1), slot: 0 }]);
+    assert_eq!(read(cx, &main, |s| s.patch.midi.clone()),
+        [MidiBinding { channel: 0, cc: 21, module: ModuleId(1), slot: 0, relative: false }]);
     send(cx, handle, &main, Command::LearnMode(false));
     send(cx, handle, &main, Command::Midi { channel: 0, cc: 21, value: 0 });
     let (value, min) = read(cx, &main, |s| {

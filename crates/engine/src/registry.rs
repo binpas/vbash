@@ -19,7 +19,7 @@ macro_rules! builtin {
 
 const BUILTIN: &[(&str, &str)] = builtin!(
     "ramps.wgsl", "oscillator.wgsl", "shape.wgsl", "noise.wgsl", "mixer.wgsl", "keyer.wgsl", "colorize.wgsl", "rgb.wgsl",
-    "split.wgsl", "transform.wgsl", "feedback.wgsl", "delay.wgsl",
+    "split.wgsl", "transform.wgsl", "feedback.wgsl", "delay.wgsl", "vhs.wgsl",
 );
 
 #[derive(Clone, Debug, Default)]

@@ -284,6 +284,7 @@ impl VbashWindow {
             let (param, amount) = module.def.slot_param(usize::from(slot))?;
             Some(format!("Learning {}.{}{} — move a control", module.def.name, param.label, if amount { " amount" } else { "" }))
         });
+        let learn_binding = session.learn.and_then(|(module, slot)| session.patch.binding(module, slot)).map(|b| b.relative);
         let stats = format!("{:.0} fps · {:.1} ms", self.stats.fps, self.stats.frame_ms);
         div().flex().flex_wrap().items_center().gap_2()
             .child(button("file-new", "New").on_click(sender(cx, || Command::New)))
@@ -301,7 +302,10 @@ impl VbashWindow {
             .child(record)
             .child(button("midi-learn", "MIDI Learn").selected(learning).on_click(sender(cx, move || Command::LearnMode(!learning))))
             .children(learn_text.map(|text| div().flex().items_center().gap_2().child(div().text_sm().text_color(cx.theme().ring).child(text))
-                .child(button("learn-clear", "Clear").ghost().on_click(sender(cx, || Command::ClearBinding)))))
+                .child(button("learn-clear", "Clear").ghost().on_click(sender(cx, || Command::ClearBinding)))
+                .children(learn_binding.map(|relative| button("learn-relative", "Relative").selected(relative)
+                    .tooltip("An endless encoder: each tick turns the knob a step")
+                    .on_click(sender(cx, || Command::ToggleRelative))))))
             .child(div().flex_1())
             .child(div().id("status").flex().gap_2().text_sm()
                 .child(div().text_color(cx.theme().muted_foreground).child(stats))

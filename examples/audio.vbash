@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "audio", "params": { "gain": 0.0, "release": 0.15 }, "settings": { "device": "System output" } },
+    { "id": 2, "kind": "ramps", "params": {}, "settings": {} },
+    { "id": 3, "kind": "colorize", "params": { "spread": 2.0, "hue": 0.0, "hue.amount": 0.3 }, "settings": {} },
+    { "id": 4, "kind": "shape", "params": { "shape": 0.0, "size": 0.15, "size.amount": 0.35, "softness": 0.02 }, "settings": {} },
+    { "id": 5, "kind": "keyer", "params": { "threshold": 0.5, "softness": 0.1 }, "settings": {} },
+    { "id": 6, "kind": "feedback", "params": { "amount": 0.82, "amount.amount": 0.12, "zoom": 1.02, "hue": 0.01, "mode": 1.0 }, "settings": {} },
+    { "id": 7, "kind": "transform", "params": { "zoom": 1.0, "zoom.amount": 0.08 }, "settings": {} },
+    { "id": 8, "kind": "output", "params": {}, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 2, "port": "radial" }, "to": { "module": 3, "port": "in" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "key" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 5, "port": "fg" } },
+    { "from": { "module": 5, "port": "out" }, "to": { "module": 6, "port": "in" } },
+    { "from": { "module": 6, "port": "out" }, "to": { "module": 7, "port": "in" } },
+    { "from": { "module": 7, "port": "out" }, "to": { "module": 8, "port": "in" } },
+    { "from": { "module": 1, "port": "low" }, "to": { "module": 4, "port": "size" } },
+    { "from": { "module": 1, "port": "mid" }, "to": { "module": 3, "port": "hue" } },
+    { "from": { "module": 1, "port": "level" }, "to": { "module": 6, "port": "amount" } },
+    { "from": { "module": 1, "port": "beat" }, "to": { "module": 7, "port": "zoom" } }
+  ],
+  "midi": []
+}

@@ -39,6 +39,8 @@ pub struct MidiBinding {
     pub cc: u8,
     pub module: ModuleId,
     pub slot: u16,
+    /// The control is an endless encoder: values from 64 up step down (128 − value), lower values step up.
+    pub relative: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -233,7 +235,7 @@ impl Patch {
                 Some(WireCable { from: WireEnd { module: c.from.0.0, port: from }, to: WireEnd { module: c.to.0.0, port: to } })
             }).collect(),
             midi: self.midi.iter().filter_map(|b| Some(WireMidi { channel: b.channel, cc: b.cc, module: b.module.0,
-                param: self.module(b.module)?.def.slot_name(usize::from(b.slot))? })).collect(),
+                param: self.module(b.module)?.def.slot_name(usize::from(b.slot))?, relative: b.relative })).collect(),
         };
         let mut text = serde_json::to_string_pretty(&wire).expect("patch serializes");
         text.push('\n');
@@ -277,7 +279,8 @@ impl Patch {
         for b in &wire.midi {
             let slot = patch.module(ModuleId(b.module)).and_then(|m| m.def.slot_index(&b.param));
             if let Some(slot) = slot {
-                let _ = patch.apply(Edit::Bind(MidiBinding { channel: b.channel, cc: b.cc, module: ModuleId(b.module), slot: slot as u16 }));
+                let _ = patch.apply(Edit::Bind(MidiBinding { channel: b.channel, cc: b.cc, module: ModuleId(b.module), slot: slot as u16,
+                    relative: b.relative }));
             }
         }
         patch.next_id = patch.modules.iter().map(|m| m.id.0).max().unwrap_or(0) + 1;
@@ -323,7 +326,14 @@ struct WireEnd { module: u32, port: String }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WireMidi { channel: u8, cc: u8, module: u32, param: String }
+struct WireMidi {
+    channel: u8,
+    cc: u8,
+    module: u32,
+    param: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    relative: bool,
+}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -361,9 +371,10 @@ pub(crate) mod tests {
         patch.apply(Edit::SetParam { module: a, slot: 0, value: 0.1 }).unwrap();
         patch.apply(Edit::SetParam { module: b, slot: 1, value: -0.3 }).unwrap();
         patch.apply(Edit::Connect { from: (a, 1), to: (b, 1) }).unwrap();
-        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 21, module: b, slot: 1 })).unwrap();
+        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 21, module: b, slot: 1, relative: true })).unwrap();
         let text = patch.to_json();
         assert!(text.contains("\"rotate.amount\": -0.3"), "{text}");
+        assert!(text.contains("\"relative\": true"), "{text}");
         let lookup = |kind: &str| (kind == "fx").then(|| fx.clone());
         let loaded = Patch::from_json(&text, lookup).unwrap();
         assert_eq!(loaded.to_json(), text);
@@ -398,10 +409,11 @@ pub(crate) mod tests {
         let lfo = lfo();
         let mut patch = Patch::default();
         let a = add(&mut patch, &lfo);
-        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 1, module: a, slot: 0 })).unwrap();
-        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 2, module: a, slot: 0 })).unwrap();
-        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 2, module: a, slot: 1 })).unwrap();
-        assert_eq!(patch.midi, [MidiBinding { channel: 0, cc: 2, module: a, slot: 1 }]);
+        let bind = |cc, slot| Edit::Bind(MidiBinding { channel: 0, cc, module: a, slot, relative: false });
+        patch.apply(bind(1, 0)).unwrap();
+        patch.apply(bind(2, 0)).unwrap();
+        patch.apply(bind(2, 1)).unwrap();
+        assert_eq!(patch.midi, [MidiBinding { channel: 0, cc: 2, module: a, slot: 1, relative: false }]);
     }
 
     #[test]
@@ -414,14 +426,14 @@ pub(crate) mod tests {
         patch.apply(Edit::SetParam { module: m, slot: 3, value: -0.5 }).unwrap();
         patch.apply(Edit::Connect { from: (src, 0), to: (m, 0) }).unwrap();
         patch.apply(Edit::Connect { from: (src, 0), to: (m, 1) }).unwrap();
-        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 7, module: m, slot: 3 })).unwrap();
+        patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 7, module: m, slot: 3, relative: false })).unwrap();
         // `a` and `gain` go away; `b` and `tilt` survive at new indices.
         let new = shader("fx", &["b"], &["tilt", "drive"], &["out"]);
         patch.redefine(new);
         let module = patch.module(m).unwrap();
         assert_eq!(module.values, [1.5, 1.0, -0.5, 1.0]);
         assert_eq!(patch.cables, [Cable { from: (src, 0), to: (m, 0) }]);
-        assert_eq!(patch.midi, [MidiBinding { channel: 0, cc: 7, module: m, slot: 2 }]);
+        assert_eq!(patch.midi, [MidiBinding { channel: 0, cc: 7, module: m, slot: 2, relative: false }]);
     }
 
     #[test]

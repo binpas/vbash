@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Builds vbash.exe in the VM as the GitHub workflow does: vm/build.sh [COMMIT]
 # Without a commit it sends the working tree (tracked and untracked files, not ignored ones). The build
-# lands in C:\vbash\target, which stays between runs.
+# lands in C:\vbash\target, which stays between runs, and is copied back with the examples to
+# build/vbash-windows-x64/, like the CI artifact. Running it needs GStreamer installed.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 cd "$VM_HERE/.."
@@ -20,3 +21,11 @@ New-Item -ItemType Directory C:\vbash\src | Out-Null
 tar -xmf C:\vbash\src.tar -C C:\vbash\src
 cmd /c "cd /d C:\vbash\src && set CARGO_TARGET_DIR=C:\vbash\target&& cargo build --locked --release -p vbash 2>&1"
 exit $LASTEXITCODE'
+
+out=build/vbash-windows-x64
+rm -rf "$out"
+mkdir -p "$out"
+vm_scp "$VM_USER@127.0.0.1:C:/vbash/target/release/vbash.exe" "$out/"
+chmod 755 "$out/vbash.exe"
+tar -xf "$tarball" -C "$out" examples
+echo "Windows build: $out/vbash.exe"

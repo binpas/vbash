@@ -78,7 +78,7 @@ pub enum SettingKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Native { Lfo, Audio, Spectrum, Midi, Osc, OscOut, Camera, Movie, Output, Blur, Text }
+pub enum Native { Lfo, Audio, Spectrum, Midi, Osc, OscOut, Camera, Movie, Output, Blur, Text, Model }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {

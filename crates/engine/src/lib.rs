@@ -5,6 +5,7 @@
 
 mod blur;
 mod frame;
+mod model;
 pub mod gpu;
 pub mod natives;
 mod readback;

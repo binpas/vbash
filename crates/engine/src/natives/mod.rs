@@ -150,6 +150,24 @@ pub fn defs() -> Vec<ModuleDef> {
                 ParamDef { cv: true, ..param("reveal", "Reveal", 0.0, 1.0, 1.0) }],
             vec![port("out", PortKind::Rgb), port("mask", PortKind::Mono)],
             vec![setting("text", "Text", SettingKind::Lines, "vbash"), setting("font", "Font", SettingKind::Font, "")]),
+        def(Native::Model, "model", "Model", Category::Generator,
+            "A 3D shape or an OBJ file: shaded by one light, as a wireframe, as points, or coloured by its normals. \
+             Patch an image into texture to paint it on. Depth is brighter nearer the camera.",
+            vec![port("texture", PortKind::Rgb)],
+            vec![choice("shape", "Shape", &crate::model::SHAPES, 0.0),
+                ParamDef { cv: true, ..param("rotate_x", "Rotate X", -0.5, 0.5, 0.0) },
+                ParamDef { cv: true, ..param("rotate_y", "Rotate Y", -0.5, 0.5, 0.0) },
+                ParamDef { cv: true, ..param("rotate_z", "Rotate Z", -0.5, 0.5, 0.0) },
+                ParamDef { cv: true, ..param("spin", "Spin", 0.0, 2.0, 0.1) },
+                ParamDef { cv: true, scale: Scale::Log, ..param("scale", "Scale", 0.1, 10.0, 1.0) },
+                ParamDef { cv: true, ..param("x", "X", -2.0, 2.0, 0.0) },
+                ParamDef { cv: true, ..param("y", "Y", -2.0, 2.0, 0.0) },
+                ParamDef { cv: true, ..param("z", "Z", -2.0, 2.0, 0.0) },
+                param("fov", "FOV", 20.0, 120.0, 50.0),
+                choice("mode", "Mode", &crate::model::MODES, 0.0),
+                param("light", "Light", 0.0, 1.0, 0.125)],
+            vec![port("out", PortKind::Rgb), port("depth", PortKind::Mono)],
+            vec![setting("path", "File", file("Open OBJ model", &["obj"]), "")]),
     ]
 }
 

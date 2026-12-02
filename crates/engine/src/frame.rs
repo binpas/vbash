@@ -27,6 +27,7 @@ use crate::{
     readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
     record::Recorder,
     shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, TRIGGER_SLOT, UNIFORM_SLOTS},
+    model::{ModelInst, ModelParams},
     text::{Fonts, TextInst, TextParams},
     EngineEvent, EngineMsg, Format, FrameBundle, PortKey, Stats,
 };
@@ -182,6 +183,7 @@ enum Instance {
     Source { module: Box<dyn SourceModule>, out: OutputTex },
     Blur { out: OutputTex, scratch: BlurTextures },
     Text(TextInst),
+    Model(ModelInst),
     Output,
 }
 
@@ -200,6 +202,7 @@ impl Slot {
             Instance::Shader(s) => s.outputs.get(usize::from(output)),
             Instance::Source { out, .. } | Instance::Blur { out, .. } if output == 0 => Some(out),
             Instance::Text(text) => [&text.out, &text.mask].get(usize::from(output)).copied(),
+            Instance::Model(model) => [&model.out, &model.depth].get(usize::from(output)).copied(),
             _ => None,
         }
     }
@@ -437,6 +440,7 @@ impl Renderer {
                         *scratch = BlurTextures::new(&self.gpu.device, size);
                     }
                     Instance::Text(text) => *text = TextInst::new(&self.gpu.device, size),
+                    Instance::Model(model) => *model = ModelInst::new(&self.gpu.device, size),
                     _ => (),
                 }
             }
@@ -487,6 +491,7 @@ impl Renderer {
                     (Instance::Blur { out, scratch: BlurTextures::new(&self.gpu.device, size) }, Ok(()))
                 }
                 Some(Native::Text) => (Instance::Text(TextInst::new(&self.gpu.device, size)), Ok(())),
+                Some(Native::Model) => (Instance::Model(ModelInst::new(&self.gpu.device, size)), Ok(())),
             };
             let mut slot = Slot { kind: m.kind.clone(), revision: m.def.revision, settings: m.settings.clone(), instance,
                 // A placeholder error, so a good instance reports `ModuleOk` and clears stale errors.
@@ -584,6 +589,21 @@ impl Renderer {
         self.gpu.text.run(encoder, fonts, inst, &params);
     }
 
+    fn run_model(&mut self, id: ModuleId, def: &ModuleDef, values: &[f32], dt: f32, encoder: &mut wgpu::CommandEncoder)
+        -> Result<(), String>
+    {
+        let m = |p| self.modulated(id, def, values, p);
+        let params = ModelParams { rotate: [m(1), m(2), m(3)], scale: m(5), position: [m(6), m(7), m(8)], fov: values[9],
+            mode: values[10].round() as usize, light: values[11] };
+        let spin = m(4);
+        let (mode, _, view) = self.jack((id, 0), 0.0);
+        let texture = view.filter(|_| mode == 1.0).map(|(view, _)| view);
+        let path = self.patch.module(id).map_or("", |m| m.setting("path"));
+        let Some(Slot { instance: Instance::Model(inst), .. }) = self.slots.get_mut(&id) else { return Ok(()) };
+        inst.spun = (inst.spun + spin * dt) % 1.0;
+        self.gpu.model.run(encoder, inst, values[0].round() as usize, path, texture.as_ref(), &self.gpu.dummy.view, &params)
+    }
+
     fn render_frame(&mut self, frames: &async_channel::Sender<FrameBundle>) {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
@@ -593,6 +613,7 @@ impl Renderer {
         self.gpu.blitter.begin_frame();
         self.gpu.blur.begin_frame();
         self.gpu.text.begin_frame();
+        self.gpu.model.begin_frame();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let mut events = Vec::new();
         let recording_sound = self.recorder.as_ref().is_some_and(Recorder::records_audio);
@@ -613,7 +634,7 @@ impl Renderer {
             let values = module.values.clone();
             let Some(kind) = self.slots.get(&id).map(|s| match s.instance {
                 Instance::Shader(_) => 0, Instance::Control { .. } => 1, Instance::Source { .. } => 2, Instance::Output => 3,
-                Instance::Blur { .. } => 4, Instance::Text(_) => 5,
+                Instance::Blur { .. } => 4, Instance::Text(_) => 5, Instance::Model(_) => 6,
             }) else { continue };
             match kind {
                 0 => self.run_shader(id, &def, &values, time, size, &mut encoder),
@@ -637,6 +658,10 @@ impl Renderer {
                 }
                 4 => self.run_blur(id, &def, &values, size, &mut encoder),
                 5 => self.run_text(id, &def, &values, size, &mut encoder),
+                6 => {
+                    let result = self.run_model(id, &def, &values, dt, &mut encoder);
+                    if let Some(slot) = self.slots.get_mut(&id) { slot.report(id, result, &mut events); }
+                }
                 _ => (),
             }
         }

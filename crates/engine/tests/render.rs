@@ -135,6 +135,40 @@ fn text_draws_where_x_puts_it_and_reveal_hides_it() {
 }
 
 #[test]
+fn model_draws_a_lit_cube_with_depth_and_reports_files_that_are_not_obj() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let model = add(&mut patch, &registry, "model");
+    set(&mut patch, model, "spin", 0.0);
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (model, "out"), (output, "in"));
+    load(&engine, &patch);
+    let bundle = settled(&engine);
+    assert!(pixel(&bundle, W / 2, H / 2)[0] > 30, "{:?}", pixel(&bundle, W / 2, H / 2));
+    assert_eq!(pixel(&bundle, 0, 0), [0, 0, 0, 255]);
+    // The front face sits about 2.4 units from the camera: depth (5 − 2.4) / 4.
+    connect(&mut patch, (model, "depth"), (output, "in"));
+    load(&engine, &patch);
+    let depth = pixel(&settled(&engine), W / 2, H / 2)[0];
+    assert!((140..190).contains(&depth), "{depth}");
+    let path = std::env::temp_dir().join(format!("vbash-not-a-model-{}.obj", std::process::id()));
+    std::fs::write(&path, "hello").unwrap();
+    set(&mut patch, model, "shape", 4.0);
+    patch.apply(Edit::SetSetting { module: model, key: "path".into(), value: path.to_string_lossy().into_owned() }).unwrap();
+    load(&engine, &patch);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let message = loop {
+        assert!(Instant::now() < deadline, "no error within 5 s");
+        let bundle = engine.frames().recv_blocking().unwrap();
+        let error = bundle.events.into_iter().find_map(|e| match e { EngineEvent::ModuleError { message, .. } => Some(message), _ => None });
+        if let Some(message) = error { break message; }
+    };
+    let _ = std::fs::remove_file(&path);
+    assert!(message.ends_with(".obj: not an OBJ file"), "{message}");
+}
+
+#[test]
 fn square_oscillator_splits_the_frame() {
     let registry = Registry::builtins();
     let engine = engine();

@@ -305,6 +305,7 @@ pub struct Gpu {
     pub blitter: Blitter,
     pub blur: crate::blur::Kawase,
     pub text: crate::text::TextPass,
+    pub model: crate::model::ModelPass,
 }
 
 impl Gpu {
@@ -332,11 +333,12 @@ impl Gpu {
         let blitter = Blitter::new(&device, &queue, &sampler);
         let blur = crate::blur::Kawase::new(&device, &queue, &sampler);
         let text = crate::text::TextPass::new(&device, &queue, &sampler);
+        let model = crate::model::ModelPass::new(&device, &queue, &sampler);
         let audio = OutputTex::field(&device, [crate::natives::audio::WAVE as u32, 2]);
         let mut encoder = device.create_command_encoder(&Default::default());
         clear(&mut encoder, &dummy.view, 0.0);
         clear(&mut encoder, &audio.view, 0.0);
         queue.submit([encoder.finish()]);
-        Self { device, queue, dummy, dummy_array, sampler, blitter, blur, text, audio }
+        Self { device, queue, dummy, dummy_array, sampler, blitter, blur, text, model, audio }
     }
 }

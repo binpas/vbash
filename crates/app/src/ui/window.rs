@@ -11,7 +11,7 @@ use gpui_kit::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 use gpui_kit::component::{button::ButtonVariants, ActiveTheme, Selectable};
-use vbash_core::{def::{ModuleDef, Native}, patch::{Edit, ModuleId}};
+use vbash_core::{def::ModuleDef, patch::{Edit, ModuleId}};
 use vbash_engine::{FrameBundle, Format, Stats, MAIN_PREVIEW};
 
 use super::{
@@ -38,7 +38,10 @@ pub(super) struct VbashWindow {
     output: Option<(AnyWindowHandle, WeakEntity<OutputWindow>)>,
     /// The display the output window goes fullscreen on; `None` opens a plain window.
     output_display: Option<DisplayId>,
-    devices: Option<Devices>,
+    /// Camera and audio device names, read again whenever a device dropdown opens.
+    devices: Devices,
+    /// The device dropdown the lists were read for.
+    devices_for: Option<SharedString>,
     stats: Stats,
     recording_since: Option<Instant>,
     midi: Option<Midi>,
@@ -53,9 +56,6 @@ impl ChoiceOwner for VbashWindow {
 
 impl Owner for VbashWindow {
     fn send(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if let Command::Edit(Edit::Add { kind, .. }) = &cmd {
-            if matches!(kind.native(), Some(Native::Camera | Native::Audio)) { self.devices = None; }
-        }
         if let Err(error) = self.session.apply(cmd) { self.session.status = error; }
         self.follow_up(window, cx);
     }
@@ -88,7 +88,8 @@ impl VbashWindow {
         let patch_view = PatchView::new(pointed.clone());
         let library = ModuleLibrary::new(pointed.clone());
         let mut this = Self { session, images: PreviewImages::default(), patch_view, library, pointed, open_choice: None, focus,
-            output: None, output_display: None, devices: None, stats: Stats::default(), recording_since: None, midi: None,
+            output: None, output_display: None, devices: Devices::default(), devices_for: None, stats: Stats::default(),
+            recording_since: None, midi: None,
             _watcher: None, title: String::new(), choosing: false };
         this.follow_up(window, cx);
         this
@@ -261,6 +262,15 @@ impl VbashWindow {
             let format = Format { fps: RATES[k], ..this.session.format };
             this.send(Command::SetFormat(format), window, cx);
         });
+        let audio_names = self.devices.audio.clone();
+        let mut audio_options = vec![SharedString::from("Default input")];
+        audio_options.extend(audio_names.iter().map(|n| SharedString::from(n.clone())));
+        let heard = if session.audio_device.is_empty() { "Default input" } else { session.audio_device.as_str() };
+        let audio = Choice::new("audio-device", format!("Audio: {heard}"), audio_options)
+            .render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| {
+                let device = k.checked_sub(1).map_or(String::new(), |k| audio_names[k].clone());
+                this.send(Command::SetAudioDevice(device), window, cx);
+            });
         let displays = cx.displays();
         let mut targets = vec![SharedString::from("Window")];
         targets.extend(displays.iter().enumerate().map(|(k, d)| {
@@ -296,6 +306,7 @@ impl VbashWindow {
             .child(div().w(px(12.)))
             .child(resolution)
             .child(rate)
+            .child(audio)
             .child(div().w(px(12.)))
             .child(button("output-toggle", "Output").selected(session.output_open).on_click(sender(cx, || Command::ToggleOutput)))
             .child(target)
@@ -318,23 +329,24 @@ impl VbashWindow {
         self.session.registry.get(&kind).or_else(|| self.session.patch.modules.iter().find(|m| m.kind == kind).map(|m| m.def.clone()))
     }
 
-    fn devices(&mut self) -> &Devices {
-        let needed = self.session.patch.modules.iter().any(|m| matches!(m.def.native(), Some(Native::Camera | Native::Audio)));
-        if self.devices.is_none() && needed {
-            self.devices = Some(Devices { cameras: vbash_engine::list_cameras(), audio: vbash_engine::list_audio_inputs() });
+    /// Reads the device lists again when a device dropdown opens, so devices plugged in later show up.
+    fn refresh_devices(&mut self) {
+        let open = self.open_choice.clone().filter(|id| id.ends_with("-device"));
+        if open.is_some() && open != self.devices_for {
+            self.devices = Devices { cameras: vbash_engine::list_cameras(), audio: vbash_engine::list_audio_inputs() };
         }
-        self.devices.get_or_insert_with(Devices::default)
+        self.devices_for = open;
     }
 }
 
 impl Render for VbashWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.images.drop_retired(window);
-        self.devices();
+        self.refresh_devices();
         let toolbar = self.toolbar(cx);
         let library = self.library.render(&self.session, cx);
         let Self { session, images, patch_view, open_choice, devices, .. } = self;
-        let board = patch_view.render(session, images, open_choice, devices.as_ref().expect("filled above"), window, cx);
+        let board = patch_view.render(session, images, open_choice, devices, window, cx);
         let main = images.main_preview();
         let info = module_info(self.info_def(), cx);
         let theme = cx.theme();

@@ -10,18 +10,23 @@ use std::{
 };
 
 use vbash_core::{
-    def::{HistorySource, ModuleDef, Native, PortKind},
+    def::{HistorySource, ModuleDef, Native, PortKind, MAX_VERTICES},
     graph,
     patch::{ModuleId, Patch},
 };
 
 use crate::{
     block_on,
-    gpu::{begin_pass, clear, next_serial, render_pipeline, sampler_entry, texture_entry, Fit, Gpu, OutputTex, Target, FIELD},
-    natives::{self, audio::AudioSource, ControlModule, FrameTime, SourceModule},
+    blur::{BlurParams, BlurTextures},
+    gpu::{begin_pass, clear, f16_bits, next_serial, render_pipeline, sampler_entry, texture_entry, Fit, Gpu, OutputTex, Target, FIELD},
+    natives::{
+        self,
+        audio::{AudioInput, AudioSource, Beat, Follower, SPECTRUM, SYSTEM_OUTPUT, WAVE},
+        AudioLevels, ControlModule, FrameTime, SourceModule,
+    },
     readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
     record::Recorder,
-    shader::{self, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, UNIFORM_SLOTS},
+    shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, UNIFORM_SLOTS},
     EngineEvent, EngineMsg, Format, FrameBundle, PortKey, Stats,
 };
 
@@ -69,8 +74,14 @@ impl Ring {
     }
 }
 
+const ADD: wgpu::BlendComponent = wgpu::BlendComponent {
+    src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add,
+};
+
 struct ShaderInst {
+    /// Geometry modules: the additive pipeline; `over` is the alpha-blended one.
     pipeline: Option<wgpu::RenderPipeline>,
+    over: Option<wgpu::RenderPipeline>,
     textures: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     group0: wgpu::BindGroup,
@@ -91,12 +102,13 @@ impl ShaderInst {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
                 sampler_entry(1),
-            ],
+            ].into_iter().chain(def.audio.then(|| texture_entry(shader::AUDIO_BINDING, wgpu::TextureViewDimension::D2)))
+                .collect::<Vec<_>>(),
         });
         let mut entries: Vec<_> = (0..def.input_jack_count() as u32).map(|j| texture_entry(j, wgpu::TextureViewDimension::D2)).collect();
         if def.history.is_some() { entries.push(texture_entry(HISTORY_BINDING, wgpu::TextureViewDimension::D2Array)); }
@@ -105,7 +117,15 @@ impl ShaderInst {
             label: Some(&def.id), bind_group_layouts: &[Some(&globals), Some(&textures)], immediate_size: 0,
         });
         let formats = vec![FIELD; def.outputs.len()];
-        let pipeline = render_pipeline(device, &layout, &module, ("vb_vs", "vb_fs"), &formats, &def.id);
+        let (pipeline, over) = if def.geometry.is_some() {
+            let add = wgpu::BlendState { color: ADD, alpha: ADD };
+            let add = render_pipeline(device, &layout, &module, ("vb_vs", "vb_fs"), &formats, Some(add), &def.id);
+            let over = render_pipeline(device, &layout, &module, ("vb_vs", "vb_fs"), &formats,
+                Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &def.id);
+            (add, Some(over))
+        } else {
+            (render_pipeline(device, &layout, &module, ("vb_vs", "vb_fs"), &formats, None, &def.id), None)
+        };
         let result = match block_on(scope.pop()) {
             Some(error) => Err(error.to_string()),
             None => Ok(()),
@@ -120,10 +140,12 @@ impl ShaderInst {
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&gpu.sampler) },
-            ],
+            ].into_iter().chain(def.audio.then(|| wgpu::BindGroupEntry {
+                binding: shader::AUDIO_BINDING, resource: wgpu::BindingResource::TextureView(&gpu.audio.view),
+            })).collect::<Vec<_>>(),
         });
-        let mut inst = Self { pipeline: result.is_ok().then_some(pipeline), textures, uniforms, group0, outputs: Vec::new(),
-            history: None, cache: None };
+        let mut inst = Self { pipeline: result.is_ok().then_some(pipeline), over: over.filter(|_| result.is_ok()), textures, uniforms,
+            group0, outputs: Vec::new(), history: None, cache: None };
         inst.resize(gpu, def, size, encoder);
         (inst, result)
     }
@@ -141,6 +163,7 @@ enum Instance {
     Shader(ShaderInst),
     Control { module: Box<dyn ControlModule>, outputs: Vec<f32> },
     Source { module: Box<dyn SourceModule>, out: OutputTex },
+    Blur { out: OutputTex, scratch: BlurTextures },
     Output,
 }
 
@@ -157,7 +180,7 @@ impl Slot {
     fn texture(&self, output: u8) -> Option<&OutputTex> {
         match &self.instance {
             Instance::Shader(s) => s.outputs.get(usize::from(output)),
-            Instance::Source { out, .. } if output == 0 => Some(out),
+            Instance::Source { out, .. } | Instance::Blur { out, .. } if output == 0 => Some(out),
             _ => None,
         }
     }
@@ -188,12 +211,65 @@ enum Feed {
     Control(PortKey),
 }
 
+/// What shaders read about the audio: auto-levelled levels, beats, the waveform and the spectrum.
+struct AudioFeed {
+    follower: Follower<4>,
+    beat: Beat,
+    spectrum_peak: f32,
+    wave: Vec<[f32; 2]>,
+    spectrum: Vec<f32>,
+    texels: Vec<u16>,
+    uniforms: [[f32; 4]; 2],
+}
+
+impl Default for AudioFeed {
+    fn default() -> Self {
+        Self { follower: Follower::default(), beat: Beat::default(), spectrum_peak: 0.0, wave: vec![[0.0; 2]; WAVE],
+            spectrum: vec![0.0; SPECTRUM], texels: vec![0; WAVE * 2 * 4], uniforms: [[0.0; 4]; 2] }
+    }
+}
+
+impl AudioFeed {
+    /// Takes this frame's audio, or silence without an input, and writes the audio texture.
+    fn update(&mut self, input: Option<&AudioInput>, levels: Option<AudioLevels>, dt: f32, time: f64, gpu: &Gpu) {
+        let levels = levels.unwrap_or_default();
+        match input {
+            Some(input) => input.shader_data(&mut self.wave, &mut self.spectrum),
+            None => {
+                self.wave.fill([0.0; 2]);
+                self.spectrum.fill(0.0);
+            }
+        }
+        let smooth = self.follower.step([levels.level, levels.low, levels.mid, levels.high], 1.0, 0.2, dt);
+        self.beat.step(levels.low, self.follower.peak(1), time, dt);
+        let beat = if self.beat.on(time) { 1.0 } else { 0.0 };
+        self.uniforms = [smooth, [beat, self.beat.count() as f32, self.beat.since(time), 0.0]];
+        // The spectrum row auto-levels like the Audio module's outputs.
+        let loudest = self.spectrum.iter().copied().fold(0.0, f32::max);
+        self.spectrum_peak = loudest.max(self.spectrum_peak * (-dt / 4.0).exp()).max(0.003);
+        let one = f16_bits(1.0);
+        let (wave_row, spectrum_row) = self.texels.split_at_mut(WAVE * 4);
+        for (texel, [left, right]) in wave_row.chunks_exact_mut(4).zip(&self.wave) {
+            texel.copy_from_slice(&[f16_bits(*left), f16_bits(*right), 0, one]);
+        }
+        for (texel, value) in spectrum_row.chunks_exact_mut(4).zip(&self.spectrum) {
+            texel.copy_from_slice(&[f16_bits((value / self.spectrum_peak).min(1.0)), 0, 0, one]);
+        }
+        gpu.audio.write_rgba(&gpu.queue, bytemuck::cast_slice(&self.texels), (WAVE * 8) as u32);
+    }
+}
+
 pub struct Renderer {
     gpu: Gpu,
     format: Format,
     patch: Patch,
     order: Vec<ModuleId>,
     feeds: HashMap<PortKey, Feed>,
+    /// The input the toolbar chose, opened while a module in the patch reads audio.
+    audio_device: String,
+    /// A shader module in the patch reads the audio texture.
+    shaders_hear: bool,
+    feed: AudioFeed,
     slots: HashMap<ModuleId, Slot>,
     /// Last frame's copies of back-edge outputs.
     prev: HashMap<PortKey, OutputTex>,
@@ -232,6 +308,7 @@ impl Renderer {
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, main, atlas, main_preview, readback,
             full_readback: false, recorder: None, recorded_sound: Vec::new(), events: Arc::default(), frame: 0, start: now,
+            audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, feed: AudioFeed::default(),
             last: now, frame_times: Vec::new(), frame_ms: 0.0 }
     }
 
@@ -280,6 +357,10 @@ impl Renderer {
             }
             EngineMsg::SetFormat(format) => self.set_format(format),
             EngineMsg::FullReadback(on) => self.full_readback = on,
+            EngineMsg::SetAudioDevice(device) => {
+                if self.audio.as_ref().is_some_and(|source| source.device() != device) { self.audio = Some(AudioSource::open(&device)); }
+                self.audio_device = device;
+            }
             EngineMsg::StartRecording(path) => self.start_recording(path),
             EngineMsg::StopRecording => {
                 if let Some(recorder) = self.recorder.take() { recorder.stop(self.events.clone()); }
@@ -320,6 +401,10 @@ impl Renderer {
                         *out = OutputTex::field(&self.gpu.device, size);
                         clear(&mut encoder, &out.view, 0.0);
                     }
+                    Instance::Blur { out, scratch } => {
+                        *out = OutputTex::field(&self.gpu.device, size);
+                        *scratch = BlurTextures::new(&self.gpu.device, size);
+                    }
                     _ => (),
                 }
             }
@@ -353,7 +438,7 @@ impl Renderer {
                     (Instance::Shader(inst), result)
                 }
                 Some(Native::Output) => (Instance::Output, Ok(())),
-                Some(native @ (Native::Lfo | Native::Audio)) => {
+                Some(native @ (Native::Lfo | Native::Audio | Native::Spectrum)) => {
                     let module = natives::control(native).expect("a control native");
                     (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, Ok(()))
                 }
@@ -362,6 +447,11 @@ impl Renderer {
                     let out = OutputTex::field(&self.gpu.device, size);
                     clear(&mut encoder, &out.view, 0.0);
                     (Instance::Source { module, out }, Ok(()))
+                }
+                Some(Native::Blur) => {
+                    let out = OutputTex::field(&self.gpu.device, size);
+                    clear(&mut encoder, &out.view, 0.0);
+                    (Instance::Blur { out, scratch: BlurTextures::new(&self.gpu.device, size) }, Ok(()))
                 }
             };
             let mut slot = Slot { kind: m.kind.clone(), revision: m.def.revision, settings: m.settings.clone(), instance,
@@ -391,13 +481,11 @@ impl Renderer {
             });
         }
         self.order = plan.order;
-        let audio_device = patch.modules.iter().find(|m| m.def.native() == Some(Native::Audio))
-            .map(|m| m.settings.get("device").cloned().unwrap_or_default());
-        match audio_device {
-            None => self.audio = None,
-            Some(device) => {
-                if self.audio.as_ref().map(AudioSource::device) != Some(device.as_str()) { self.audio = Some(AudioSource::open(&device)); }
-            }
+        self.shaders_hear = patch.modules.iter().any(|m| m.def.audio && m.def.native().is_none());
+        if !patch.modules.iter().any(|m| m.def.audio) {
+            self.audio = None;
+        } else if self.audio.as_ref().map(AudioSource::device) != Some(self.audio_device.as_str()) {
+            self.audio = Some(AudioSource::open(&self.audio_device));
         }
         self.patch = patch;
         self.gpu.queue.submit([encoder.finish()]);
@@ -423,6 +511,31 @@ impl Renderer {
         self.slots.get(&from.0).and_then(|s| s.control(from.1)).unwrap_or(0.0)
     }
 
+    /// A native module's param: its knob, plus its CV jack's control value times the amount.
+    fn modulated(&self, id: ModuleId, def: &ModuleDef, values: &[f32], param: usize) -> f32 {
+        let p = &def.params[param];
+        let Some(k) = def.cv_params().position(|(i, _)| i == param) else { return values[param] };
+        let cv = match self.feeds.get(&(id, (def.inputs.len() + k) as u8)) { Some(Feed::Control(from)) => self.control(*from), _ => 0.0 };
+        let amount = def.amount_slot(param).map_or(0.0, |s| values[s]);
+        (values[param] + amount * cv * (p.max - p.min)).clamp(p.min, p.max)
+    }
+
+    fn run_blur(&mut self, id: ModuleId, def: &ModuleDef, values: &[f32], size: [u32; 2], encoder: &mut wgpu::CommandEncoder) {
+        let (mode, _, view) = self.jack((id, 0), 0.0);
+        let input = match view {
+            Some((view, _)) if mode == 1.0 => (view, size),
+            _ => (self.gpu.dummy.view.clone(), [1, 1]),
+        };
+        let params = BlurParams {
+            radius: self.modulated(id, def, values, 0) * 64.0 * size[1] as f32 / 1080.0,
+            glow: values[1] >= 0.5,
+            amount: self.modulated(id, def, values, 2),
+            threshold: values[3],
+        };
+        let Some(Slot { instance: Instance::Blur { out, scratch }, .. }) = self.slots.get(&id) else { return };
+        self.gpu.blur.run(encoder, (&input.0, input.1), out, scratch, params);
+    }
+
     fn render_frame(&mut self, frames: &async_channel::Sender<FrameBundle>) {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
@@ -430,14 +543,15 @@ impl Renderer {
         let time = now.duration_since(self.start).as_secs_f64();
         let size = self.size();
         self.gpu.blitter.begin_frame();
+        self.gpu.blur.begin_frame();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let mut events = Vec::new();
         let recording_sound = self.recorder.as_ref().is_some_and(Recorder::records_audio);
         self.recorded_sound.clear();
-        let (audio, rate) = match self.audio.as_mut().and_then(|source| { source.poll(); source.input() }) {
-            Some(input) => (Some(input.analyze(recording_sound.then_some(&mut self.recorded_sound))), Some(input.sample_rate)),
-            None => (None, None),
-        };
+        let mut input = self.audio.as_mut().and_then(|source| { source.poll(); source.input() });
+        let audio = input.as_mut().map(|input| input.analyze(recording_sound.then_some(&mut self.recorded_sound)));
+        let rate = input.as_ref().map(|input| input.sample_rate);
+        if self.shaders_hear { self.feed.update(input.as_deref(), audio, dt, time, &self.gpu); }
         if let Some(recorder) = &mut self.recorder {
             recorder.push_audio(rate.map(|rate| (self.recorded_sound.as_slice(), rate)), now);
         }
@@ -450,6 +564,7 @@ impl Renderer {
             let values = module.values.clone();
             let Some(kind) = self.slots.get(&id).map(|s| match s.instance {
                 Instance::Shader(_) => 0, Instance::Control { .. } => 1, Instance::Source { .. } => 2, Instance::Output => 3,
+                Instance::Blur { .. } => 4,
             }) else { continue };
             match kind {
                 0 => self.run_shader(id, &def, &values, time, size, &mut encoder),
@@ -471,6 +586,7 @@ impl Renderer {
                         slot.report(id, result, &mut events);
                     }
                 }
+                4 => self.run_blur(id, &def, &values, size, &mut encoder),
                 _ => (),
             }
         }
@@ -521,6 +637,7 @@ impl Renderer {
             let amount = def.amount_slot(i).map_or(0.0, |s| values[s]);
             u[PARAM_SLOT + i] = [values[i], amount, p.min, p.max];
         }
+        if def.audio { u[AUDIO_SLOT..AUDIO_SLOT + 2].copy_from_slice(&self.feed.uniforms); }
         let gpu = &self.gpu;
         let Some(Slot { instance: Instance::Shader(inst), .. }) = self.slots.get_mut(&id) else { return };
         if let Some(ring) = &inst.history { u[1] = [self.frame as f32, ring.head as f32, ring.frames() as f32, 0.0]; }
@@ -539,12 +656,21 @@ impl Renderer {
             inst.cache = Some((key, group));
         }
         let targets: Vec<&wgpu::TextureView> = inst.outputs.iter().map(|o| &o.view).collect();
-        let mut pass = begin_pass(encoder, &targets, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
-        if let (Some(pipeline), Some((_, group))) = (&inst.pipeline, &inst.cache) {
+        let (background, pipeline, vertices, instances) = match def.geometry {
+            Some(g) => {
+                let vertices = shader::draw_count(g.primitive, g.vertices.resolve(values).min(MAX_VERTICES));
+                let pipeline = if values[g.blend] >= 0.5 { &inst.over } else { &inst.pipeline };
+                (f64::from(values[g.background]), pipeline, vertices, g.instances.resolve(values).min(MAX_VERTICES))
+            }
+            None => (0.0, &inst.pipeline, 3, 1),
+        };
+        let clear = wgpu::Color { r: background, g: background, b: background, a: 1.0 };
+        let mut pass = begin_pass(encoder, &targets, wgpu::LoadOp::Clear(clear));
+        if let (Some(pipeline), Some((_, group))) = (pipeline, &inst.cache) {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &inst.group0, &[]);
             pass.set_bind_group(1, group, &[]);
-            pass.draw(0..3, 0..1);
+            pass.draw(0..vertices, 0..instances);
         }
     }
 

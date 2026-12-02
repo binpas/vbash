@@ -3,6 +3,7 @@
 //! The vbash video engine: renders a patch on its own wgpu device and thread,
 //! and sends back preview images, the main image, and events.
 
+mod blur;
 mod frame;
 pub mod gpu;
 pub mod natives;
@@ -43,6 +44,8 @@ pub enum EngineMsg {
     SetFormat(Format),
     /// Read the full-resolution main image back every frame.
     FullReadback(bool),
+    /// The audio input: a device name, empty for the default input, or "System output".
+    SetAudioDevice(String),
     StartRecording(PathBuf),
     StopRecording,
     Shutdown,

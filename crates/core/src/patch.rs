@@ -353,7 +353,7 @@ pub(crate) mod tests {
             integer: false, choices: Vec::new(), cv: true };
         Arc::new(ModuleDef { id: "lfo".into(), name: "LFO".into(), category: Category::Control, description: String::new(),
             inputs: Vec::new(), params: vec![rate], outputs: vec![PortDef { name: "out".into(), kind: PortKind::Control, default: 0.0 }],
-            history: None, settings: Vec::new(), body: Body::Native(Native::Lfo), revision: 0 })
+            history: None, settings: Vec::new(), body: Body::Native(Native::Lfo), revision: 0, audio: false, geometry: None })
     }
 
     fn add(patch: &mut Patch, def: &Arc<ModuleDef>) -> ModuleId {

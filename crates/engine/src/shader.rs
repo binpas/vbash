@@ -9,14 +9,18 @@
 
 use std::fmt::Write as _;
 
-use vbash_core::def::{Body, HistorySource, ModuleDef, PortKind};
+use vbash_core::def::{Body, HistorySource, ModuleDef, PortKind, Primitive};
 
-/// Uniform slots: 0 frame, 1 history, 2.. jacks, 16.. params.
+/// Uniform slots: 0 frame, 1 history, 2.. jacks, 16.. params, 48..50 audio.
 pub const UNIFORM_SLOTS: usize = 64;
 pub const JACK_SLOT: usize = 2;
 pub const PARAM_SLOT: usize = 16;
+/// `(level, low, mid, high)` and `(beat, beat count, seconds since the beat, 0)`.
+pub const AUDIO_SLOT: usize = 48;
 /// The texture binding of the history ring in group 1.
 pub const HISTORY_BINDING: u32 = 15;
+/// The audio texture in group 0: row 0 the waveform (r left, g right), row 1 the log spectrum.
+pub const AUDIO_BINDING: u32 = 2;
 
 pub fn source(def: &ModuleDef) -> &str {
     match &def.body { Body::Shader(source) => source, Body::Native(_) => "" }
@@ -33,6 +37,21 @@ pub fn generate(def: &ModuleDef) -> String {
     }
     if def.history.is_some() {
         let _ = writeln!(s, "@group(1) @binding({HISTORY_BINDING}) var vb_hist: texture_2d_array<f32>;");
+    }
+    if def.audio {
+        let _ = writeln!(s, "@group(0) @binding({AUDIO_BINDING}) var vb_audio: texture_2d<f32>;");
+        let (a, b) = (AUDIO_SLOT, AUDIO_SLOT + 1);
+        let _ = write!(s, "\
+fn audio_wave(t: f32) -> vec2f {{ return textureSampleLevel(vb_audio, vb_samp, vec2f(t, 0.25), 0.0).rg; }}
+fn audio_spectrum(f: f32) -> f32 {{ return textureSampleLevel(vb_audio, vb_samp, vec2f(f, 0.75), 0.0).r; }}
+fn audio_level() -> f32 {{ return vb_u[{a}].x; }}
+fn audio_low() -> f32 {{ return vb_u[{a}].y; }}
+fn audio_mid() -> f32 {{ return vb_u[{a}].z; }}
+fn audio_high() -> f32 {{ return vb_u[{a}].w; }}
+fn audio_beat() -> bool {{ return vb_u[{b}].x > 0.5; }}
+fn beat_count() -> u32 {{ return u32(vb_u[{b}].y); }}
+fn since_beat() -> f32 {{ return vb_u[{b}].z; }}
+");
     }
     s.push_str(concat!(
         "fn vb_time() -> f32 { return vb_u[0].z; }\n",
@@ -76,6 +95,10 @@ pub fn generate(def: &ModuleDef) -> String {
             "}\n",
         ));
     }
+    if let Some(g) = def.geometry {
+        s.push_str(&geometry_entry(g.primitive));
+        return s;
+    }
     s.push_str("struct Out {\n");
     for p in &def.outputs {
         let ty = if p.kind == PortKind::Rgb { "vec3f" } else { "f32" };
@@ -102,6 +125,75 @@ pub fn generate(def: &ModuleDef) -> String {
     }
     s.push_str("    return t;\n}\n");
     s
+}
+
+/// The entry points of a geometry module: each primitive becomes screen-aligned
+/// quads around the author's `vertex(v, i)` points, with a one-pixel soft edge.
+fn geometry_entry(primitive: Primitive) -> String {
+    let mut s = String::from("\
+struct Point { position: vec2f, color: vec3f, alpha: f32, width: f32 }
+struct VbVary { @builtin(position) pos: vec4f, @location(0) color: vec4f, @location(1) local: vec2f, @location(2) half: f32 }
+fn vb_px(p: vec2f) -> vec2f { return vec2f(p.x / vb_aspect() + 0.5, p.y + 0.5) * vb_u[0].xy; }
+fn vb_clip(px: vec2f) -> vec4f { return vec4f(px.x / vb_u[0].x * 2.0 - 1.0, 1.0 - px.y / vb_u[0].y * 2.0, 0.0, 1.0); }
+fn vb_half(width: f32) -> f32 { return max(width * vb_u[0].y / 1080.0, 1.0) * 0.5; }
+@fragment fn vb_fs(v: VbVary) -> @location(0) vec4f {
+    let a = v.color.a * clamp(v.half - length(v.local) + 0.5, 0.0, 1.0);
+    return vec4f(v.color.rgb * a, a);
+}
+@vertex fn vb_vs(@builtin(vertex_index) idx: u32, @builtin(instance_index) inst: u32) -> VbVary {
+    var v: VbVary;
+");
+    let body = match primitive {
+        Primitive::Lines | Primitive::LineStrip => {
+            let (va, vb) = if primitive == Primitive::Lines { ("seg * 2u", "seg * 2u + 1u") } else { ("seg", "seg + 1u") };
+            format!("    let seg = idx / 6u;
+    var corners = array<vec2f, 6>(vec2f(0.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(0.0, -1.0), vec2f(1.0, 1.0), vec2f(0.0, 1.0));
+    let c = corners[idx % 6u];
+    let a = vertex({va}, inst);
+    let b = vertex({vb}, inst);
+    let pa = vb_px(a.position);
+    let pb = vb_px(b.position);
+    let hw = vb_half(mix(a.width, b.width, c.x));
+    let reach = hw + 1.0;
+    let span = length(pb - pa);
+    let d = select(vec2f(1.0, 0.0), (pb - pa) / span, span > 1e-4);
+    let n = vec2f(-d.y, d.x);
+    v.pos = vb_clip(mix(pa, pb, c.x) + d * (c.x * 2.0 - 1.0) * reach + n * c.y * reach);
+    v.color = mix(vec4f(a.color, a.alpha), vec4f(b.color, b.alpha), c.x);
+    v.local = vec2f(0.0, c.y * reach);
+    v.half = hw;
+")
+        }
+        Primitive::Points => "    var corners = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+    let c = corners[idx % 6u];
+    let p = vertex(idx / 6u, inst);
+    let hw = vb_half(p.width);
+    let reach = hw + 1.0;
+    v.pos = vb_clip(vb_px(p.position) + c * reach);
+    v.color = vec4f(p.color, p.alpha);
+    v.local = c * reach;
+    v.half = hw;
+".to_owned(),
+        Primitive::Triangles => "    let p = vertex(idx, inst);
+    v.pos = vb_clip(vb_px(p.position));
+    v.color = vec4f(p.color, p.alpha);
+    v.local = vec2f(0.0);
+    v.half = 1e6;
+".to_owned(),
+    };
+    s.push_str(&body);
+    s.push_str("    return v;\n}\n");
+    s
+}
+
+/// How many vertices a geometry module draws for `vertices` author vertices.
+pub fn draw_count(primitive: Primitive, vertices: u32) -> u32 {
+    match primitive {
+        Primitive::Lines => vertices / 2 * 6,
+        Primitive::LineStrip => vertices.saturating_sub(1) * 6,
+        Primitive::Points => vertices * 6,
+        Primitive::Triangles => vertices - vertices % 3,
+    }
 }
 
 /// Parses and validates the generated shader. Errors carry the author's line numbers.
@@ -141,5 +233,19 @@ mod tests {
         let def = parse_shader("bad.wgsl", text).unwrap();
         let error = validate(&def).unwrap_err();
         assert!(error.contains("bad.wgsl:9:"), "{error}");
+    }
+
+    fn scope(audio: bool) -> String {
+        format!("//! id = \"wave\"\n//! name = \"Wave\"\n//! category = \"generator\"\n//! audio = {audio}\n\
+            //! [[outputs]]\n//! name = \"out\"\n//! kind = \"mono\"\n\
+            fn render(uv: vec2f) -> Out {{ var o: Out; o.out = audio_wave(uv.x).x + audio_spectrum(uv.x) + audio_level() \
+            + select(0.0, 1.0, audio_beat()) + f32(beat_count()) + since_beat(); return o; }}\n")
+    }
+
+    #[test]
+    fn audio_helpers_exist_only_with_audio() {
+        validate(&parse_shader("wave.wgsl", &scope(true)).unwrap()).unwrap();
+        let error = validate(&parse_shader("wave.wgsl", &scope(false)).unwrap()).unwrap_err();
+        assert!(error.contains("audio_wave"), "{error}");
     }
 }

@@ -39,6 +39,9 @@ pub struct AudioInput {
     /// Left and right of each frame; mono inputs repeat the one channel.
     frames: rtrb::Consumer<[f32; 2]>,
     analyzer: Analyzer,
+    /// The newest stereo frames for shaders, circular; `wave_head` is the oldest.
+    wave: Vec<[f32; 2]>,
+    wave_head: usize,
     _stop: mpsc::Sender<()>,
 }
 
@@ -136,7 +139,7 @@ impl AudioSource {
         let device = std::mem::take(device);
         *self = match result {
             Ok(Started { sample_rate, frames, stop }) => Self::Open(AudioInput { device, sample_rate, frames,
-                analyzer: Analyzer::new(sample_rate as f32), _stop: stop }),
+                analyzer: Analyzer::new(sample_rate as f32), wave: vec![[0.0; 2]; WAVE], wave_head: 0, _stop: stop }),
             Err(error) => Self::Failed { device, error },
         };
     }
@@ -163,6 +166,11 @@ impl AudioSource {
     }
 }
 
+/// How many stereo frames the waveform keeps for shaders.
+pub const WAVE: usize = 1024;
+/// Log-spaced spectrum bins for shaders, 20 Hz to 20 kHz.
+pub const SPECTRUM: usize = 1024;
+
 impl AudioInput {
     /// Drains the ring and analyses the newest 2048 samples. With `record`,
     /// the drained frames are appended to it as interleaved stereo.
@@ -172,11 +180,19 @@ impl AudioInput {
             let (a, b) = chunk.as_slices();
             for &[left, right] in a.iter().chain(b) {
                 self.analyzer.push_sample(0.5 * (left + right));
+                self.wave[self.wave_head] = [left, right];
+                self.wave_head = (self.wave_head + 1) % WAVE;
                 if let Some(record) = record.as_deref_mut() { record.extend([left, right]); }
             }
             chunk.commit_all();
         }
         self.analyzer.analyze()
+    }
+
+    /// The newest stereo frames, oldest first, and the log spectrum of the last analysis.
+    pub fn shader_data(&self, wave: &mut [[f32; 2]], spectrum: &mut [f32]) {
+        for (out, frame) in wave.iter_mut().zip(self.wave[self.wave_head..].iter().chain(&self.wave[..self.wave_head])) { *out = *frame; }
+        self.analyzer.log_spectrum(spectrum);
     }
 }
 
@@ -219,9 +235,29 @@ impl Analyzer {
             // A full-scale sine through the Hann window peaks at N/4.
             self.spectrum[a..=b].iter().map(|c| c.norm()).sum::<f32>() / (b - a + 1) as f32 * 4.0 / WINDOW as f32
         };
-        AudioLevels { level: rms, low: band(20.0, 250.0), mid: band(250.0, 2000.0), high: band(2000.0, 8000.0) }
+        let edge = |k: usize| BAND_LOW * (BAND_HIGH / BAND_LOW).powf(k as f32 / BANDS as f32);
+        let bands = std::array::from_fn(|k| band(edge(k), edge(k + 1)));
+        AudioLevels { level: rms, low: band(20.0, 250.0), mid: band(250.0, 2000.0), high: band(2000.0, 8000.0), bands }
+    }
+
+    /// The magnitude of the last analysis at log-spaced frequencies from 20 Hz to 20 kHz.
+    pub fn log_spectrum(&self, out: &mut [f32]) {
+        let bin_hz = self.sample_rate / WINDOW as f32;
+        let last = (self.spectrum.len() - 1) as f32;
+        let steps = (out.len().max(2) - 1) as f32;
+        for (i, value) in out.iter_mut().enumerate() {
+            let k = (20.0 * 1000_f32.powf(i as f32 / steps) / bin_hz).min(last);
+            let (a, t) = (k.floor() as usize, k.fract());
+            let b = (a + 1).min(self.spectrum.len() - 1);
+            *value = (self.spectrum[a].norm() * (1.0 - t) + self.spectrum[b].norm() * t) * 4.0 / WINDOW as f32;
+        }
     }
 }
+
+/// The Spectrum module's bands: nine log-spaced bands from 40 Hz to 16 kHz.
+pub const BANDS: usize = 9;
+const BAND_LOW: f32 = 40.0;
+const BAND_HIGH: f32 = 16000.0;
 
 /// How fast the auto-level peak falls back, in seconds.
 const AUTO_LEVEL: f32 = 4.0;
@@ -231,18 +267,68 @@ const FLOOR: f32 = 0.003;
 const BEAT_LOCKOUT: f64 = 0.25;
 const BEAT_LENGTH: f64 = 0.1;
 
-/// Slots: gain dB, release s. Outputs: level, low, mid, high, beat.
-///
-/// Each output is its amplitude over a peak that falls back over a few
-/// seconds, so it swings 0..1 with the music at any playback volume.
+/// Auto-levelled envelope followers: each channel over a peak that falls back
+/// over a few seconds, so it swings 0..1 with the music at any playback volume.
+#[derive(Clone, Copy)]
+pub struct Follower<const N: usize> {
+    peaks: [f32; N],
+    smooth: [f32; N],
+}
+
+impl<const N: usize> Default for Follower<N> {
+    fn default() -> Self { Self { peaks: [0.0; N], smooth: [0.0; N] } }
+}
+
+impl<const N: usize> Follower<N> {
+    /// One frame: instant attack, release over `release` seconds, `gain` as a factor.
+    pub fn step(&mut self, raw: [f32; N], gain: f32, release: f32, dt: f32) -> [f32; N] {
+        let fall = (-dt / release.max(0.01)).exp();
+        let peak_fall = (-dt / AUTO_LEVEL).exp();
+        for ((peak, smooth), amplitude) in self.peaks.iter_mut().zip(&mut self.smooth).zip(raw) {
+            *peak = amplitude.max(*peak * peak_fall).max(FLOOR);
+            let x = (amplitude / *peak * gain).clamp(0.0, 1.0);
+            *smooth = if x >= *smooth { x } else { x + (*smooth - x) * fall };
+        }
+        self.smooth
+    }
+
+    pub fn peak(&self, channel: usize) -> f32 { self.peaks[channel] }
+}
+
+/// Beats: the low band rising well above its recent mean.
 #[derive(Default)]
-pub struct AudioModule {
-    peaks: [f32; 4],
-    smooth: [f32; 4],
-    /// The raw low band: its last value and its one-second mean.
+pub struct Beat {
     low_last: f32,
     low_mean: f32,
-    last_beat: Option<f64>,
+    last: Option<f64>,
+    count: u32,
+}
+
+impl Beat {
+    /// `low` is the raw low band, `low_peak` its auto-level peak.
+    pub fn step(&mut self, low: f32, low_peak: f32, time: f64, dt: f32) {
+        let ready = self.last.is_none_or(|beat| time - beat >= BEAT_LOCKOUT);
+        if ready && low > self.low_last && low > 1.5 * self.low_mean && low > 0.3 * low_peak {
+            self.last = Some(time);
+            self.count = self.count.wrapping_add(1);
+        }
+        self.low_mean += (low - self.low_mean) * (1.0 - (-dt).exp());
+        self.low_last = low;
+    }
+
+    pub fn on(&self, time: f64) -> bool { self.last.is_some_and(|beat| time - beat < BEAT_LENGTH) }
+
+    pub fn count(&self) -> u32 { self.count }
+
+    /// Seconds since the last beat; large before the first.
+    pub fn since(&self, time: f64) -> f32 { self.last.map_or(1e6, |beat| (time - beat) as f32) }
+}
+
+/// Slots: gain dB, release s. Outputs: level, low, mid, high, beat.
+#[derive(Default)]
+pub struct AudioModule {
+    follower: Follower<4>,
+    beat: Beat,
 }
 
 impl ControlModule for AudioModule {
@@ -251,25 +337,28 @@ impl ControlModule for AudioModule {
             outputs.fill(0.0);
             return;
         };
-        let gain = 10_f32.powf(values[0] / 20.0);
-        let fall = (-t.dt / values[1].max(0.01)).exp();
-        let peak_fall = (-t.dt / AUTO_LEVEL).exp();
-        let raw = [levels.level, levels.low, levels.mid, levels.high];
-        for ((peak, smooth), amplitude) in self.peaks.iter_mut().zip(&mut self.smooth).zip(raw) {
-            *peak = amplitude.max(*peak * peak_fall).max(FLOOR);
-            let x = (amplitude / *peak * gain).clamp(0.0, 1.0);
-            *smooth = if x >= *smooth { x } else { x + (*smooth - x) * fall };
-        }
-        // A beat is the low band rising well above its recent mean.
-        let low = levels.low;
-        let ready = self.last_beat.is_none_or(|beat| t.time - beat >= BEAT_LOCKOUT);
-        if ready && low > self.low_last && low > 1.5 * self.low_mean && low > 0.3 * self.peaks[1] {
-            self.last_beat = Some(t.time);
-        }
-        self.low_mean += (low - self.low_mean) * (1.0 - (-t.dt).exp());
-        self.low_last = low;
-        outputs[..4].copy_from_slice(&self.smooth);
-        outputs[4] = if self.last_beat.is_some_and(|beat| t.time - beat < BEAT_LENGTH) { 1.0 } else { 0.0 };
+        let smooth = self.follower.step([levels.level, levels.low, levels.mid, levels.high], 10_f32.powf(values[0] / 20.0),
+            values[1], t.dt);
+        self.beat.step(levels.low, self.follower.peak(1), t.time, t.dt);
+        outputs[..4].copy_from_slice(&smooth);
+        outputs[4] = if self.beat.on(t.time) { 1.0 } else { 0.0 };
+    }
+}
+
+/// Slots: gain dB, release s. Outputs: nine bands from 40 Hz to 16 kHz.
+#[derive(Default)]
+pub struct SpectrumModule {
+    follower: Follower<BANDS>,
+}
+
+impl ControlModule for SpectrumModule {
+    fn process(&mut self, t: &FrameTime, values: &[f32], _: &[Option<f32>], outputs: &mut [f32]) {
+        let Some(levels) = t.audio else {
+            outputs.fill(0.0);
+            return;
+        };
+        let bands = self.follower.step(levels.bands, 10_f32.powf(values[0] / 20.0), values[1], t.dt);
+        outputs[..BANDS].copy_from_slice(&bands);
     }
 }
 
@@ -325,5 +414,25 @@ mod tests {
             let (min, max) = beat.iter().fold((1.0f32, 0.0f32), |(lo, hi), r| (lo.min(r[1]), hi.max(r[1])));
             assert!(max > 0.9 && min < 0.4, "low only moved {min:.2}..{max:.2}");
         }
+    }
+
+    fn sine(hz: f32, samples: usize) -> Analyzer {
+        let mut analyzer = Analyzer::new(RATE);
+        for n in 0..samples { analyzer.push_sample(0.8 * (std::f32::consts::TAU * hz * n as f32 / RATE).sin()); }
+        analyzer
+    }
+
+    #[test]
+    fn bands_and_log_spectrum_find_the_tone() {
+        let levels = sine(100.0, 4096).analyze();
+        let loudest = (0..BANDS).max_by(|&a, &b| levels.bands[a].total_cmp(&levels.bands[b])).unwrap();
+        assert_eq!(loudest, 1, "{:?}", levels.bands);
+        let mut analyzer = sine(1000.0, 4096);
+        analyzer.analyze();
+        let mut spectrum = vec![0.0; SPECTRUM];
+        analyzer.log_spectrum(&mut spectrum);
+        let peak = (0..SPECTRUM).max_by(|&a, &b| spectrum[a].total_cmp(&spectrum[b])).unwrap();
+        let hz = 20.0 * 1000_f32.powf(peak as f32 / (SPECTRUM - 1) as f32);
+        assert!((hz - 1000.0).abs() < 50.0, "peak at {hz} Hz");
     }
 }

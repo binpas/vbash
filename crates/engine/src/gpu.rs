@@ -155,7 +155,7 @@ impl Blitter {
             label: Some("blit"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
         });
         let pipelines = [FIELD, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().map(|format| {
-            (format, render_pipeline(device, &pipeline_layout, &module, ("vs", "fs"), &[format], "blit"))
+            (format, render_pipeline(device, &pipeline_layout, &module, ("vs", "fs"), &[format], None, "blit"))
         }).collect();
         let arena = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blit uniforms"), size: BLIT_SLOTS * SLOT, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -200,7 +200,7 @@ impl Blitter {
 pub fn texture_entry(binding: u32, dimension: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
         ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: dimension,
             multisampled: false },
         count: None,
@@ -210,17 +210,17 @@ pub fn texture_entry(binding: u32, dimension: wgpu::TextureViewDimension) -> wgp
 pub fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
 }
 
 pub fn render_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule,
-    (vs, fs): (&str, &str), formats: &[wgpu::TextureFormat], label: &str) -> wgpu::RenderPipeline
+    (vs, fs): (&str, &str), formats: &[wgpu::TextureFormat], blend: Option<wgpu::BlendState>, label: &str) -> wgpu::RenderPipeline
 {
     let targets: Vec<_> = formats.iter().map(|&format| Some(wgpu::ColorTargetState {
-        format, blend: None, write_mask: wgpu::ColorWrites::ALL,
+        format, blend, write_mask: wgpu::ColorWrites::ALL,
     })).collect();
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
@@ -245,6 +245,18 @@ pub fn begin_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, views: &[&wgpu::Tex
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &attachments, ..Default::default() })
 }
 
+/// The half-float bits of `x`, rounded to nearest; tiny values flush to zero.
+pub fn f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x7f_ffff;
+    if exponent >= 31 { return sign | 0x7c00; }
+    if exponent <= 0 { return sign; }
+    let half = sign | ((exponent as u16) << 10) | (mantissa >> 13) as u16;
+    if mantissa & 0x1000 != 0 { half + 1 } else { half }
+}
+
 /// Fills a texture with one grey level.
 pub fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, value: f32) {
     let v = f64::from(value);
@@ -258,9 +270,12 @@ pub struct Gpu {
     pub dummy: OutputTex,
     /// A 1×1 black layer array for modules without history.
     pub dummy_array: wgpu::TextureView,
+    /// The audio for shaders: row 0 the waveform, row 1 the log spectrum.
+    pub audio: OutputTex,
     /// Linear, clamp to edge.
     pub sampler: wgpu::Sampler,
     pub blitter: Blitter,
+    pub blur: crate::blur::Kawase,
 }
 
 impl Gpu {
@@ -286,9 +301,12 @@ impl Gpu {
             dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default()
         });
         let blitter = Blitter::new(&device, &queue, &sampler);
+        let blur = crate::blur::Kawase::new(&device, &queue, &sampler);
+        let audio = OutputTex::field(&device, [crate::natives::audio::WAVE as u32, 2]);
         let mut encoder = device.create_command_encoder(&Default::default());
         clear(&mut encoder, &dummy.view, 0.0);
+        clear(&mut encoder, &audio.view, 0.0);
         queue.submit([encoder.finish()]);
-        Self { device, queue, dummy, dummy_array, sampler, blitter }
+        Self { device, queue, dummy, dummy_array, sampler, blitter, blur, audio }
     }
 }

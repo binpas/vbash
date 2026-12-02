@@ -42,10 +42,12 @@ fn movie_plays() {
 }
 
 /// Records `patch` for 2 s, `settle` after loading it, and returns the Recording note and gst-discoverer's report.
+/// The audio input is `VBASH_AUDIO_DEVICE`, or the system output.
 fn record(patch: Patch, settle: Duration, name: &str) -> (Option<String>, String) {
     let path = build_dir().join(name);
     let _ = std::fs::remove_file(&path);
     let engine = Engine::spawn(Format { width: 320, height: 180, fps: 30 }).unwrap();
+    if let Ok(device) = std::env::var("VBASH_AUDIO_DEVICE") { engine.send(EngineMsg::SetAudioDevice(device)); }
     engine.send(EngineMsg::Load(Arc::new(patch)));
     std::thread::sleep(settle);
     engine.send(EngineMsg::StartRecording(path.clone()));
@@ -94,16 +96,13 @@ fn seconds(report: &str) -> f64 {
     text.split(':').fold(0.0, |total, part| total * 60.0 + part.parse::<f64>().unwrap_or(0.0))
 }
 
-/// Records the Audio module's device: `VBASH_AUDIO_DEVICE`, or the system output.
+/// Records the sound of the audio input while an Audio module is in the patch.
 #[test]
 #[ignore = "needs an audio session, an AAC encoder and gst-discoverer-1.0"]
 fn recording_includes_the_audio_module_sound() {
     let registry = Registry::builtins();
     let mut patch = ramps_patch(&registry);
     patch.apply(Edit::Add { kind: registry.get("audio").unwrap(), position: None }).unwrap();
-    let device = std::env::var("VBASH_AUDIO_DEVICE").unwrap_or_else(|_| "System output".to_owned());
-    let audio = patch.modules[2].id;
-    patch.apply(Edit::SetSetting { module: audio, key: "device".into(), value: device }).unwrap();
     // The input takes about two seconds to start.
     let (note, report) = record(patch, Duration::from_secs(3), "record-audio-test.mp4");
     assert_eq!(note, None);

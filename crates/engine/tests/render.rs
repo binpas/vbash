@@ -8,7 +8,7 @@ use vbash_core::{
     def::parse_shader,
     patch::{Edit, ModuleId, Patch},
 };
-use vbash_engine::{registry::Registry, Engine, EngineMsg, Format, FrameBundle};
+use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle};
 
 const W: u32 = 64;
 const H: u32 = 36;
@@ -158,4 +158,126 @@ fn feedback_decays_by_its_amount() {
         if now.1 == 0 { break; }
     }
     assert!(pairs >= 2, "saw {pairs} decaying frame pairs");
+}
+
+/// White in columns 28..=36.
+const BAR: &str = "//! id = \"bar\"\n//! name = \"Bar\"\n//! category = \"generator\"\n\
+//! [[outputs]]\n//! name = \"out\"\n//! kind = \"mono\"\n\
+fn render(uv: vec2f) -> Out { var o: Out; let x = floor(uv.x * vb_resolution().x); o.out = select(0.0, 1.0, x >= 28.0 && x <= 36.0); return o; }\n";
+
+#[test]
+fn blur_softens_a_bar_and_radius_zero_passes_it() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    patch.apply(Edit::Add { kind: Arc::new(parse_shader("bar.wgsl", BAR).unwrap()), position: None }).unwrap();
+    let dot = patch.modules[0].id;
+    let blur = add(&mut patch, &registry, "blur");
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (dot, "out"), (blur, "in"));
+    connect(&mut patch, (blur, "out"), (output, "in"));
+    set(&mut patch, blur, "radius", 1.0);
+    load(&engine, &patch);
+    let bundle = settled(&engine);
+    let row: Vec<u8> = (0..W).map(|x| pixel(&bundle, x, 18)[0]).collect();
+    // The edges soften outward and inward, and far pixels stay black.
+    assert!(row[32] > 128 && row[36] < 255 && row[28] < 255, "{row:?}");
+    for x in 37..40 { assert!(row[x] > 0 && row[x + 1] <= row[x], "{row:?}"); }
+    for x in 25..28 { assert!(row[x] > 0 && row[x - 1] <= row[x], "{row:?}"); }
+    assert_eq!(row[5], 0, "{row:?}");
+    set(&mut patch, blur, "radius", 0.0);
+    load(&engine, &patch);
+    let bundle = settled(&engine);
+    assert_eq!(pixel(&bundle, 32, 18)[0], 255);
+    assert_eq!(pixel(&bundle, 37, 18)[0], 0);
+}
+
+const LISTENER: &str = "//! id = \"listener\"\n//! name = \"Listener\"\n//! category = \"generator\"\n//! audio = true\n\
+//! [[outputs]]\n//! name = \"out\"\n//! kind = \"mono\"\n\
+fn render(uv: vec2f) -> Out { var o: Out; o.out = audio_wave(uv.x).x + audio_spectrum(uv.x) + audio_level() + since_beat() * 0.0; return o; }\n";
+
+#[test]
+fn audio_shaders_build_and_run() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    patch.apply(Edit::Add { kind: Arc::new(parse_shader("listener.wgsl", LISTENER).unwrap()), position: None }).unwrap();
+    let listener = patch.modules[0].id;
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (listener, "out"), (output, "in"));
+    load(&engine, &patch);
+    for _ in 0..10 {
+        let bundle = next(&engine);
+        let errors: Vec<_> = bundle.events.iter().filter(|e| matches!(e, EngineEvent::ModuleError { .. })).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}
+
+/// A geometry module with `vertices` of `primitive`; `body` returns the `Point` of vertex `v`.
+fn geometry(primitive: &str, vertices: u32, body: &str) -> Arc<vbash_core::def::ModuleDef> {
+    let text = format!("//! id = \"shape_{primitive}\"\n//! name = \"G\"\n//! category = \"generator\"\n//! type = \"geometry\"\n\
+        //! geometry = {{ primitive = \"{primitive}\", vertices = {vertices} }}\n\
+        //! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n\
+        fn vertex(v: u32, i: u32) -> Point {{ {body} }}\n");
+    Arc::new(parse_shader("g.wgsl", &text).unwrap())
+}
+
+fn draw(kind: Arc<vbash_core::def::ModuleDef>) -> FrameBundle {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    patch.apply(Edit::Add { kind, position: None }).unwrap();
+    let shape = patch.modules[0].id;
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (shape, "out"), (output, "in"));
+    load(&engine, &patch);
+    settled(&engine)
+}
+
+#[test]
+fn geometry_draws_a_thick_line_and_a_round_point() {
+    // From x = -0.25·aspect to +0.25·aspect (pixels 16..48), 120 px wide at 1080 rows: 4 px here.
+    let line = draw(geometry("lines", 2,
+        "let x = select(-0.25, 0.25, v == 1u) * vb_aspect(); return Point(vec2f(x, 0.0), vec3f(1.0), 1.0, 120.0);"));
+    assert_eq!(pixel(&line, 32, 18)[0], 255);
+    assert_eq!(pixel(&line, 20, 18)[0], 255);
+    assert_eq!(pixel(&line, 4, 18)[0], 0);
+    assert_eq!(pixel(&line, 32, 10)[0], 0);
+    // A 300 px point at the centre: 10 px here.
+    let point = draw(geometry("points", 1, "return Point(vec2f(0.0), vec3f(1.0), 1.0, 300.0);"));
+    assert_eq!(pixel(&point, 32, 18)[0], 255);
+    assert_eq!(pixel(&point, 32, 4)[0], 0);
+    // Round: (27, 13) is inside a 10 px square around the centre but 6.4 px away, outside the circle.
+    assert!(pixel(&point, 27, 13)[0] < 64, "{:?}", pixel(&point, 27, 13));
+}
+
+/// Rutt-Etra lines lifted by a white `z` times displace 0.25, or flat with `z` unpatched (the black input):
+/// the column at x = 32, rows 26..36.
+fn rutt_etra_bottom(lifted: bool) -> Vec<u8> {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let osc = add(&mut patch, &registry, "oscillator");
+    let rutt = add(&mut patch, &registry, "rutt_etra");
+    let output = add(&mut patch, &registry, "output");
+    set(&mut patch, osc, "shape", 3.0);
+    set(&mut patch, osc, "freq", 0.0);
+    set(&mut patch, rutt, "lines", 16.0);
+    set(&mut patch, rutt, "points", 64.0);
+    set(&mut patch, rutt, "displace", 0.25);
+    set(&mut patch, rutt, "color", 1.0);
+    if lifted { connect(&mut patch, (osc, "out"), (rutt, "z")); }
+    connect(&mut patch, (rutt, "out"), (output, "in"));
+    load(&engine, &patch);
+    let bundle = settled(&engine);
+    (26..H).map(|y| pixel(&bundle, 32, y)[0]).collect()
+}
+
+#[test]
+fn rutt_etra_lifts_lines_by_z() {
+    // 16 lines reach the bottom rows; lifted by a quarter of the frame (9 px), the bottom 8 rows go dark.
+    let flat = rutt_etra_bottom(false);
+    assert!(flat[7..].iter().any(|&b| b > 128), "{flat:?}");
+    let lifted = rutt_etra_bottom(true);
+    assert!(lifted[2..].iter().all(|&b| b == 0), "{lifted:?}");
 }

@@ -15,7 +15,14 @@ use crate::gpu::{Gpu, OutputTex};
 
 /// The audio analysis of this frame: linear amplitudes, where a full-scale sine is 1.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct AudioLevels { pub level: f32, pub low: f32, pub mid: f32, pub high: f32 }
+pub struct AudioLevels {
+    pub level: f32,
+    pub low: f32,
+    pub mid: f32,
+    pub high: f32,
+    /// Nine log-spaced bands from 40 Hz to 16 kHz.
+    pub bands: [f32; audio::BANDS],
+}
 
 pub struct FrameTime {
     /// Seconds since the last frame.
@@ -54,7 +61,8 @@ fn def(native: Native, id: &str, name: &str, category: Category, description: &s
     params: Vec<ParamDef>, outputs: Vec<PortDef>, settings: Vec<SettingDef>) -> ModuleDef
 {
     ModuleDef { id: id.into(), name: name.into(), category, description: description.into(), inputs, params, outputs,
-        history: None, settings, body: Body::Native(native), revision: 0 }
+        history: None, settings, body: Body::Native(native), revision: 0,
+        audio: matches!(native, Native::Audio | Native::Spectrum), geometry: None }
 }
 
 const FIT: [&str; 3] = ["stretch", "contain", "cover"];
@@ -67,11 +75,17 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![rate, choice("shape", "Shape", &["sine", "triangle", "saw", "square", "random"], 0.0), param("phase", "Phase", 0.0, 1.0, 0.0)],
             vec![port("out", PortKind::Control)], Vec::new()),
         def(Native::Audio, "audio", "Audio", Category::Control,
-            "Follows audio: overall level, low, mid and high bands, auto-levelled to swing 0 to 1 with the music, and a beat pulse on kicks.",
+            "Follows the audio input chosen in the toolbar: overall level, low, mid and high bands, auto-levelled to swing 0 to 1 with the music, and a beat pulse on kicks.",
             Vec::new(),
             vec![param("gain", "Gain dB", -24.0, 24.0, 0.0), param("release", "Release s", 0.01, 1.0, 0.2)],
             ["level", "low", "mid", "high", "beat"].iter().map(|n| port(n, PortKind::Control)).collect(),
-            vec![setting("device", "Input")]),
+            Vec::new()),
+        def(Native::Spectrum, "spectrum", "Spectrum", Category::Control,
+            "Nine frequency bands of the audio input, 40 Hz to 16 kHz, each auto-levelled to swing 0 to 1.",
+            Vec::new(),
+            vec![param("gain", "Gain dB", -24.0, 24.0, 0.0), param("release", "Release s", 0.01, 1.0, 0.2)],
+            (1..=audio::BANDS).map(|k| port(&format!("b{k}"), PortKind::Control)).collect(),
+            Vec::new()),
         def(Native::Camera, "camera", "Camera", Category::Source, "Live video from a camera.",
             Vec::new(), vec![choice("fit", "Fit", &FIT, 2.0)], vec![port("out", PortKind::Rgb)], vec![setting("device", "Camera")]),
         def(Native::Movie, "movie", "Movie", Category::Source, "Plays a movie in a loop, or shows a still image.",
@@ -79,6 +93,12 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![port("out", PortKind::Rgb)], vec![setting("path", "File")]),
         def(Native::Output, "output", "Output", Category::Output, "The main image: the output window and recordings show it.",
             vec![port("in", PortKind::Rgb)], Vec::new(), Vec::new(), Vec::new()),
+        def(Native::Blur, "blur", "Blur", Category::Processor,
+            "A soft blur, or a glow that blooms the bright parts back over the image.",
+            vec![port("in", PortKind::Rgb)],
+            vec![ParamDef { cv: true, ..param("radius", "Radius", 0.0, 1.0, 0.3) }, choice("mode", "Mode", &["blur", "glow"], 0.0),
+                ParamDef { cv: true, ..param("amount", "Amount", 0.0, 2.0, 1.0) }, param("threshold", "Threshold", 0.0, 1.0, 0.6)],
+            vec![port("out", PortKind::Rgb)], Vec::new()),
     ]
 }
 
@@ -86,6 +106,7 @@ pub fn control(native: Native) -> Option<Box<dyn ControlModule>> {
     match native {
         Native::Lfo => Some(Box::new(lfo::Lfo::default())),
         Native::Audio => Some(Box::new(audio::AudioModule::default())),
+        Native::Spectrum => Some(Box::new(audio::SpectrumModule::default())),
         _ => None,
     }
 }

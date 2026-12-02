@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "noise", "params": { "scale": 3.0, "speed": 0.4, "octaves": 3.0 }, "settings": {} },
+    { "id": 2, "kind": "colorize", "params": { "spread": 1.5, "hue": 0.55 }, "settings": {} },
+    { "id": 3, "kind": "rutt_etra", "params": { "lines": 90.0, "points": 360.0, "displace": 0.22, "tilt_y": 0.12, "tilt_x": -0.05, "zoom": 1.1, "width": 2.0 }, "settings": {} },
+    { "id": 4, "kind": "blur", "params": { "radius": 0.25, "mode": 1.0, "amount": 1.2, "threshold": 0.3 }, "settings": {} },
+    { "id": 5, "kind": "output", "params": {}, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 2, "port": "in" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "in" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "in" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "in" } }
+  ],
+  "midi": []
+}

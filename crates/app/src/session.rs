@@ -21,6 +21,8 @@ pub enum Command {
     Save,
     SaveAs(PathBuf),
     SetFormat(Format),
+    /// The audio input every audio-reactive module hears.
+    SetAudioDevice(String),
     ToggleOutput,
     ToggleRecording,
     LearnMode(bool),
@@ -39,6 +41,7 @@ struct Settings {
     height: Option<u32>,
     fps: Option<u32>,
     last_patch: Option<PathBuf>,
+    audio_device: Option<String>,
 }
 
 pub const NO_GPU: &str = "No GPU adapter found";
@@ -59,6 +62,8 @@ pub struct Session {
     pub path: Option<PathBuf>,
     pub modified: bool,
     pub format: Format,
+    /// The audio input: a device name, empty for the default input, or "System output".
+    pub audio_device: String,
     pub learning: bool,
     pub learn: Option<(ModuleId, u16)>,
     /// The last control change seen while learning: a repeat marks a relative encoder.
@@ -85,11 +90,13 @@ impl Session {
             height: settings.height.unwrap_or(defaults.height),
             fps: settings.fps.unwrap_or(defaults.fps),
         };
+        let audio_device = settings.audio_device.unwrap_or_else(|| vbash_engine::natives::audio::SYSTEM_OUTPUT.to_owned());
         let status = if engine.is_none() { NO_GPU.to_owned() } else { String::new() };
         let mut session = Session { patch: Patch::default(), registry: Registry::load(&modules_dir), engine, path: None,
-            modified: false, format, learning: false, learn: None, learn_last: None, encoder_positions: HashMap::new(),
+            modified: false, format, audio_device, learning: false, learn: None, learn_last: None, encoder_positions: HashMap::new(),
             recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path };
         session.send(EngineMsg::SetFormat(format));
+        session.send(EngineMsg::SetAudioDevice(session.audio_device.clone()));
         if let Some(path) = settings.last_patch.filter(|p| p.exists()) {
             if let Err(error) = session.open(&path) { session.status = error; }
         }
@@ -132,6 +139,11 @@ impl Session {
             Command::SetFormat(format) => {
                 self.format = format;
                 self.send(EngineMsg::SetFormat(format));
+                self.save_settings();
+            }
+            Command::SetAudioDevice(device) => {
+                self.send(EngineMsg::SetAudioDevice(device.clone()));
+                self.audio_device = device;
                 self.save_settings();
             }
             Command::ToggleOutput => {
@@ -260,7 +272,7 @@ impl Session {
     fn save_settings(&self) {
         let Some(path) = &self.settings_path else { return };
         let settings = Settings { width: Some(self.format.width), height: Some(self.format.height), fps: Some(self.format.fps),
-            last_patch: self.path.clone() };
+            last_patch: self.path.clone(), audio_device: Some(self.audio_device.clone()) };
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
         if let Ok(text) = serde_json::to_string_pretty(&settings) { let _ = std::fs::write(path, text); }
     }

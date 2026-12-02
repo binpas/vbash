@@ -58,7 +58,7 @@ pub struct SettingDef {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Native { Lfo, Audio, Camera, Movie, Output }
+pub enum Native { Lfo, Audio, Spectrum, Camera, Movie, Output, Blur }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
@@ -66,6 +66,34 @@ pub enum Body {
     Shader(String),
     Native(Native),
 }
+
+/// How a geometry module's vertices join up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Primitive { Lines, LineStrip, Points, Triangles }
+
+/// A vertex or instance count: fixed, or the value of an integer param.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Count { Fixed(u32), Param(usize) }
+
+impl Count {
+    pub fn resolve(self, values: &[f32]) -> u32 {
+        match self { Self::Fixed(n) => n, Self::Param(i) => values.get(i).map_or(0, |v| v.round().max(0.0) as u32) }
+    }
+}
+
+/// A geometry module draws lines, points or triangles instead of colouring every pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub primitive: Primitive,
+    pub vertices: Count,
+    pub instances: Count,
+    /// The slots of the `blend` [add, over] and `background` params every geometry module gets.
+    pub blend: usize,
+    pub background: usize,
+}
+
+/// The most vertices or instances a geometry module may draw.
+pub const MAX_VERTICES: u32 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Category { Source, Generator, Processor, Color, Key, Feedback, Control, Output }
@@ -117,6 +145,10 @@ pub struct ModuleDef {
     pub body: Body,
     /// Bumped on every hot reload, so the engine rebuilds the instance.
     pub revision: u64,
+    /// The module reads the audio input: the engine opens it while such a module is in the patch.
+    pub audio: bool,
+    /// Set for geometry modules.
+    pub geometry: Option<Geometry>,
 }
 
 /// The range and stepping of one param slot.
@@ -237,6 +269,12 @@ struct Header {
     #[serde(default)]
     history: Option<HistoryHeader>,
     #[serde(default)]
+    audio: bool,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    geometry: Option<GeometryHeader>,
+    #[serde(default)]
     inputs: Vec<PortHeader>,
     #[serde(default)]
     params: Vec<ParamHeader>,
@@ -251,6 +289,19 @@ struct HistoryHeader {
     output: Option<String>,
     frames: u32,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeometryHeader {
+    primitive: String,
+    vertices: CountHeader,
+    #[serde(default)]
+    instances: Option<CountHeader>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CountHeader { Number(u32), Param(String) }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -340,7 +391,7 @@ fn build(source: &str) -> Result<ModuleDef, String> {
     let category = Category::parse(&header.category).ok_or(format!("unknown category '{}'", header.category))?;
     let inputs = header.inputs.into_iter().map(port).collect::<Result<Vec<_>, _>>()?;
     let outputs = header.outputs.into_iter().map(port).collect::<Result<Vec<_>, _>>()?;
-    let params = header.params.into_iter().map(param).collect::<Result<Vec<_>, _>>()?;
+    let mut params = header.params.into_iter().map(param).collect::<Result<Vec<_>, _>>()?;
     if !valid_name(&header.id) { return Err(format!("invalid id '{}'", header.id)); }
     for name in inputs.iter().map(|p| &p.name).chain(params.iter().map(|p| &p.name)).chain(outputs.iter().map(|p| &p.name)) {
         if !valid_name(name) { return Err(format!("invalid name '{name}'")); }
@@ -355,6 +406,13 @@ fn build(source: &str) -> Result<ModuleDef, String> {
     if inputs.len() + params.iter().filter(|p| p.cv).count() > MAX_INPUT_JACKS {
         return Err(format!("at most {MAX_INPUT_JACKS} inputs and cv params"));
     }
+    let geometry = match (header.kind.as_deref().unwrap_or("shader"), header.geometry) {
+        ("shader", None) => None,
+        ("shader", Some(_)) => return Err("geometry needs type = \"geometry\"".into()),
+        ("geometry", None) => return Err("a geometry module needs geometry = { primitive, vertices }".into()),
+        ("geometry", Some(g)) => Some(geometry(g, &mut params, &outputs)?),
+        (other, _) => return Err(format!("unknown type '{other}'")),
+    };
     if params.len() > MAX_PARAMS { return Err(format!("at most {MAX_PARAMS} params")); }
     let history = header.history.map(|h| {
         let source = match (h.input, h.output) {
@@ -368,7 +426,39 @@ fn build(source: &str) -> Result<ModuleDef, String> {
         Ok(History { source, frames: h.frames })
     }).transpose()?;
     Ok(ModuleDef { id: header.id, name: header.name, category, description: header.description, inputs, params, outputs,
-        history, settings: Vec::new(), body: Body::Shader(source.to_owned()), revision: 0 })
+        history, settings: Vec::new(), body: Body::Shader(source.to_owned()), revision: 0, audio: header.audio, geometry })
+}
+
+/// Checks a geometry header and adds the `blend` and `background` params.
+fn geometry(header: GeometryHeader, params: &mut Vec<ParamDef>, outputs: &[PortDef]) -> Result<Geometry, String> {
+    if outputs.len() != 1 || outputs[0].kind != PortKind::Rgb { return Err("a geometry module has exactly one rgb output".into()); }
+    if let Some(p) = params.iter().find(|p| p.name == "blend" || p.name == "background") {
+        return Err(format!("param '{}' is reserved for geometry modules", p.name));
+    }
+    let primitive = match header.primitive.as_str() {
+        "lines" => Primitive::Lines,
+        "line_strip" => Primitive::LineStrip,
+        "points" => Primitive::Points,
+        "triangles" => Primitive::Triangles,
+        other => return Err(format!("unknown primitive '{other}'")),
+    };
+    let count = |c: CountHeader, what: &str| match c {
+        CountHeader::Number(n) if (1..=MAX_VERTICES).contains(&n) => Ok(Count::Fixed(n)),
+        CountHeader::Number(_) => Err(format!("{what} must be 1 to {MAX_VERTICES}")),
+        CountHeader::Param(name) => match params.iter().position(|p| p.name == name) {
+            Some(i) if params[i].integer && params[i].max <= MAX_VERTICES as f32 => Ok(Count::Param(i)),
+            Some(_) => Err(format!("{what} param '{name}' must be an integer param up to {MAX_VERTICES}")),
+            None => Err(format!("{what} param '{name}' does not exist")),
+        },
+    };
+    let vertices = count(header.vertices, "vertices")?;
+    let instances = header.instances.map_or(Ok(Count::Fixed(1)), |c| count(c, "instances"))?;
+    let (blend, background) = (params.len(), params.len() + 1);
+    params.push(ParamDef { name: "blend".into(), label: "Blend".into(), min: 0.0, max: 1.0, default: 0.0, scale: Scale::Linear,
+        integer: true, choices: vec!["add".into(), "over".into()], cv: false });
+    params.push(ParamDef { name: "background".into(), label: "Background".into(), min: 0.0, max: 1.0, default: 0.0,
+        scale: Scale::Linear, integer: false, choices: Vec::new(), cv: false });
+    Ok(Geometry { primitive, vertices, instances, blend, background })
 }
 
 /// Parses the `//!` header of a shader module file.
@@ -465,5 +555,31 @@ fn module(uv: vec2f) -> Out { var o: Out; return o; }
         rejects("//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n",
             "//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n//! [[outputs]]\n//! name = \"out\"\n//! kind = \"mono\"\n",
             "duplicate output name 'out'");
+    }
+
+    fn geometry_module(top: &str, output_kind: &str) -> Result<ModuleDef, String> {
+        parse_shader("g.wgsl", &format!("//! id = \"g\"\n//! name = \"G\"\n//! category = \"generator\"\n{top}\
+            //! [[params]]\n//! name = \"count\"\n//! min = 2\n//! max = 64\n//! default = 8\n//! integer = true\n\
+            //! [[outputs]]\n//! name = \"out\"\n//! kind = \"{output_kind}\"\n"))
+    }
+
+    #[test]
+    fn geometry_headers() {
+        let strip = "//! type = \"geometry\"\n//! geometry = { primitive = \"line_strip\", vertices = \"count\" }\n";
+        let def = geometry_module(strip, "rgb").unwrap();
+        let g = def.geometry.unwrap();
+        assert_eq!((g.primitive, g.vertices, g.instances), (Primitive::LineStrip, Count::Param(0), Count::Fixed(1)));
+        assert_eq!(def.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["count", "blend", "background"]);
+        assert_eq!((g.blend, g.background), (1, 2));
+        let fails = |top: &str, kind: &str, message: &str| {
+            let error = geometry_module(top, kind).unwrap_err();
+            assert!(error.contains(message), "{error} does not contain {message}");
+        };
+        fails("//! geometry = { primitive = \"lines\", vertices = 2 }\n", "rgb", "geometry needs type");
+        fails("//! type = \"geometry\"\n", "rgb", "a geometry module needs geometry");
+        fails(strip, "mono", "exactly one rgb output");
+        fails("//! type = \"geometry\"\n//! geometry = { primitive = \"lines\", vertices = \"nope\" }\n", "rgb",
+            "vertices param 'nope' does not exist");
+        fails("//! type = \"geometry\"\n//! geometry = { primitive = \"quads\", vertices = 4 }\n", "rgb", "unknown primitive 'quads'");
     }
 }

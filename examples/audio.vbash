@@ -1,7 +1,7 @@
 {
   "version": 1,
   "modules": [
-    { "id": 1, "kind": "audio", "params": { "gain": 0.0, "release": 0.15 }, "settings": { "device": "System output" } },
+    { "id": 1, "kind": "audio", "params": { "gain": 0.0, "release": 0.15 }, "settings": {} },
     { "id": 2, "kind": "ramps", "params": {}, "settings": {} },
     { "id": 3, "kind": "colorize", "params": { "spread": 2.0, "hue": 0.0, "hue.amount": 0.3 }, "settings": {} },
     { "id": 4, "kind": "shape", "params": { "shape": 0.0, "size": 0.15, "size.amount": 0.35, "softness": 0.02 }, "settings": {} },

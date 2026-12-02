@@ -316,7 +316,6 @@ impl PatchView {
         };
         let element = match module.def.native()? {
             Native::Camera => device_choice(&devices.cameras, cx),
-            Native::Audio => device_choice(&devices.audio, cx),
             Native::Movie => {
                 let path = current("path");
                 let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("No file".into());

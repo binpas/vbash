@@ -323,8 +323,8 @@ impl PatchView {
         let dials = def.params.iter().enumerate().map(|(slot, param)| {
             let value = module.values[slot];
             match &knobs[slot] {
-                Some(knob) => knob.render(format!("knob-{}-{slot}", id.0), param.label.clone(), f64::from(def.slot_spec(slot).to_unit(value)),
-                    learn(slot), window, cx).into_any_element(),
+                Some(knob) => knob.render(format!("knob-{}-{slot}", id.0), param.label.clone(), param.label.clone(),
+                    f64::from(def.slot_spec(slot).to_unit(value)), learn(slot), window, cx).into_any_element(),
                 None => {
                     let current = param.choices.get(value.round() as usize).cloned().unwrap_or_default();
                     let options = param.choices.iter().map(|c| SharedString::from(c.clone())).collect();
@@ -344,8 +344,8 @@ impl PatchView {
             match amount.and_then(|slot| knobs[slot].as_ref().map(|knob| (slot, knob))) {
                 Some((slot, knob)) => div().flex().flex_col().items_center()
                     .child(jack)
-                    .child(knob.render(format!("knob-{}-{slot}", id.0), "amt", f64::from(def.slot_spec(slot).to_unit(module.values[slot])),
-                        learn(slot), window, cx))
+                    .child(knob.render(format!("knob-{}-{slot}", id.0), "amt", format!("{name} CV amount"),
+                        f64::from(def.slot_spec(slot).to_unit(module.values[slot])), learn(slot), window, cx))
                     .into_any_element(),
                 None => jack,
             }

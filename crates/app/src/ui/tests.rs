@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{px, size, AnyWindowHandle, App, AppContext, Bounds, Entity, Point, TestAppContext, Window, WindowBounds, WindowOptions};
+use gpui_kit::{
+    point, px, size, AnyWindowHandle, App, AppContext, Bounds, Entity, Point, ScrollDelta, TestAppContext, Window, WindowBounds,
+    WindowOptions,
+};
 use vbash_core::{def::Family, patch::{Edit, MidiBinding, ModuleId, VIDEO_INTO_CONTROL}};
 use vbash_engine::MidiEvent;
 
@@ -144,4 +147,20 @@ fn output_opens_a_window_per_output_module(cx: &mut TestAppContext) {
     act(cx, handle, |window, cx| window.click("output-toggle", cx));
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 1);
+}
+
+#[gpui_kit::test]
+fn scrolling_over_a_knob_turns_it_without_clicking_first(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| window.drag_to("module-library-ramps", "patch-board", cx));
+    let unit = |cx: &mut TestAppContext| read(cx, &main, |s| {
+        let m = &s.patch.modules[0];
+        m.def.slot_spec(1).to_unit(m.values[1])
+    });
+    let before = unit(cx);
+    // Three notches up before the next redraw add up, 2% of the range each.
+    act(cx, handle, |window, cx| for _ in 0..3 { window.scroll("knob-1-1", ScrollDelta::Lines(point(0.0, 1.0)), cx); });
+    assert!((unit(cx) - before - 0.06).abs() < 1e-4, "{before} -> {}", unit(cx));
+    act(cx, handle, |window, cx| window.scroll("knob-1-1", ScrollDelta::Lines(point(0.0, -1.0)), cx));
+    assert!((unit(cx) - before - 0.04).abs() < 1e-4, "{before} -> {}", unit(cx));
 }

@@ -14,6 +14,7 @@ use gpui_kit::{
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    tooltip::Tooltip,
     ActiveTheme, Selectable, Sizable,
 };
 
@@ -129,6 +130,12 @@ impl KnobRange {
         self.snap(value + direction * self.step.max((self.max - self.min) / 100.0))
     }
 
+    /// One wheel notch: a step of a stepped knob, else 2% of the range, or 0.4% with Shift.
+    fn wheel(self, value: f64, direction: f64, fine: bool) -> f64 {
+        let step = if self.step > 0.0 { self.step } else { (self.max - self.min) * if fine { 0.004 } else { 0.02 } };
+        self.snap(value + direction * step)
+    }
+
     fn fraction(self, value: f64) -> f32 {
         if self.max > self.min { ((value - self.min) / (self.max - self.min)).clamp(0.0, 1.0) as f32 } else { 0.0 }
     }
@@ -144,13 +151,16 @@ pub(super) struct KnobLearn {
     pub binding: Option<String>,
 }
 
-/// A rotary control: an arc around the dial shows the value. Drag up or down to
-/// turn it (Shift for fine steps); when focused, the arrow keys and the wheel step it.
+/// A rotary control: an arc around the dial shows the value. Drag up or down, or
+/// scroll over it, to turn it (Shift for fine steps); when focused, the arrow keys step it.
 pub(super) struct Knob {
     range: KnobRange,
     format: Rc<dyn Fn(f64) -> String>,
     command: Rc<dyn Fn(f64) -> Command>,
     drag: Rc<Cell<Option<DragStart>>>,
+    /// The value the last wheel notch saw drawn, and the value it sent: notches before the next
+    /// redraw add up from what was sent.
+    wheel: Rc<Cell<Option<(f64, f64)>>>,
     focus: FocusHandle,
     diameter: f32,
     width: f32,
@@ -161,7 +171,7 @@ impl Knob {
         command: impl Fn(f64) -> Command + 'static) -> Self
     {
         Self { range: KnobRange { min, max, step }, format: Rc::new(format), command: Rc::new(command), drag: Rc::default(),
-            focus: cx.focus_handle(), diameter: 46.0, width: 84.0 }
+            wheel: Rc::default(), focus: cx.focus_handle(), diameter: 46.0, width: 84.0 }
     }
 
     /// A small knob, for CV amounts under a jack.
@@ -171,9 +181,9 @@ impl Knob {
         self
     }
 
-    /// `id` names the dial for tests; `label` sits above it and the value text below.
-    pub fn render<V: Owner>(&self, id: impl Into<SharedString>, label: impl Into<SharedString>, value: f64, learn: KnobLearn,
-        window: &Window, cx: &mut Context<V>) -> impl IntoElement
+    /// `id` names the dial for tests; `label` sits above it and the value text below; `tip` names it in its tooltip.
+    pub fn render<V: Owner>(&self, id: impl Into<SharedString>, label: impl Into<SharedString>, tip: impl Into<SharedString>,
+        value: f64, learn: KnobLearn, window: &Window, cx: &mut Context<V>) -> impl IntoElement
     {
         let theme = cx.theme();
         let range = self.range;
@@ -187,7 +197,14 @@ impl Knob {
         };
         let ring = if learn.target || self.focus.is_focused(window) { theme.ring } else { gpui_kit::transparent_black() };
         let value_color = palette::orange(theme);
+        let tip: SharedString = tip.into();
+        let tip = SharedString::from(match (&learn.pick, &learn.binding) {
+            (Some(_), _) => format!("{tip}: click, then move a MIDI control or send OSC to bind it"),
+            (None, Some(binding)) => format!("{tip} ({binding}): drag or scroll to turn, Shift for fine steps"),
+            (None, None) => format!("{tip}: drag or scroll to turn, Shift for fine steps"),
+        });
         let mut dial = div().id(id.into()).test_support().track_focus(&self.focus).size(px(self.diameter)).flex_none()
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(canvas(|_, _, _| (), move |bounds, (), window, _| paint_dial(bounds, fraction, colors, window)).size_full());
         if let Some(pick) = learn.pick {
             dial = dial.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut V, _: &MouseDownEvent, window, cx| {
@@ -200,8 +217,8 @@ impl Knob {
             let focus = self.focus.clone();
             let (up, down) = (range.nudge(value, 1.0), range.nudge(value, -1.0));
             let wheel_command = self.command.clone();
+            let wheel = self.wheel.clone();
             let key_command = self.command.clone();
-            let key_focus = self.focus.clone();
             dial = dial
                 .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
                     window.focus(&focus, cx);
@@ -220,11 +237,13 @@ impl Knob {
                     this.send(command(next), window, cx);
                 }))
                 .on_scroll(cx.listener(move |this: &mut V, event: &ScrollEvent, window, cx| {
-                    if !key_focus.is_focused(window) { return; }
                     let dy = f32::from(event.delta.pixel_delta(px(16.)).y);
                     if dy == 0.0 { return; }
                     cx.stop_propagation();
-                    this.send(wheel_command(if dy > 0.0 { up } else { down }), window, cx);
+                    let from = match wheel.get() { Some((seen, sent)) if seen == value => sent, _ => value };
+                    let next = range.wheel(from, if dy > 0.0 { 1.0 } else { -1.0 }, event.modifiers.shift);
+                    wheel.set(Some((value, next)));
+                    if next != from { this.send(wheel_command(next), window, cx); }
                 }))
                 .on_key_down(cx.listener(move |this: &mut V, event: &KeyDownEvent, window, cx| {
                     let next = match event.keystroke.key.as_str() { "up" | "right" => up, "down" | "left" => down, _ => return };

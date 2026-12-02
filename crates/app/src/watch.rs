@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Watches the user modules folder, subfolders included, for changed `*.wgsl` files.
+//! Watches the user modules folder, subfolders included, for changed module files.
 
 use std::path::{Path, PathBuf};
 
@@ -12,7 +12,7 @@ pub fn watch(dir: &Path) -> Option<(notify::RecommendedWatcher, async_channel::R
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
         if event.kind.is_access() { return; }
-        for path in event.paths.into_iter().filter(|p| p.extension().is_some_and(|e| e == "wgsl")) {
+        for path in event.paths.into_iter().filter(|p| vbash_engine::registry::is_module_file(p)) {
             let _ = tx.try_send(path);
         }
     }).ok()?;

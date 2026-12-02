@@ -25,10 +25,11 @@ pub const HISTORY_BINDING: u32 = 15;
 pub const AUDIO_BINDING: u32 = 2;
 
 pub fn source(def: &ModuleDef) -> &str {
-    match &def.body { Body::Shader(source) => source, Body::Native(_) => "" }
+    match &def.body { Body::Shader(source) => source, Body::Translated(_) | Body::Native(_) => "" }
 }
 
 pub fn generate(def: &ModuleDef) -> String {
+    if let Body::Translated(wgsl) = &def.body { return wgsl.clone(); }
     let mut s = String::from(source(def));
     if !s.ends_with('\n') { s.push('\n'); }
     s.push_str("\n// ---- vbash generated ----\n");

@@ -14,7 +14,8 @@ fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<VbashWindow>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         bind_keys(cx);
-        let bounds = Bounds { origin: Point::default(), size: size(px(1440.), px(2400.)) };
+        // Tall enough to show the whole module library without scrolling.
+        let bounds = Bounds { origin: Point::default(), size: size(px(1440.), px(4000.)) };
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
         let session = Session::new(None, modules, None);
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| VbashWindow::new(session, window, cx))).expect("open test window")

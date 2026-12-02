@@ -84,6 +84,8 @@ pub enum Native { Lfo, Audio, Spectrum, Midi, Osc, OscOut, Camera, Movie, Output
 pub enum Body {
     /// The full WGSL file text.
     Shader(String),
+    /// Complete WGSL, entry points included, translated from an imported ISF or Shadertoy file.
+    Translated(String),
     Native(Native),
 }
 
@@ -277,10 +279,10 @@ impl SlotSpec<'_> {
 const AMOUNT: SlotSpec<'static> = SlotSpec { min: -1.0, max: 1.0, default: 1.0, scale: Scale::Linear, integer: false, choices: &[] };
 
 impl ModuleDef {
-    pub fn is_shader(&self) -> bool { matches!(self.body, Body::Shader(_)) }
+    pub fn is_shader(&self) -> bool { matches!(self.body, Body::Shader(_) | Body::Translated(_)) }
 
     pub fn native(&self) -> Option<Native> {
-        match self.body { Body::Native(native) => Some(native), Body::Shader(_) => None }
+        match self.body { Body::Native(native) => Some(native), Body::Shader(_) | Body::Translated(_) => None }
     }
 
     /// The params with a CV jack, in param order, with their param index.

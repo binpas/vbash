@@ -5,6 +5,7 @@
 
 mod blur;
 mod frame;
+pub mod glsl;
 mod model;
 pub mod gpu;
 pub mod natives;

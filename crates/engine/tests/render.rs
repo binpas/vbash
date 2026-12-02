@@ -414,6 +414,39 @@ fn every_program_runs_fed_by_ramps() {
 }
 
 #[test]
+fn bundled_isf_shaders_run_and_draw() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let ramps = add(&mut patch, &registry, "ramps");
+    let defs: Vec<_> = registry.entries.values().filter_map(|e| e.def.clone()).filter(|d| d.id.starts_with("isf_")).collect();
+    assert_eq!(defs.len(), 20, "{:?}", registry.entries.values().filter_map(|e| e.error.clone()).collect::<Vec<_>>());
+    for def in &defs {
+        patch.apply(Edit::Add { kind: def.clone(), position: None }).unwrap();
+        let module = patch.modules.last().unwrap().id;
+        for input in &def.inputs { connect(&mut patch, (ramps, "radial"), (module, input.name.as_str())); }
+    }
+    load(&engine, &patch);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut frames = 0;
+    let previews = loop {
+        assert!(Instant::now() < deadline, "no previews within 5 s");
+        let bundle = engine.frames().recv_blocking().unwrap();
+        let errors: Vec<_> = bundle.events.iter().filter(|e| matches!(e, EngineEvent::ModuleError { .. })).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        frames += 1;
+        if frames > 6 && !bundle.previews.is_empty() { break bundle.previews; }
+    };
+    // Without audio the FFT lines stay dark, and at 64×36 the mosaic's outlines cover its 1.6-pixel cells;
+    // every other shader draws something.
+    let dark = ["isf_fft_color_lines", "isf_triangle_mosaic"];
+    for (module, def) in patch.modules.iter().skip(1).zip(&defs).filter(|(_, d)| !dark.contains(&d.id.as_str())) {
+        let (_, tile) = previews.iter().find(|((id, _), _)| *id == module.id).unwrap_or_else(|| panic!("no preview of {}", def.name));
+        assert!(tile.pixels().any(|p| p.0[..3].iter().any(|&c| c > 10)), "{} is black", def.name);
+    }
+}
+
+#[test]
 fn crt_curvature_blacks_out_the_corners() {
     let registry = Registry::builtins();
     let engine = engine();

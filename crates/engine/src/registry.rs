@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The module library: built-in shaders and natives, plus user WGSL files
-//! that reload while the app runs.
+//! The module library: built-in shaders and natives, plus user WGSL, ISF and
+//! Shadertoy files that reload while the app runs.
 
 use std::{
     collections::BTreeMap,
@@ -11,7 +11,7 @@ use std::{
 
 use vbash_core::def::{parse_shader, Family, ModuleDef};
 
-use crate::{natives, shader};
+use crate::{glsl, natives, shader};
 
 macro_rules! builtin {
     ($($name:literal),* $(,)?) => { &[$(($name, include_str!(concat!("../modules/", $name)))),*] };
@@ -31,6 +31,10 @@ const BUILTIN: &[(&str, &str)] = builtin!(
     "programs/rast_lines.wgsl", "programs/rast_columns.wgsl", "programs/rast_dots.wgsl",
     "programs/scope_line.wgsl", "programs/scope_bloom.wgsl", "programs/scope_bars.wgsl", "programs/scope_lissajous.wgsl",
     "programs/trig_circles.wgsl", "programs/trig_bars.wgsl", "programs/trig_polygons.wgsl", "programs/trig_grid.wgsl",
+    "isf/Bad TV.fs", "isf/Chromatic Aberration.fs", "isf/CMYK Halftone.fs", "isf/Dither-Bayer.fs", "isf/Duotone.fs",
+    "isf/FFT Color Lines.fs", "isf/Glitch Shifter.fs", "isf/Hyperspace.fs", "isf/Kaleidoscope.fs", "isf/Pixel Shifter.fs",
+    "isf/Ridgelines.fs", "isf/Ripples.fs", "isf/Shockwave.fs", "isf/Simplex Noise.fs", "isf/Spiral.fs", "isf/Toon.fs",
+    "isf/Triangle Mosaic.fs", "isf/Truchet Tile.fs", "isf/VHS Glitch.fs", "isf/Worley Cells.fs",
 );
 
 #[derive(Clone, Debug, Default)]
@@ -52,9 +56,21 @@ fn file_name(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Parses and validates one shader module file.
-pub fn compile(file: &str, source: &str) -> Result<ModuleDef, String> {
-    let def = parse_shader(file, source)?;
+/// The file name without its extension.
+fn file_stem(name: &str) -> String { name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_owned() }
+
+/// Whether a file is a module: WGSL, ISF (`.fs`) or Shadertoy (`.glsl`).
+pub fn is_module_file(path: &Path) -> bool { path.extension().is_some_and(|e| e == "wgsl" || e == "fs" || e == "glsl") }
+
+/// Parses and validates one module file.
+pub fn compile(file: &str, source: &str) -> Result<ModuleDef, String> { compile_file(file, source, false) }
+
+/// [`compile`]; `has_vertex_shader` says an ISF file has a `.vs` beside it.
+fn compile_file(file: &str, source: &str, has_vertex_shader: bool) -> Result<ModuleDef, String> {
+    let def = match glsl::kind(file) {
+        Some(kind) => glsl::import(kind, file, source, has_vertex_shader)?,
+        None => parse_shader(file, source)?,
+    };
     shader::validate_named(&def, file)?;
     Ok(def)
 }
@@ -72,7 +88,7 @@ impl Registry {
         for (file, source) in BUILTIN {
             match compile(file, source) {
                 Ok(def) => { registry.entries.insert(def.id.clone(), Entry { def: Some(Arc::new(def)), error: None, file: None }); }
-                Err(error) => { registry.entries.insert(file.trim_end_matches(".wgsl").to_owned(), Entry { def: None, error: Some(error), file: None }); }
+                Err(error) => { registry.entries.insert(file_stem(file), Entry { def: None, error: Some(error), file: None }); }
             }
         }
         for def in natives::defs() {
@@ -81,11 +97,11 @@ impl Registry {
         registry
     }
 
-    /// The built-ins, then every `*.wgsl` under `user_dir`, subfolders included, in path order.
+    /// The built-ins, then every module file under `user_dir`, subfolders included, in path order.
     pub fn load(user_dir: &Path) -> Registry {
         let mut registry = Self::builtins();
         let mut files = Vec::new();
-        wgsl_files(user_dir, &mut files);
+        module_files(user_dir, &mut files);
         files.sort();
         for file in files { registry.reload_file(&file); }
         registry
@@ -113,7 +129,7 @@ impl Registry {
         let result = match std::fs::read_to_string(path) {
             Err(_) if !path.exists() => Err("file deleted".to_owned()),
             Err(e) => Err(format!("{name}: {e}")),
-            Ok(source) => compile(&name, &source).and_then(|def| {
+            Ok(source) => compile_file(&name, &source, path.with_extension("vs").exists()).and_then(|def| {
                 match self.entries.get(&def.id) {
                     Some(entry) if entry.file.is_none() => Err(format!("{name}: id '{}' is used by a built-in module", def.id)),
                     Some(Entry { file: Some(other), .. }) if other != path =>
@@ -132,7 +148,7 @@ impl Registry {
                 Some(def)
             }
             Err(error) => {
-                let stem = name.trim_end_matches(".wgsl").to_owned();
+                let stem = file_stem(&name);
                 let key = existing.unwrap_or_else(|| if self.entries.contains_key(&stem) { name.clone() } else { stem });
                 let entry = self.entries.entry(key).or_insert_with(|| Entry { def: None, error: None, file: Some(path.to_owned()) });
                 entry.error = Some(error);
@@ -142,10 +158,10 @@ impl Registry {
     }
 }
 
-fn wgsl_files(dir: &Path, files: &mut Vec<PathBuf>) {
+fn module_files(dir: &Path, files: &mut Vec<PathBuf>) {
     for path in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
-        if path.is_dir() { wgsl_files(&path, files); }
-        else if path.extension().is_some_and(|e| e == "wgsl") { files.push(path); }
+        if path.is_dir() { module_files(&path, files); }
+        else if is_module_file(&path) { files.push(path); }
     }
 }
 

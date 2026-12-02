@@ -11,6 +11,7 @@ mod readback;
 mod record;
 pub mod registry;
 pub mod shader;
+pub mod text;
 
 use std::{
     future::Future,

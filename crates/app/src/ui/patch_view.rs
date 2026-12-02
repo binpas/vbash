@@ -399,7 +399,7 @@ impl PatchView {
                 }
                 SettingKind::Text | SettingKind::Lines => match fields.iter().find(|(k, _)| *k == key) {
                     Some((_, field)) => div().flex().items_center().gap_2()
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(setting.label.clone()))
+                        .child(div().flex_none().text_xs().text_color(cx.theme().muted_foreground).child(setting.label.clone()))
                         .child(field.render(format!("setting-{}-{key}", id.0)))
                         .into_any_element(),
                     None => div().into_any_element(),
@@ -415,6 +415,16 @@ impl PatchView {
                     let keys: Vec<String> = displays.into_iter().map(|d| d.key).collect();
                     Choice::new(format!("setting-{}-{key}", id.0), label, options).render(open, cx, move |this: &mut V, k, window, cx| {
                         let value = k.checked_sub(1).map_or(String::new(), |k| keys[k].clone());
+                        this.send(Command::Edit(Edit::SetSetting { module: id, key: key.clone(), value }), window, cx);
+                    })
+                }
+                SettingKind::Font => {
+                    let families = vbash_engine::text::font_families();
+                    let label = if current.is_empty() { "Sans".to_owned() } else { current };
+                    let options = std::iter::once(SharedString::from("Sans")).chain(families.iter().map(|f| SharedString::from(f.clone())))
+                        .collect();
+                    Choice::new(format!("setting-{}-{key}", id.0), label, options).render(open, cx, move |this: &mut V, k, window, cx| {
+                        let value = k.checked_sub(1).map_or(String::new(), |k| families[k].clone());
                         this.send(Command::Edit(Edit::SetSetting { module: id, key: key.clone(), value }), window, cx);
                     })
                 }

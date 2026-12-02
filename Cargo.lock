@@ -8314,6 +8314,7 @@ dependencies = [
  "async-channel",
  "bytemuck",
  "chrono",
+ "cosmic-text",
  "cpal",
  "dirs 6.0.0",
  "gstreamer",

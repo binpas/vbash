@@ -73,10 +73,12 @@ pub enum SettingKind {
     Lines,
     /// Where an Output shows: a display's key (see the app), or empty for a window.
     Display,
+    /// An installed font family; empty for the default sans-serif.
+    Font,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Native { Lfo, Audio, Spectrum, Midi, Osc, OscOut, Camera, Movie, Output, Blur }
+pub enum Native { Lfo, Audio, Spectrum, Midi, Osc, OscOut, Camera, Movie, Output, Blur, Text }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {

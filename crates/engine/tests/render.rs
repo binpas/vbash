@@ -107,6 +107,34 @@ fn each_output_shows_its_own_input() {
 }
 
 #[test]
+fn text_draws_where_x_puts_it_and_reveal_hides_it() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let text = add(&mut patch, &registry, "text");
+    patch.apply(Edit::SetSetting { module: text, key: "text".into(), value: "HH".into() }).unwrap();
+    set(&mut patch, text, "size", 400.0);
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (text, "out"), (output, "in"));
+    // The mean x of the lit pixels, and how many there are.
+    let lit = |bundle: &FrameBundle| {
+        let xs: Vec<u32> = (0..W).flat_map(|x| (0..H).map(move |y| (x, y))).filter(|&(x, y)| pixel(bundle, x, y)[0] > 128)
+            .map(|(x, _)| x).collect();
+        (xs.iter().sum::<u32>() as f32 / xs.len().max(1) as f32, xs.len())
+    };
+    load(&engine, &patch);
+    let (center, count) = lit(&settled(&engine));
+    assert!(count > 10 && (center - W as f32 / 2.0).abs() < 3.0, "{center} {count}");
+    set(&mut patch, text, "x", 0.25);
+    load(&engine, &patch);
+    let (moved, _) = lit(&settled(&engine));
+    assert!((moved - center - W as f32 / 4.0).abs() < 3.0, "{moved}");
+    set(&mut patch, text, "reveal", 0.0);
+    load(&engine, &patch);
+    assert_eq!(lit(&settled(&engine)).1, 0);
+}
+
+#[test]
 fn square_oscillator_splits_the_frame() {
     let registry = Registry::builtins();
     let engine = engine();

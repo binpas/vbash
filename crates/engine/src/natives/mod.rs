@@ -137,6 +137,19 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![ParamDef { cv: true, ..param("radius", "Radius", 0.0, 1.0, 0.3) }, choice("mode", "Mode", &["blur", "glow"], 0.0),
                 ParamDef { cv: true, ..param("amount", "Amount", 0.0, 2.0, 1.0) }, param("threshold", "Threshold", 0.0, 1.0, 0.6)],
             vec![port("out", PortKind::Rgb)], Vec::new()),
+        def(Native::Text, "text", "Text", Category::Generator,
+            "Lines of text in any installed font, white on black: patch colour in through a mixer or keyer. \
+             Size is in pixels of a 1080-line image; Reveal types the text in, line by line.",
+            Vec::new(),
+            vec![ParamDef { cv: true, ..param("size", "Size", 8.0, 400.0, 120.0) },
+                ParamDef { cv: true, ..param("x", "X", -0.5, 0.5, 0.0) },
+                ParamDef { cv: true, ..param("y", "Y", -0.5, 0.5, 0.0) },
+                ParamDef { cv: true, ..param("rotate", "Rotate", -0.5, 0.5, 0.0) },
+                choice("align", "Align", &["left", "center", "right"], 1.0),
+                param("spacing", "Spacing", 0.8, 2.0, 1.2),
+                ParamDef { cv: true, ..param("reveal", "Reveal", 0.0, 1.0, 1.0) }],
+            vec![port("out", PortKind::Rgb), port("mask", PortKind::Mono)],
+            vec![setting("text", "Text", SettingKind::Lines, "vbash"), setting("font", "Font", SettingKind::Font, "")]),
     ]
 }
 

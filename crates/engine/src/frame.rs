@@ -27,6 +27,7 @@ use crate::{
     readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
     record::Recorder,
     shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, TRIGGER_SLOT, UNIFORM_SLOTS},
+    text::{Fonts, TextInst, TextParams},
     EngineEvent, EngineMsg, Format, FrameBundle, PortKey, Stats,
 };
 
@@ -180,6 +181,7 @@ enum Instance {
     Control { module: Box<dyn ControlModule>, outputs: Vec<f32> },
     Source { module: Box<dyn SourceModule>, out: OutputTex },
     Blur { out: OutputTex, scratch: BlurTextures },
+    Text(TextInst),
     Output,
 }
 
@@ -197,6 +199,7 @@ impl Slot {
         match &self.instance {
             Instance::Shader(s) => s.outputs.get(usize::from(output)),
             Instance::Source { out, .. } | Instance::Blur { out, .. } if output == 0 => Some(out),
+            Instance::Text(text) => [&text.out, &text.mask].get(usize::from(output)).copied(),
             _ => None,
         }
     }
@@ -313,6 +316,8 @@ pub struct Renderer {
     last: Instant,
     frame_times: Vec<Instant>,
     frame_ms: f32,
+    /// The system fonts, loaded when the first Text module arrives.
+    fonts: Option<Fonts>,
 }
 
 fn main_texture(device: &wgpu::Device, size: [u32; 2]) -> OutputTex {
@@ -333,7 +338,7 @@ impl Renderer {
             full_readback: false, recorder: None, recorded_sound: Vec::new(), midi: Vec::new(), osc: Vec::new(),
             events: Arc::default(), frame: 0, start: now,
             audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, feed: AudioFeed::default(),
-            last: now, frame_times: Vec::new(), frame_ms: 0.0 }
+            last: now, frame_times: Vec::new(), frame_ms: 0.0, fonts: None }
     }
 
     fn size(&self) -> [u32; 2] { [self.format.width, self.format.height] }
@@ -431,6 +436,7 @@ impl Renderer {
                         *out = OutputTex::field(&self.gpu.device, size);
                         *scratch = BlurTextures::new(&self.gpu.device, size);
                     }
+                    Instance::Text(text) => *text = TextInst::new(&self.gpu.device, size),
                     _ => (),
                 }
             }
@@ -480,6 +486,7 @@ impl Renderer {
                     clear(&mut encoder, &out.view, 0.0);
                     (Instance::Blur { out, scratch: BlurTextures::new(&self.gpu.device, size) }, Ok(()))
                 }
+                Some(Native::Text) => (Instance::Text(TextInst::new(&self.gpu.device, size)), Ok(())),
             };
             let mut slot = Slot { kind: m.kind.clone(), revision: m.def.revision, settings: m.settings.clone(), instance,
                 // A placeholder error, so a good instance reports `ModuleOk` and clears stale errors.
@@ -563,6 +570,20 @@ impl Renderer {
         self.gpu.blur.run(encoder, (&input.0, input.1), out, scratch, params);
     }
 
+    fn run_text(&mut self, id: ModuleId, def: &ModuleDef, values: &[f32], size: [u32; 2], encoder: &mut wgpu::CommandEncoder) {
+        // Sizes and positions are set for a 1080-line image.
+        let scale = size[1] as f32 / 1080.0;
+        let m = |p| self.modulated(id, def, values, p);
+        let (shown, x, y, rotate, reveal) = (m(0) * scale, m(1), m(2), m(3), m(6));
+        let Some(module) = self.patch.module(id) else { return };
+        let fonts = self.fonts.get_or_insert_with(Fonts::new);
+        let Some(Slot { instance: Instance::Text(inst), .. }) = self.slots.get_mut(&id) else { return };
+        let params = TextParams { text: module.setting("text"), font: module.setting("font"), raster_size: values[0] * scale,
+            size: shown, align: values[4].round() as usize, spacing: values[5],
+            center: [(0.5 + x) * size[0] as f32, (0.5 - y) * size[1] as f32], rotate, reveal };
+        self.gpu.text.run(encoder, fonts, inst, &params);
+    }
+
     fn render_frame(&mut self, frames: &async_channel::Sender<FrameBundle>) {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
@@ -571,6 +592,7 @@ impl Renderer {
         let size = self.size();
         self.gpu.blitter.begin_frame();
         self.gpu.blur.begin_frame();
+        self.gpu.text.begin_frame();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let mut events = Vec::new();
         let recording_sound = self.recorder.as_ref().is_some_and(Recorder::records_audio);
@@ -591,7 +613,7 @@ impl Renderer {
             let values = module.values.clone();
             let Some(kind) = self.slots.get(&id).map(|s| match s.instance {
                 Instance::Shader(_) => 0, Instance::Control { .. } => 1, Instance::Source { .. } => 2, Instance::Output => 3,
-                Instance::Blur { .. } => 4,
+                Instance::Blur { .. } => 4, Instance::Text(_) => 5,
             }) else { continue };
             match kind {
                 0 => self.run_shader(id, &def, &values, time, size, &mut encoder),
@@ -614,6 +636,7 @@ impl Renderer {
                     }
                 }
                 4 => self.run_blur(id, &def, &values, size, &mut encoder),
+                5 => self.run_text(id, &def, &values, size, &mut encoder),
                 _ => (),
             }
         }

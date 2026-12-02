@@ -459,6 +459,13 @@ impl PatchView {
             .rounded_sm().border_1().border_color(gpui_kit::transparent_black())
             .child(socket)
             .child(div().w_full().text_xs().text_center().truncate().text_color(theme.muted_foreground).child(name.to_owned()));
+        // Labels truncate, so the tooltip names the jack in full: (i) input, (o) output.
+        let tip = SharedString::from(match (output, patched) {
+            (true, _) => format!("{name} (o)"),
+            (false, true) => format!("{name} (i): click to unplug"),
+            (false, false) => format!("{name} (i)"),
+        });
+        let jack = jack.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
         if output {
             let dragging = self.dragging.clone();
             let pointed = self.pointed_output.clone();
@@ -470,9 +477,7 @@ impl PatchView {
                 .on_drag(CableDrag { from: (id, index) }, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 .into_any_element()
         } else {
-            let tip = if patched { "Click to unplug" } else { "Drag an output here" };
             jack.cursor_pointer()
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                 .drag_over::<CableDrag>(highlight)
                 .on_drop(cx.listener(move |this: &mut V, drag: &CableDrag, window, cx| {
                     this.send(Command::Edit(Edit::Connect { from: drag.from, to: (id, index) }), window, cx);

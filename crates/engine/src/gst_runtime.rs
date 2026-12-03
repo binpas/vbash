@@ -13,9 +13,10 @@ use gstreamer as gst;
 /// folder over, in `lib` and `libexec/gstreamer-1.0`.
 const PREFIX: &str = if cfg!(windows) { "." } else if cfg!(target_os = "macos") { "../Frameworks" } else { ".." };
 const SCANNER: &str = if cfg!(windows) { "gst-plugin-scanner.exe" } else { "libexec/gstreamer-1.0/gst-plugin-scanner" };
-/// Written by the bundler beside the plugins, so a system GStreamer in the same layout (`/usr/bin/vbash`
-/// next to `/usr/lib/gstreamer-1.0`) is never mistaken for a bundle.
-const MARKER: &str = "lib/gstreamer-1.0/vbash-bundle.txt";
+/// Written by the bundler beside the plugins (on macOS in `Contents/Resources`, as everything in
+/// `Contents/Frameworks` must be signed code), so a system GStreamer in the same layout (`/usr/bin/vbash` next to
+/// `/usr/lib/gstreamer-1.0`) is never mistaken for a bundle.
+const MARKER: &str = if cfg!(target_os = "macos") { "../Resources/vbash-bundle.txt" } else { "lib/gstreamer-1.0/vbash-bundle.txt" };
 
 /// The camera source GStreamer offers on this OS.
 const CAMERA: &str = if cfg!(windows) { "mfvideosrc" } else if cfg!(target_os = "macos") { "avfvideosrc" } else { "v4l2src" };

@@ -11,13 +11,14 @@ EXE is vbash already placed in its package: the Windows folder, `AppDir/usr/bin/
 
     windows  EXE's folder: the DLLs and gst-plugin-scanner.exe; lib/gstreamer-1.0: the plugins
     linux    usr/lib: the libraries; usr/lib/gstreamer-1.0: the plugins; usr/libexec/gstreamer-1.0: the scanner
-    macos    Contents/Frameworks/{lib, lib/gstreamer-1.0, libexec/gstreamer-1.0}
+    macos    Contents/Frameworks/{lib, lib/gstreamer-1.0, libexec/gstreamer-1.0}; the marker and licenses in
+             Contents/Resources, as everything in Contents/Frameworks must be signed code
 
-The license texts of everything bundled go to licenses/ beside the libraries' prefix.
+The license texts of everything bundled go to licenses/ beside the libraries' prefix (macOS: Contents/Resources).
 """
 
 import argparse
-import os
+import platform
 import re
 import shutil
 import struct
@@ -183,18 +184,35 @@ def copy_linux_licenses(files: list[Path], target: Path) -> None:
 
 
 # macOS: otool lists a Mach-O file's libraries; GStreamer.framework's are renamed to @rpath, the app's own copies.
+# The framework's files are universal; each copy keeps only this Mac's architecture, as vbash has only that one.
+
+def otool(option: str, path: Path) -> list[str]:
+    """otool's output without its header lines (`FILE:`, and `FILE (architecture X):` per slice of a universal
+    file), and without the repeats of the other slices."""
+    lines = subprocess.run(["otool", option, str(path)], capture_output=True, text=True, check=True).stdout.splitlines()
+    return list(dict.fromkeys(line for line in lines if line[:1].isspace() or not line.endswith(":")))
+
 
 def otool_libraries(path: Path) -> list[str]:
-    lines = subprocess.run(["otool", "-L", str(path)], capture_output=True, text=True, check=True).stdout.splitlines()
-    own = subprocess.run(["otool", "-D", str(path)], capture_output=True, text=True).stdout.splitlines()[1:]
-    names = [line.strip().split(" (")[0] for line in lines[1:]]
-    return [n for n in names if n not in own and not n.startswith(("/System/", "/usr/lib/"))]
+    own = set(otool("-D", path))
+    names = (line.strip().split(" (")[0] for line in otool("-L", path))
+    return [n for n in dict.fromkeys(names) if n not in own and not n.startswith(("/System/", "/usr/lib/"))]
 
 
 def rpaths_of(path: Path) -> list[str]:
     lines = subprocess.run(["otool", "-l", str(path)], capture_output=True, text=True, check=True).stdout.splitlines()
-    return [line.split()[1] for k, line in enumerate(lines) if line.strip().startswith("path ")
-            and "LC_RPATH" in "".join(lines[max(0, k - 2):k])]
+    return list(dict.fromkeys(line.split()[1] for k, line in enumerate(lines) if line.strip().startswith("path ")
+                              and "LC_RPATH" in "".join(lines[max(0, k - 2):k])))
+
+
+def thin(path: Path) -> None:
+    """Keeps only this Mac's architecture of a universal file."""
+    arch = platform.machine()
+    archs = subprocess.run(["lipo", "-archs", str(path)], capture_output=True, text=True, check=True).stdout.split()
+    if len(archs) > 1 and arch in archs:
+        slice_ = path.with_name(path.name + ".thin")
+        subprocess.run(["lipo", "-thin", arch, str(path), "-output", str(slice_)], check=True)
+        slice_.replace(path)
 
 
 def bundle_macos(exe: Path, gst: Path) -> list[Path]:
@@ -211,6 +229,7 @@ def bundle_macos(exe: Path, gst: Path) -> list[Path]:
     pending, renames = list(rpaths), {}
     while pending:
         file = pending.pop()
+        thin(file)
         for name in otool_libraries(file):
             base = Path(name).name
             renames.setdefault(file, []).append((name, f"@rpath/{base}"))
@@ -237,9 +256,10 @@ def bundle_macos(exe: Path, gst: Path) -> list[Path]:
         subprocess.run(command + [str(file)], check=True)
         # install_name_tool breaks signatures, and arm64 runs only signed code: sign each file ad hoc.
         subprocess.run(["codesign", "--force", "--sign", "-", str(file)], check=True, capture_output=True)
+    # Data files in Contents/Frameworks would count as unsigned code: licenses go to Contents/Resources.
     licenses = gst / "share" / "licenses"
     if licenses.is_dir():
-        shutil.copytree(licenses, prefix / "licenses" / "gstreamer", dirs_exist_ok=True)
+        shutil.copytree(licenses, exe.parent.parent / "Resources" / "licenses" / "gstreamer", dirs_exist_ok=True)
     return list(rpaths)
 
 
@@ -264,14 +284,18 @@ def main() -> None:
     if args.os == "windows":
         files = bundle_windows(args.exe, args.gst, args.crt)
         plugins = args.exe.parent / "lib" / "gstreamer-1.0"
+        marker = plugins / MARKER
     elif args.os == "linux":
         files = bundle_linux(args.exe, args.patchelf)
         plugins = args.exe.parent.parent / "lib" / "gstreamer-1.0"
+        marker = plugins / MARKER
     else:
         files = bundle_macos(args.exe, args.gst)
         plugins = args.exe.parent.parent / "Frameworks" / "lib" / "gstreamer-1.0"
-    (plugins / MARKER).write_text("GStreamer bundled for vbash by packaging/gst_bundle.py. Plugins:\n"
-                                  + "".join(f"{p.name}\n" for p in sorted(plugins.iterdir()) if p.name != MARKER))
+        marker = args.exe.parent.parent / "Resources" / MARKER
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("GStreamer bundled for vbash by packaging/gst_bundle.py. Plugins:\n"
+                      + "".join(f"{p.name}\n" for p in sorted(plugins.iterdir()) if p.name != MARKER))
     print(f"Bundled GStreamer beside {args.exe}: {len(files)} files with their libraries")
 
 

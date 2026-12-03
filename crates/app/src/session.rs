@@ -87,6 +87,21 @@ const MORPH_STEP: f32 = 0.05;
 /// The ticks of a relative encoder value: 1..63 turn up, 65..127 turn down by 128 − value.
 fn relative_steps(value: u8) -> i32 { i32::from(value) - if value >= 64 { 128 } else { 0 } }
 
+/// Where the packages put the examples, relative to the executable's folder: beside it (the Windows install and
+/// zip, the Linux tarball), in the macOS app's Resources, in the AppImage's usr/share, or the repository's
+/// examples beside `build/vbash`.
+const EXAMPLES: [&str; 4] = ["examples", "../Resources/examples", "../share/vbash/examples", "../examples"];
+
+/// The examples folder: the first of [`EXAMPLES`] that holds a patch.
+fn find_examples() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    EXAMPLES.iter().map(|rel| dir.join(rel)).find(|candidate| {
+        std::fs::read_dir(candidate).is_ok_and(|entries| {
+            entries.flatten().any(|e| e.path().extension().is_some_and(|x| x == "vbash"))
+        })
+    }).and_then(|found| std::fs::canonicalize(found).ok())
+}
+
 pub struct Session {
     pub patch: Patch,
     pub registry: Registry,
@@ -125,6 +140,11 @@ pub struct Session {
     pub patch_dir: Option<PathBuf>,
     /// Where module file dialogs start: the last picked file's folder.
     pub file_dir: Option<PathBuf>,
+    /// The bundled examples, for "Open examples…".
+    pub examples_dir: Option<PathBuf>,
+    /// The file name of the example the patch was opened from. Examples open as unsaved copies, so Save asks
+    /// where to save instead of writing into the app (signed on macOS, read-only in the AppImage).
+    pub example: Option<String>,
 }
 
 /// A scene recall in progress: each knob goes from `from` to `to` over `seconds`.
@@ -153,7 +173,8 @@ impl Session {
             encoder_positions: HashMap::new(),
             recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path,
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
-            cc_learn: None, scene: None, scene_store: false, morph: None, patch_dir, file_dir: settings.file_dir };
+            cc_learn: None, scene: None, scene_store: false, morph: None, patch_dir, file_dir: settings.file_dir,
+            examples_dir: find_examples(), example: None };
         session.send(EngineMsg::SetFormat(format));
         session.send(EngineMsg::SetAudioDevice(session.audio_device.clone()));
         if let Some(path) = settings.last_patch.filter(|p| p.exists()) {
@@ -182,6 +203,7 @@ impl Session {
             Command::New => {
                 self.patch = Patch::default();
                 self.path = None;
+                self.example = None;
                 self.modified = false;
                 self.module_errors.clear();
                 self.learn = None;
@@ -202,6 +224,7 @@ impl Session {
                 let path = if path.extension().is_some_and(|e| e == "vbash") { path } else { path.with_extension("vbash") };
                 self.write(&path)?;
                 self.path = Some(path);
+                self.example = None;
                 self.patch_dir = self.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
                 self.save_settings();
             }
@@ -466,8 +489,17 @@ impl Session {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let patch = Patch::from_json(&text, |kind| self.registry.get(kind))?;
         self.patch = patch;
-        self.path = Some(path.to_owned());
-        self.patch_dir = path.parent().map(Path::to_path_buf);
+        let example = self.examples_dir.as_deref().is_some_and(|dir| {
+            path.parent().and_then(|parent| std::fs::canonicalize(parent).ok()).as_deref() == Some(dir)
+        });
+        if example {
+            self.path = None;
+            self.example = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        } else {
+            self.path = Some(path.to_owned());
+            self.patch_dir = path.parent().map(Path::to_path_buf);
+            self.example = None;
+        }
         self.modified = false;
         self.module_errors.clear();
         self.learn = None;
@@ -526,9 +558,13 @@ impl Session {
         }
     }
 
-    /// `vbash — name`, with `*` when modified.
+    /// `vbash — name`, with `*` when modified; an example reads `name (example)` until it is saved.
     pub fn title(&self) -> String {
-        let name = self.path.as_deref().and_then(|p| p.file_name()).map_or("Untitled".into(), |n| n.to_string_lossy());
+        let name = match (&self.path, &self.example) {
+            (Some(path), _) => path.file_name().map_or("Untitled".into(), |n| n.to_string_lossy().into_owned()),
+            (None, Some(example)) => format!("{example} (example)"),
+            (None, None) => "Untitled".into(),
+        };
         format!("vbash — {name}{}", if self.modified { " *" } else { "" })
     }
 }
@@ -725,5 +761,28 @@ mod tests {
         let next = Session::new(Some(settings), modules, None);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((next.patch_dir.as_deref(), next.file_dir.as_deref()), (Some(patches.as_path()), Some(Path::new("/clips/night"))));
+    }
+
+    #[test]
+    fn examples_open_as_unsaved_copies() {
+        let dir = std::env::temp_dir().join(format!("vbash-examples-{}", std::process::id()));
+        let (examples, patches) = (dir.join("examples"), dir.join("patches"));
+        std::fs::create_dir_all(&examples).unwrap();
+        std::fs::create_dir_all(&patches).unwrap();
+        let mut s = session_with("lfo");
+        s.examples_dir = Some(std::fs::canonicalize(&examples).unwrap());
+        s.patch_dir = Some(patches.clone());
+        s.apply(Command::SaveAs(examples.join("hello.vbash"))).unwrap();
+        s.patch_dir = Some(patches.clone());
+        // An example opens without a file: Save must ask, and the next dialog still starts in the user's folder.
+        s.apply(Command::Open(examples.join("hello.vbash"))).unwrap();
+        assert_eq!((s.path.as_deref(), s.example.as_deref()), (None, Some("hello.vbash")));
+        assert_eq!(s.title(), "vbash — hello.vbash (example)");
+        assert_eq!(s.apply(Command::Save).unwrap_err(), "Choose a file with Save As");
+        assert_eq!(s.patch_dir.as_deref(), Some(patches.as_path()));
+        // Saved elsewhere, it is the user's own patch.
+        s.apply(Command::SaveAs(patches.join("mine.vbash"))).unwrap();
+        assert_eq!((s.example.as_deref(), s.title().as_str()), (None, "vbash — mine.vbash"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

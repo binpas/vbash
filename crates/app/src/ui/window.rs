@@ -280,10 +280,11 @@ impl VbashWindow {
         cx.notify();
     }
 
-    fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The Open dialog, in `start` or else the last patch's folder.
+    fn open_dialog(&mut self, start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         if mem::replace(&mut self.choosing, true) { return; }
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open patch").add_filter("vbash patch", &["vbash"]);
-        if let Some(dir) = &self.session.patch_dir { dialog = dialog.set_directory(dir); }
+        if let Some(dir) = start.as_ref().or(self.session.patch_dir.as_ref()) { dialog = dialog.set_directory(dir); }
         cx.spawn_in(window, async move |this, cx| {
             let file = dialog.pick_file().await.map(|f| f.path().to_path_buf());
             let _ = this.update_in(cx, |this, window, cx| {
@@ -295,7 +296,8 @@ impl VbashWindow {
 
     fn save_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if mem::replace(&mut self.choosing, true) { return; }
-        let name = self.session.path.as_deref().and_then(|p| p.file_name()).map_or("Untitled.vbash".into(), |n| n.to_string_lossy().into_owned());
+        let name = self.session.path.as_deref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| self.session.example.clone()).unwrap_or_else(|| "Untitled.vbash".into());
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Save patch").add_filter("vbash patch", &["vbash"])
             .set_file_name(name);
         if let Some(dir) = &self.session.patch_dir { dialog = dialog.set_directory(dir); }
@@ -336,6 +338,9 @@ impl VbashWindow {
         let osc_port = Choice::new("osc-port", format!("OSC: {}", port_label(session.osc_port)),
             OSC_PORTS.iter().map(|&p| port_label(p)).collect())
             .render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| this.send(Command::SetOscPort(OSC_PORTS[k]), window, cx));
+        // A caret beside Open… whose menu opens the bundled examples.
+        let examples = session.examples_dir.clone().map(|dir| Choice::new("file-open-more", "", vec!["Open examples…".into()])
+            .render(&self.open_choice, cx, move |this: &mut Self, _, window, cx| this.open_dialog(Some(dir.clone()), window, cx)));
         let recording = session.recording;
         let elapsed = self.recording_since.map_or(0, |t| t.elapsed().as_secs());
         let record_label = if recording { format!("● {:02}:{:02}", elapsed / 60, elapsed % 60) } else { "Record".into() };
@@ -364,7 +369,9 @@ impl VbashWindow {
         let stats = format!("{:.0} fps · {:.1} ms", self.stats.fps, self.stats.frame_ms);
         div().flex().flex_wrap().items_center().gap_2()
             .child(button("file-new", "New").on_click(sender(cx, || Command::New)))
-            .child(button("file-open", "Open…").on_click(cx.listener(|this: &mut Self, _, window, cx| this.open_dialog(window, cx))))
+            .child(div().flex().items_center().gap_0p5()
+                .child(button("file-open", "Open…").on_click(cx.listener(|this: &mut Self, _, window, cx| this.open_dialog(None, window, cx))))
+                .children(examples))
             .child(button("file-save", "Save").on_click(cx.listener(|this: &mut Self, _, window, cx| {
                 if this.session.path.is_some() { this.send(Command::Save, window, cx) } else { this.save_dialog(window, cx) }
             })))

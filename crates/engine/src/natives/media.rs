@@ -165,6 +165,10 @@ const END: usize = 2;
 const STILLS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// The most sound a file keeps queued, in frames: half a second.
 const MAX_QUEUED: usize = RATE as usize / 2;
+/// How far the sound may stray from the picture before it is moved back into step, in frames: 20 ms. Inside it the
+/// sound plays on unbroken; reading the picture's position wobbles by a few milliseconds from frame to frame, and
+/// following that wobble would click on every frame.
+const DRIFT: i64 = RATE as i64 / 50;
 
 /// A media file's sound at [`RATE`], timed by where it sits in the file, so each frame plays the sound that ends
 /// at the picture's position. Counting samples instead would keep whatever backlog playback started with: a
@@ -177,13 +181,15 @@ struct Sound {
 }
 
 impl Sound {
-    /// Fills `out` with the sound that ends at the file position `now` (frames at [`RATE`]): older sound is dropped,
-    /// and where the queue begins later, silence leads in.
+    /// Fills `out` with the next stretch of sound, which should end at the file position `now` (frames at
+    /// [`RATE`]). Within [`DRIFT`] of that it plays on unbroken; further behind, older sound is dropped, and
+    /// further ahead (or paused), silence leads in until the sound's time.
     fn fill(&mut self, out: &mut [[f32; 2]], now: Option<i64>) {
         out.fill([0.0; 2]);
         let (Some(now), Some(end)) = (now, self.end) else { return };
         let head = end - self.frames.len() as i64;
         let late = now - out.len() as i64 - head;
+        let late = if late.abs() <= DRIFT { 0 } else { late };
         if late > 0 { self.frames.drain(..(late as usize).min(self.frames.len())); }
         let lead = usize::try_from(-late).unwrap_or(0);
         for slot in out.iter_mut().skip(lead) {
@@ -356,24 +362,32 @@ mod tests {
     }
 
     #[test]
-    fn sound_plays_what_ends_at_the_pictures_position() {
+    fn sound_plays_on_unbroken_and_steps_back_into_time_beyond_the_drift() {
         let mut sound = Sound::default();
         let mut out = vec![[9.0; 2]; 800];
         // Nothing has arrived: silence.
         sound.fill(&mut out, Some(800));
         assert!(out.iter().all(|f| *f == [0.0; 2]));
-        // On time: the block is the sound up to the picture's position. Each frame value is its file position.
-        ramp(&mut sound, 0, 2000);
+        // The block is the sound up to the picture's position. Each frame's value is its file position.
+        ramp(&mut sound, 0, 20_000);
         sound.fill(&mut out, Some(800));
         assert_eq!((out[0][0], out[799][0]), (0.0, 799.0));
-        // Behind (a stall, or a faster speed): older sound is skipped.
-        sound.fill(&mut out, Some(1900));
-        assert_eq!((out[0][0], out[799][0]), (1100.0, 1899.0));
-        // Early (sound already queued past the picture, or the file paused): silence until its time.
-        ramp(&mut sound, 2000, 1000);
-        sound.fill(&mut out, Some(2500));
-        assert_eq!((out[0][0], out[199][0], out[200][0], out[799][0]), (0.0, 0.0, 1900.0, 2499.0));
-        sound.fill(&mut out, Some(2500));
+        // The position wobbles by a few milliseconds: the sound plays on without a gap.
+        sound.fill(&mut out, Some(1600 + 200));
+        assert_eq!((out[0][0], out[799][0]), (800.0, 1599.0));
+        // Behind by more than the drift (a stall, a faster speed): older sound is skipped.
+        let now = 2400 + DRIFT + 500;
+        sound.fill(&mut out, Some(now));
+        assert_eq!((out[0][0], out[799][0]), ((now - 800) as f32, (now - 1) as f32));
+        // Ahead by more than the drift: silence until its time.
+        let mut long = vec![[9.0; 2]; 2000];
+        let (head, paused_at) = (now, now + 2000 - DRIFT - 200);
+        sound.fill(&mut long, Some(paused_at));
+        let lead = (DRIFT + 200) as usize;
+        assert_eq!((long[lead - 1][0], long[lead][0], long[1999][0]), (0.0, head as f32, (head + 1999 - lead as i64) as f32));
+        // Paused: the position stands still; the sound plays on for less than the drift, then stops too.
+        sound.fill(&mut out, Some(paused_at));
+        sound.fill(&mut out, Some(paused_at));
         assert!(out.iter().all(|f| *f == [0.0; 2]));
         // After a seek the old sound is gone.
         sound.flush();

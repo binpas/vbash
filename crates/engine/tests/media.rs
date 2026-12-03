@@ -200,6 +200,61 @@ fn recording_from_start_begins_on_the_medias_first_frame() {
     assert!(start * 4 < next, "the recording opens {start} away from the movie's first frame and {next} from its second");
 }
 
+/// Plays `clip` into the Output with the Output audio input, records it from its start for 5 s to `name` in
+/// build/, and returns the recording's path.
+fn record_from_start(clip: &std::path::Path, name: &str) -> PathBuf {
+    let path = build_dir().join(name);
+    let _ = std::fs::remove_file(&path);
+    let engine = Engine::spawn(Format { width: 320, height: 180, fps: 30 }).unwrap();
+    engine.send(EngineMsg::SetAudioDevice(OUTPUT.into()));
+    engine.send(EngineMsg::Load(Arc::new(media_patch(clip.to_str().unwrap()))));
+    std::thread::sleep(Duration::from_millis(2500));
+    engine.send(EngineMsg::StartRecordingFromStart(path.clone()));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (mut started, mut result) = (None::<Instant>, None);
+    while result.is_none() {
+        assert!(Instant::now() < deadline, "the recording did not stop");
+        if started.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
+            engine.send(EngineMsg::StopRecording);
+            started = None;
+        }
+        for event in engine.frames().recv_blocking().unwrap().events {
+            match event {
+                EngineEvent::Recording { .. } => started = Some(Instant::now()),
+                EngineEvent::RecordingStopped { error, .. } => result = Some(error),
+                _ => (),
+            }
+        }
+    }
+    assert_eq!(result, Some(None));
+    path
+}
+
+/// A steady 440 Hz tone keeps unbroken through playback and recording: no sample jumps (a click) between the
+/// recording's first and last fifth of a second. Following the picture's position too closely once clicked on
+/// every frame.
+#[test]
+#[ignore = "needs ffmpeg, GStreamer with x264enc and an AAC encoder, and PULSE_SINK on a null sink"]
+fn recorded_sound_plays_on_without_clicks() {
+    let clip = build_dir().join("test-tone.mp4");
+    if !clip.exists() {
+        let status = Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=20",
+            "-f", "lavfi", "-i", "sine=f=440:sample_rate=48000:d=20", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-shortest"]).arg(&clip).status().expect("ffmpeg");
+        assert!(status.success());
+    }
+    let path = record_from_start(&clip, "test-tone-recording.mp4");
+    let raw = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&path)
+        .args(["-ac", "1", "-ar", "48000", "-f", "s16le", "-"]).output().expect("ffmpeg").stdout;
+    let samples: Vec<i32> = raw.chunks_exact(2).map(|b| i32::from(i16::from_le_bytes([b[0], b[1]]))).collect();
+    // A pure sine bends by under 20 between samples; a gap or skip jumps by hundreds.
+    let edge = 48_000 / 5;
+    let clicks: Vec<f64> = (edge.max(1)..samples.len().saturating_sub(edge))
+        .filter(|&n| (samples[n + 1] - 2 * samples[n] + samples[n - 1]).abs() > 500).map(|n| n as f64 / 48_000.0).collect();
+    assert!(samples.len() > 48_000 * 4, "the recording holds {} samples", samples.len());
+    assert!(clicks.is_empty(), "clicks at {clicks:?} s");
+}
+
 /// When each flash and each beep starts in `path`, in seconds: frames whose mean brightness rises past mid-grey,
 /// and where silence ends.
 fn flashes_and_beeps(path: &std::path::Path) -> (Vec<f64>, Vec<f64>) {
@@ -232,30 +287,7 @@ fn recorded_sound_keeps_time_with_the_picture() {
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"]).arg(&clip).status().expect("ffmpeg");
         assert!(status.success());
     }
-    let path = build_dir().join("test-sync-recording.mp4");
-    let _ = std::fs::remove_file(&path);
-    let engine = Engine::spawn(Format { width: 320, height: 180, fps: 30 }).unwrap();
-    engine.send(EngineMsg::SetAudioDevice(OUTPUT.into()));
-    engine.send(EngineMsg::Load(Arc::new(media_patch(clip.to_str().unwrap()))));
-    std::thread::sleep(Duration::from_millis(2500));
-    engine.send(EngineMsg::StartRecordingFromStart(path.clone()));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let (mut started, mut result) = (None::<Instant>, None);
-    while result.is_none() {
-        assert!(Instant::now() < deadline, "the recording did not stop");
-        if started.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
-            engine.send(EngineMsg::StopRecording);
-            started = None;
-        }
-        for event in engine.frames().recv_blocking().unwrap().events {
-            match event {
-                EngineEvent::Recording { .. } => started = Some(Instant::now()),
-                EngineEvent::RecordingStopped { error, .. } => result = Some(error),
-                _ => (),
-            }
-        }
-    }
-    assert_eq!(result, Some(None));
+    let path = record_from_start(&clip, "test-sync-recording.mp4");
     let (flashes, beeps) = flashes_and_beeps(&path);
     // The recording opens on a flash and its beep, which has no silence before it: compare the later ones.
     let offsets: Vec<f64> = flashes.iter().skip(1)

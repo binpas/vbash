@@ -99,7 +99,7 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![rate, choice("shape", "Shape", &["sine", "triangle", "saw", "square", "random"], 0.0), param("phase", "Phase", 0.0, 1.0, 0.0)],
             vec![port("out", PortKind::Control), port("cycle", PortKind::Control)], Vec::new()),
         def(Native::Audio, "audio", "Audio", Category::Control,
-            "Follows the sound on its audio jack, or the audio input chosen in the toolbar while that is unpatched: overall \
+            "Follows the sound on its audio jack, or the audio input chosen in Settings ▸ Audio Input while that is unpatched: overall \
              level, low, mid and high bands, each auto-ranged to swing 0 to 1 \
              with the recent music. Beat is a short gate on kicks; pulse jumps to 1 on each beat and fades over Pulse s. \
              Gain lifts every band within its range and each band's dB knob trims it; Release smooths the bands' fall; \
@@ -112,7 +112,7 @@ pub fn defs() -> Vec<ModuleDef> {
             ["level", "low", "mid", "high", "beat", "pulse"].iter().map(|n| port(n, PortKind::Control)).collect(),
             Vec::new()),
         def(Native::Spectrum, "spectrum", "Spectrum", Category::Control,
-            "Nine frequency bands, 40 Hz to 16 kHz, of the sound on its audio jack, or of the toolbar's audio input while that \
+            "Nine frequency bands, 40 Hz to 16 kHz, of the sound on its audio jack, or of the Settings audio input while that \
              is unpatched; each auto-ranged to swing 0 to 1 with the recent music.",
             vec![port("in", PortKind::Audio)],
             vec![param("gain", "Gain dB", -24.0, 24.0, 0.0), param("release", "Release s", 0.01, 1.0, 0.2)],
@@ -157,7 +157,7 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![port("out", PortKind::Audio)], Vec::new()),
         def(Native::Output, "output", "Output", Category::Output,
             "An image for a window or a display. The lowest-numbered Output is the main one: the preview and recordings show it, \
-             and its audio jack is the patch's sound, which plays, is analysed and is recorded while the toolbar's audio input \
+             and its audio jack is the patch's sound, which plays, is analysed and is recorded while the Settings audio input \
              is Output. Brightness down to 0 blacks it out. Rec is high while recording: patch it into a Media's Restart to \
              start a clip with the recording.",
             vec![port("in", PortKind::Rgb), port("audio", PortKind::Audio)],

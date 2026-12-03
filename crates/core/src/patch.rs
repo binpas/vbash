@@ -37,6 +37,8 @@ pub struct Module {
     pub values: Vec<f32>,
     pub settings: BTreeMap<String, String>,
     pub position: Option<[u16; 2]>,
+    /// Folded down to its title and jacks on the board.
+    pub collapsed: bool,
 }
 
 impl Module {
@@ -102,6 +104,8 @@ pub enum Edit {
     Add { kind: Arc<ModuleDef>, position: Option<[u16; 2]> },
     Remove(ModuleId),
     Arrange(ModuleId, [u16; 2]),
+    /// Folds a module down to its title and jacks, or opens it again.
+    Collapse(ModuleId, bool),
     Connect { from: (ModuleId, u8), to: (ModuleId, u8) },
     Disconnect((ModuleId, u8)),
     SetParam { module: ModuleId, slot: u16, value: f32 },
@@ -218,7 +222,7 @@ impl Patch {
                 let id = ModuleId(self.next_id);
                 self.next_id += 1;
                 self.modules.push(Module { id, kind: kind.id.clone(), values: kind.default_values(), def: kind,
-                    settings: BTreeMap::new(), position });
+                    settings: BTreeMap::new(), position, collapsed: false });
                 Ok(Change::Structure)
             }
             Edit::Remove(id) => {
@@ -231,6 +235,10 @@ impl Patch {
             }
             Edit::Arrange(id, position) => {
                 self.module_mut(id)?.position = Some(position);
+                Ok(Change::Meta)
+            }
+            Edit::Collapse(id, collapsed) => {
+                self.module_mut(id)?.collapsed = collapsed;
                 Ok(Change::Meta)
             }
             Edit::Connect { from, to } => {
@@ -369,6 +377,7 @@ impl Patch {
                 id: m.id.0,
                 kind: m.kind.clone(),
                 position: m.position,
+                collapsed: m.collapsed,
                 params: m.values.iter().enumerate().map(|(slot, &v)| (m.def.slot_name(slot).expect("slot in range"), v)).collect(),
                 settings: m.settings.clone(),
             }).collect(),
@@ -416,7 +425,8 @@ impl Patch {
             let settings = w.settings.iter().filter(|(k, _)| def.settings.iter().any(|s| &s.key == *k))
                 .map(|(k, v)| (k.clone(), v.clone())).collect();
             // The def's id, not the file's kind, so renamed modules (movie → media) save under their new name.
-            patch.modules.push(Module { id: ModuleId(w.id), kind: def.id.clone(), def, values, settings, position: w.position });
+            patch.modules.push(Module { id: ModuleId(w.id), kind: def.id.clone(), def, values, settings, position: w.position,
+                collapsed: w.collapsed });
         }
         if patch.modules.len() > MAX_MODULES { return Err(FULL.into()); }
         for c in &wire.cables {
@@ -487,6 +497,8 @@ struct WireModule {
     kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     position: Option<[u16; 2]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    collapsed: bool,
     #[serde(default)]
     params: BTreeMap<String, f32>,
     #[serde(default)]

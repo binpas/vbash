@@ -291,10 +291,12 @@ pub struct Renderer {
     patch: Patch,
     order: Vec<ModuleId>,
     feeds: HashMap<PortKey, Feed>,
-    /// The input the toolbar chose, opened while a module in the patch reads audio or it is [`OUTPUT`].
+    /// The input Settings ▸ Audio Input chose, opened while a module in the patch reads audio or it is [`OUTPUT`].
     audio_device: String,
     /// A shader module in the patch reads the audio texture.
     shaders_hear: bool,
+    /// The input's loudness this frame (RMS), while it is open.
+    input_level: Option<f32>,
     feed: AudioFeed,
     slots: HashMap<ModuleId, Slot>,
     /// Last frame's copies of back-edge outputs.
@@ -361,7 +363,7 @@ impl Renderer {
             full_readback: false, recorder: None, pending_recording: None, record_from: 0, recorded_sound: Vec::new(), midi: Vec::new(),
             osc: Vec::new(),
             events: Arc::default(), frame: 0, start: now,
-            audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, feed: AudioFeed::default(),
+            audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, input_level: None, feed: AudioFeed::default(),
             last: now, frame_times: Vec::new(), frame_ms: 0.0, fonts: None }
     }
 
@@ -562,7 +564,7 @@ impl Renderer {
         if let Ok(mut queue) = self.events.lock() { queue.extend(events); }
     }
 
-    /// Opens the toolbar's audio input while anything listens: an Audio or Spectrum module, an audio shader, or the
+    /// Opens the chosen audio input while anything listens: an Audio or Spectrum module, an audio shader, or the
     /// [`OUTPUT`] input, which hears the patch itself and plays it through the speakers.
     fn sync_audio(&mut self) {
         let hears_output = self.audio_device == OUTPUT;
@@ -717,6 +719,7 @@ impl Renderer {
         self.recorded_sound.clear();
         let mut input = self.audio.as_mut().and_then(|source| { source.poll(); source.input() });
         let audio = input.as_mut().map(|input| input.analyze(recording_sound.then_some(&mut self.recorded_sound)));
+        self.input_level = audio.as_ref().map(|levels| levels.level);
         let rate = input.as_ref().map(|input| input.sample_rate);
         if self.shaders_hear { self.feed.update(input.as_deref(), audio, dt, time, &self.gpu); }
         if let Some(recorder) = &mut self.recorder {
@@ -749,7 +752,7 @@ impl Renderer {
                         module.hear(heard);
                         module.process(&frame_time, &values, &inputs, outputs);
                     }
-                    // A patched audio jack does not need the toolbar's input.
+                    // A patched audio jack does not need the audio input.
                     if def.native() == Some(Native::Audio) {
                         slot.report(id, audio_error.clone().filter(|_| heard.is_none()).map_or(Ok(()), Err), &mut events);
                     }
@@ -1007,7 +1010,7 @@ impl Renderer {
                 }).chain(self.sounds.iter().map(|(key, sound)| {
                     (*key, sound.iter().fold(0.0f32, |peak, [l, r]| peak.max(l.abs()).max(r.abs())).min(1.0))
                 })).collect(),
-                stats: Stats { fps: self.frame_times.len() as f32, frame_ms: self.frame_ms, frame: images.frame },
+                stats: Stats { fps: self.frame_times.len() as f32, frame_ms: self.frame_ms, frame: images.frame, input: self.input_level },
                 events,
             };
             if let Err(error) = frames.try_send(bundle) {

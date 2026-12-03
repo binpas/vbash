@@ -19,6 +19,9 @@ impl Midi {
         (midi, rx)
     }
 
+    /// The names of the connected input ports.
+    pub fn ports(&self) -> impl Iterator<Item = &str> { self.connections.iter().map(|(name, _)| name.as_str()) }
+
     /// Connects ports whose names are new and forgets ports that went away.
     pub fn rescan(&mut self) {
         let Ok(probe) = MidiInput::new("vbash") else { return };

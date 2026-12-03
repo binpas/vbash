@@ -13,18 +13,20 @@ use board::{Board, Surface};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     canvas, div, img, point, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, DispatchPhase, Div, Hsla, MouseButton,
-    MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, SharedString, StyleRefinement, Window,
+    MouseDownEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, SharedString, Stateful, StyleRefinement, Window,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{button::{Button, ButtonVariants}, tooltip::Tooltip, ActiveTheme, Selectable, Sizable, Theme};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use vbash_core::{
     def::{Category, Family, ModuleDef, Native, PortKind, Scale, SettingKind, SlotSpec, PROGRAM_ACTIONS},
     patch::{Edit, Module, ModuleId, Patch},
 };
 
 use super::{
-    controls::{button, dim, heading, sender, Choice, Knob, KnobLearn, Owner, TextField},
+    controls::{button, dim, sender, Choice, Knob, KnobLearn, Owner, TextField},
     images::PreviewImages,
+    menus::{DeleteModule, DuplicateModule, FindModule, ResetModule, ToggleCollapsed},
     output_window::displays,
     palette,
 };
@@ -55,7 +57,7 @@ fn program_width() -> Pixels { px((4.0 * COLUMN).max(MIN_FACE) + PANEL_EDGES) }
 
 /// A module being dragged: a new one from the library, a random program of a family, or one on the board.
 #[derive(Clone)]
-enum ModuleDrag {
+pub(super) enum ModuleDrag {
     New(Arc<ModuleDef>),
     Program(Family),
     Existing { id: ModuleId, name: SharedString },
@@ -105,11 +107,6 @@ fn plate(body: impl IntoElement, border: Hsla, theme: &Theme) -> Div {
         .child(ear(theme)).child(div().flex_1().min_w_0().child(body)).child(ear(theme))
 }
 
-/// A status lamp.
-fn led(color: Hsla) -> Div {
-    div().size(px(9.)).flex_none().rounded_full().bg(color).border_1().border_color(color.opacity(0.5))
-}
-
 fn kind_color(kind: PortKind) -> Hsla {
     rgb(match kind { PortKind::Mono => MONO, PortKind::Rgb => RGB_JACK, PortKind::Control => CONTROL, PortKind::Audio => AUDIO }).into()
 }
@@ -130,11 +127,10 @@ pub(super) fn jack_legend(cx: &App) -> AnyElement {
 /// A jack: its module, whether it is an output, and its index.
 type JackKey = (ModuleId, bool, u8);
 
-/// Device names for the settings of camera and audio modules.
+/// Device names for the camera settings.
 #[derive(Default)]
 pub(super) struct Devices {
     pub cameras: Vec<String>,
-    pub audio: Vec<String>,
 }
 
 /// A black 160×90 preview with the image fitted inside.
@@ -219,16 +215,24 @@ pub(super) struct PatchView {
     dragging: Rc<Cell<Option<(ModuleId, u8)>>>,
     /// The output jack under the pointer, which the panel previews.
     pointed_output: Rc<Cell<Option<(ModuleId, u8)>>>,
-    /// The module kind under the pointer, for the info panel.
-    pointed: Rc<RefCell<Option<String>>>,
+    /// The module clicked last: the Edit menu, its shortcuts and the inspector act on it.
+    selected: Rc<Cell<Option<ModuleId>>>,
+    /// Where the board's menu opened, for the module it adds.
+    menu_at: Rc<Cell<Point<Pixels>>>,
 }
 
 impl PatchView {
-    /// `pointed` is shared with the library: the kind the info panel describes.
-    pub fn new(pointed: Rc<RefCell<Option<String>>>) -> Self {
+    pub fn new() -> Self {
         Self { controls: Vec::new(), surface: Surface::default(), jacks: Rc::default(), dragging: Rc::default(),
-            pointed_output: Rc::default(), pointed }
+            pointed_output: Rc::default(), selected: Rc::default(), menu_at: Rc::default() }
     }
+
+    /// The selected module, while it is in the patch.
+    pub fn selected(&self, session: &Session) -> Option<ModuleId> {
+        self.selected.get().filter(|&id| session.patch.module(id).is_some())
+    }
+
+    pub fn select(&self, id: Option<ModuleId>) { self.selected.set(id); }
 
     fn sync<V: Owner>(&mut self, session: &Session, window: &mut Window, cx: &mut Context<V>) {
         let modules = &session.patch.modules;
@@ -254,11 +258,19 @@ impl PatchView {
         let surface = self.surface.clone();
         let content = div().relative().flex_none().px_2().pt_2().pb(px(64.))
             .child(Board::new(panels, surface.clone()))
-            .when(empty, |content| content.child(div().absolute().top_2().left_2().child(dim("Drag modules here from the library.", cx))))
+            .when(empty, |content| content.child(div().absolute().top_2().left_2()
+                .child(dim("Drag modules here from the library, or right-click to add one.", cx))))
             .child(self.cables(session, &theme));
+        let (selected, menu_at) = (self.selected.clone(), self.menu_at.clone());
+        let add_menu = add_menu(session, surface.clone(), menu_at.clone(), cx);
         div().id("patch-board").test_support()
             .size_full().min_w_0().overflow_scroll().rounded_md().border_1().border_color(theme.border).bg(theme.foreground.opacity(0.03))
             .child(content)
+            // Before the panels see the press: a press on a panel selects it again, one on the board clears.
+            .capture_any_mouse_down(cx.listener(move |_: &mut V, event: &MouseDownEvent, _, cx| {
+                menu_at.set(event.position);
+                if selected.take().is_some() { cx.notify(); }
+            }))
             .drag_over::<ModuleDrag>(highlight)
             .on_drop(cx.listener(move |this: &mut V, drag: &ModuleDrag, window, cx| {
                 let mouse = window.mouse_position();
@@ -278,6 +290,7 @@ impl PatchView {
                     }
                 }
             }))
+            .context_menu(add_menu)
             .into_any_element()
     }
 
@@ -287,16 +300,22 @@ impl PatchView {
         open: &Option<SharedString>, devices: &Devices, theme: &Theme, window: &Window, cx: &mut Context<V>) -> AnyElement
     {
         let (id, def, knobs) = (module.id, &module.def, &controls.knobs);
+        let collapsed = module.collapsed;
+        let color = palette::category(def.category);
         let surface = self.surface.clone();
         let grip = div().flex().gap(px(2.)).children((0..2).map(|_| div().flex().flex_col().gap(px(2.))
             .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(theme.foreground.opacity(0.35))))));
         let title = div().id(SharedString::from(format!("module-{}", id.0))).test_support()
             .flex_1().min_w_0().flex().items_center().gap_2().cursor_grab()
             .child(grip)
-            .child(div().min_w_0().truncate().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(palette::orange(theme))
+            .child(div().min_w_0().truncate().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(color)
                 .child(def.family.map_or_else(|| def.name.clone(), |f| format!("{} · {}", f.label(), def.name))))
             .on_mouse_down(MouseButton::Left, move |event, _, _| surface.grab(id, event.position))
             .on_drag(ModuleDrag::Existing { id, name: def.name.clone().into() }, |drag, _, _, cx| cx.new(|_| drag.clone()));
+        let collapse = Button::new(SharedString::from(format!("module-collapse-{}", id.0))).ghost().xsmall()
+            .icon(if collapsed { IconName::ChevronDown } else { IconName::ChevronUp })
+            .tooltip(if collapsed { "Expand" } else { "Collapse to the jacks" })
+            .on_click(sender(cx, move || Command::Edit(Edit::Collapse(id, !collapsed))));
         let remove = Button::new(SharedString::from(format!("module-remove-{}", id.0))).ghost().xsmall()
             .icon(IconName::Close).tooltip("Remove")
             .on_click(sender(cx, move || Command::Edit(Edit::Remove(id))));
@@ -351,7 +370,7 @@ impl PatchView {
             let value = (module.values[param] + amount * signal * (p.max - p.min)).clamp(p.min, p.max);
             Some(f64::from(def.slot_spec(param).to_unit(value)))
         };
-        let dials = def.params.iter().enumerate().map(|(slot, param)| {
+        let dials = def.params.iter().enumerate().filter(|_| !collapsed).map(|(slot, param)| {
             let value = module.values[slot];
             match &knobs[slot] {
                 Some(knob) => knob.render(format!("knob-{}-{slot}", id.0), param.label.clone(), param.label.clone(),
@@ -376,7 +395,7 @@ impl PatchView {
                 .and_then(|s| images.control(s));
             let jack = self.jack((id, false, j as u8), name, kind, source.is_some(), glow, theme, cx);
             let amount = j.checked_sub(def.inputs.len()).and_then(|k| def.cv_params().nth(k)).and_then(|(param, _)| def.amount_slot(param));
-            match amount.and_then(|slot| knobs[slot].as_ref().map(|knob| (slot, knob))) {
+            match amount.filter(|_| !collapsed).and_then(|slot| knobs[slot].as_ref().map(|knob| (slot, knob))) {
                 Some((slot, knob)) => div().flex().flex_col().items_center()
                     .child(jack)
                     .child(knob.render(format!("knob-{}-{slot}", id.0), "amt", format!("{name} CV amount"),
@@ -394,25 +413,35 @@ impl PatchView {
         // A failed reload of the module's file shows here while the last good version runs.
         let error = session.registry.entries.get(&module.kind).and_then(|e| e.error.clone())
             .or_else(|| session.module_errors.get(&id).cloned());
-        let body = div().flex().flex_col().gap_1().px_1().pb_1()
-            .child(div().flex().items_center().gap_1().py_1().child(title).children(programs).children(learn_cc).child(remove))
-            .when(show_preview, |body| body.child(if metered { meters(def, id, images, theme) } else { preview(image) }))
-            .child(div().mx_auto().grid().grid_cols(columns(def) as u16).gap_x_1().gap_y_2().children(dials))
-            .child(jacks)
-            .children(self.settings(module, &controls.fields, open, devices, cx))
-            .children(error.map(|error| div().text_xs().text_color(theme.danger).child(error)));
+        let header = div().flex().items_center().gap_1().py_1()
+            .child(title).children(programs).children(learn_cc).child(collapse).child(remove);
+        let body = div().flex().flex_col().gap_1().px_1().pb_1().child(header);
+        // Folded, a panel keeps its jacks so its cables still land.
+        let body = if collapsed {
+            body.child(jacks)
+        } else {
+            body.when(show_preview, |body| body.child(if metered { meters(def, id, images, theme) } else { preview(image) }))
+                .child(div().mx_auto().grid().grid_cols(columns(def) as u16).gap_x_1().gap_y_2().children(dials))
+                .child(jacks)
+                .children(self.settings(module, &controls.fields, open, devices, cx))
+        }.children(error.map(|error| div().text_xs().text_color(theme.danger).child(error)));
         let focused = session.learn.is_some_and(|(m, _)| m == id);
-        let border = if focused { theme.ring } else { theme.border };
-        let pointed = self.pointed.clone();
-        let kind = module.kind.clone();
-        plate(body, border, theme).w(panel_width(def))
+        let border = if focused { theme.ring } else if self.selected.get() == Some(id) { theme.primary } else { theme.border };
+        let stripe = div().h(px(3.)).bg(color);
+        let selected = self.selected.clone();
+        plate(div().flex().flex_col().child(stripe).child(body), border, theme).w(panel_width(def))
             .id(SharedString::from(format!("module-panel-{}", id.0))).test_support()
-            .on_hover(cx.listener(move |_: &mut V, inside: &bool, _, cx| {
-                if *inside && pointed.borrow().as_ref() != Some(&kind) {
-                    *pointed.borrow_mut() = Some(kind.clone());
-                    cx.notify();
-                }
+            // After the board's capture cleared the selection.
+            .capture_any_mouse_down(cx.listener(move |_: &mut V, _: &MouseDownEvent, _, cx| {
+                selected.set(Some(id));
+                cx.notify();
             }))
+            .context_menu(move |menu, _, _| menu
+                .menu("Duplicate", Box::new(DuplicateModule))
+                .menu("Reset Knobs", Box::new(ResetModule))
+                .menu(if collapsed { "Expand" } else { "Collapse" }, Box::new(ToggleCollapsed))
+                .separator()
+                .menu("Delete", Box::new(DeleteModule)))
             .into_any_element()
     }
 
@@ -572,131 +601,61 @@ fn paint_cable(a: Point<Pixels>, b: Point<Pixels>, color: Hsla, window: &mut Win
     if let Ok(path) = path.build() { window.paint_path(path, color); }
 }
 
-/// The sidebar of modules, grouped by category. It keeps disclosure state across redraws.
-pub(super) struct ModuleLibrary {
-    collapsed: Rc<Cell<u16>>,
-    /// The module kind under the pointer, for the info panel.
-    pointed: Rc<RefCell<Option<String>>>,
+/// The board's right-click menu: every module by category, added where the menu opened.
+fn add_menu<V: Owner>(session: &Session, surface: Surface, at: Rc<Cell<Point<Pixels>>>, cx: &Context<V>)
+    -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static
+{
+    let view = cx.entity().downgrade();
+    let groups: Vec<(&'static str, Vec<Arc<ModuleDef>>)> = Category::ALL.into_iter().map(|category| {
+        let defs = session.registry.entries.values()
+            .filter(|e| e.error.is_none())
+            .filter_map(|e| e.def.clone().filter(|d| d.category == category && d.family.is_none()))
+            .collect::<Vec<_>>();
+        (category.label(), defs)
+    }).filter(|(_, defs)| !defs.is_empty()).collect();
+    let families: Vec<Family> = Family::ALL.into_iter().filter(|&f| !session.registry.family(f).is_empty()).collect();
+    move |menu, window, cx| {
+        let mut menu = menu.menu("Find Module…", Box::new(FindModule)).separator();
+        for (label, defs) in &groups {
+            let (defs, view, surface, at) = (defs.clone(), view.clone(), surface.clone(), at.clone());
+            menu = menu.submenu(*label, window, cx, move |mut menu, _, _| {
+                for def in &defs {
+                    let (def, view, surface, at) = (def.clone(), view.clone(), surface.clone(), at.clone());
+                    menu = menu.item(PopupMenuItem::new(def.name.clone()).on_click(move |_, window, cx| {
+                        let position = Some(surface.new_position(at.get(), panel_width(&def)));
+                        let cmd = Command::Edit(Edit::Add { kind: def.clone(), position });
+                        let _ = view.update(cx, |this, cx| this.send(cmd, window, cx));
+                    }));
+                }
+                menu
+            });
+        }
+        if !families.is_empty() {
+            let (families, view, surface, at) = (families.clone(), view.clone(), surface.clone(), at.clone());
+            menu = menu.submenu("Programs", window, cx, move |mut menu, _, _| {
+                for &family in &families {
+                    let (view, surface, at) = (view.clone(), surface.clone(), at.clone());
+                    menu = menu.item(PopupMenuItem::new(family.label()).on_click(move |_, window, cx| {
+                        let position = Some(surface.new_position(at.get(), program_width()));
+                        let _ = view.update(cx, |this, cx| this.send(Command::AddProgram { family, position }, window, cx));
+                    }));
+                }
+                menu
+            });
+        }
+        menu
+    }
 }
 
-impl ModuleLibrary {
-    pub fn new(pointed: Rc<RefCell<Option<String>>>) -> Self { Self { collapsed: Rc::default(), pointed } }
-
-    pub fn render<V: Owner>(&self, session: &Session, cx: &mut Context<V>) -> AnyElement {
-        let entries = &session.registry.entries;
-        let groups = Category::ALL.into_iter().filter_map(|category| {
-            let members: Vec<_> = entries.iter()
-                .filter(|(_, e)| e.def.as_ref().is_some_and(|d| d.category == category && d.family.is_none())).collect();
-            (!members.is_empty()).then(|| self.group(category.id(), category.label(), category as u16, &members, cx).into_any_element())
-        }).collect::<Vec<_>>();
-        let families: Vec<_> = Family::ALL.into_iter().map(|f| (f, session.registry.family(f).len())).filter(|(_, n)| *n > 0).collect();
-        let broken: Vec<_> = entries.iter().filter(|(_, e)| e.def.is_none()).collect();
-        div().flex().flex_col().gap_2()
-            .child(heading("Modules"))
-            .child(dim("Drag onto the board, or click to add.", cx))
-            .children(groups)
-            .when(!families.is_empty(), |list| list.child(self.programs(&families, cx)))
-            .when(!broken.is_empty(), |list| list.child(self.group("broken", "Not loaded", 15, &broken, cx)))
-            .into_any_element()
-    }
-
-    fn group<V: Owner>(&self, id: &str, label: &str, bit: u16, entries: &[(&String, &vbash_engine::registry::Entry)],
-        cx: &mut Context<V>) -> impl IntoElement
-    {
-        let theme = cx.theme().clone();
-        let bit = 1 << bit;
-        let expanded = self.collapsed.get() & bit == 0;
-        let collapsed = self.collapsed.clone();
-        let header = Button::new(SharedString::from(format!("module-category-{id}")))
-            .ghost().small().w_full().justify_start()
-            .icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
-            .label(label.to_owned())
-            .on_click(cx.listener(move |_: &mut V, _, _, cx| {
-                collapsed.set(collapsed.get() ^ bit);
-                cx.notify();
-            }));
-        let items = entries.iter().map(|(key, entry)| {
-            let name = entry.def.as_ref().map_or((*key).clone(), |d| d.name.clone());
-            let broken = entry.error.is_some();
-            let lamp = if broken { theme.danger } else { theme.primary };
-            let label = div().flex().items_center().gap_2().px_2().py_1p5()
-                .child(led(lamp))
-                .child(div().truncate().font_weight(gpui_kit::FontWeight::SEMIBOLD).when(broken, |d| d.text_color(theme.danger)).child(name));
-            let pointed = self.pointed.clone();
-            let kind = (*key).clone();
-            let item = plate(label, theme.border, &theme).id(SharedString::from(format!("module-library-{key}"))).test_support()
-                .on_hover(cx.listener(move |_: &mut V, inside: &bool, _, cx| {
-                    if *inside && pointed.borrow().as_ref() != Some(&kind) {
-                        *pointed.borrow_mut() = Some(kind.clone());
-                        cx.notify();
-                    }
-                }));
-            match (&entry.def, &entry.error) {
-                (_, Some(error)) => {
-                    let error = SharedString::from(error.clone());
-                    item.tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx)).into_any_element()
-                }
-                (Some(def), None) => {
-                    let def = def.clone();
-                    let add = def.clone();
-                    item.cursor_grab()
-                        .on_drag(ModuleDrag::New(def), |drag, _, _, cx| cx.new(|_| drag.clone()))
-                        .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| {
-                            this.send(Command::Edit(Edit::Add { kind: add.clone(), position: None }), window, cx);
-                        }))
-                        .into_any_element()
-                }
-                (None, None) => item.into_any_element(),
-            }
-        }).collect::<Vec<_>>();
-        div().flex().flex_col().gap_1().child(header)
-            .when(expanded, |group| group.child(div().flex().flex_col().gap_1().pl_2().children(items)))
-    }
-
-    /// One entry per family: dragging or clicking adds a random program of it.
-    fn programs<V: Owner>(&self, families: &[(Family, usize)], cx: &mut Context<V>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let bit = 1 << 14;
-        let expanded = self.collapsed.get() & bit == 0;
-        let collapsed = self.collapsed.clone();
-        let header = Button::new("module-category-programs").ghost().small().w_full().justify_start()
-            .icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
-            .label("Programs")
-            .on_click(cx.listener(move |_: &mut V, _, _, cx| {
-                collapsed.set(collapsed.get() ^ bit);
-                cx.notify();
-            }));
-        let items = families.iter().map(|&(family, count)| {
-            let label = div().flex().items_center().gap_2().px_2().py_1p5()
-                .child(led(palette::orange(&theme)))
-                .child(div().flex_1().truncate().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(family.label()))
-                .child(div().text_xs().text_color(theme.muted_foreground).child(count.to_string()));
-            let pointed = self.pointed.clone();
-            let key = format!("family:{}", family.id());
-            plate(label, theme.border, &theme).id(SharedString::from(format!("module-library-family-{}", family.id()))).test_support()
-                .on_hover(cx.listener(move |_: &mut V, inside: &bool, _, cx| {
-                    if *inside && pointed.borrow().as_ref() != Some(&key) {
-                        *pointed.borrow_mut() = Some(key.clone());
-                        cx.notify();
-                    }
-                }))
-                .cursor_grab()
-                .on_drag(ModuleDrag::Program(family), |drag, _, _, cx| cx.new(|_| drag.clone()))
-                .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| {
-                    this.send(Command::AddProgram { family, position: None }, window, cx);
-                }))
-        }).collect::<Vec<_>>();
-        div().flex().flex_col().gap_1().child(header)
-            .when(expanded, |group| group.child(div().flex().flex_col().gap_1().pl_2().children(items)))
-    }
+/// The inspector's frame.
+pub(super) fn info_panel(cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    div().id("module-info").max_h(px(360.)).overflow_y_scroll().flex().flex_col().gap_1().p_2().rounded_md()
+        .border_1().border_color(theme.border).bg(theme.foreground.opacity(0.04)).text_sm()
 }
 
 /// What a module does and its jacks.
-pub(super) fn module_info(def: Option<Arc<ModuleDef>>, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let panel = div().id("module-info").max_h(px(320.)).overflow_y_scroll().flex().flex_col().gap_1().p_2().rounded_md()
-        .border_1().border_color(theme.border).bg(theme.foreground.opacity(0.04)).text_sm();
-    let Some(def) = def else { return panel.child(dim("Point at a module to read what it does.", cx)).into_any_element() };
+pub(super) fn describe(panel: Stateful<Div>, def: &ModuleDef, cx: &App) -> Stateful<Div> {
     let jacks = |ports: Vec<(&str, PortKind)>| {
         if ports.is_empty() { return "—".to_owned(); }
         ports.iter().map(|(name, kind)| format!("{name} ({})", kind.label())).collect::<Vec<_>>().join(", ")
@@ -704,11 +663,21 @@ pub(super) fn module_info(def: Option<Arc<ModuleDef>>, cx: &App) -> AnyElement {
     let inputs = jacks(def.input_jacks().collect());
     let outputs = jacks(def.outputs.iter().map(|p| (p.name.as_str(), p.kind)).collect());
     panel
-        .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(palette::orange(theme)).child(def.name.clone()))
+        .child(div().flex().items_center().gap_2()
+            .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(palette::category(def.category)).child(def.name.clone()))
+            .child(dim(def.category.label(), cx)))
         .child(def.description.clone())
         .child(dim(format!("In: {inputs}"), cx))
         .child(dim(format!("Out: {outputs}"), cx))
-        .into_any_element()
+}
+
+/// The inspector for a library entry, or a hint when there is nothing to show.
+pub(super) fn module_info(def: Option<Arc<ModuleDef>>, cx: &App) -> AnyElement {
+    match def {
+        Some(def) => describe(info_panel(cx), &def, cx).into_any_element(),
+        None => info_panel(cx).child(dim("Click a module on the board to inspect it, or point at one in the library.", cx))
+            .into_any_element(),
+    }
 }
 
 /// What a program family is, and its programs.

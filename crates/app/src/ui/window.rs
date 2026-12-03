@@ -1,59 +1,72 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The main window: toolbar, module library, patch board, main preview, and
-//! the loops that feed it engine frames, MIDI and module file changes.
+//! The main window: menu bar and performance controls, the scene strip, module library, patch board, main preview
+//! and inspector, the status bar, and the loops that feed it engine frames, MIDI, OSC and module file changes.
 
-use std::{cell::RefCell, mem, path::PathBuf, rc::Rc, sync::Arc, time::{Duration, Instant}};
+use std::{cell::RefCell, mem, path::PathBuf, rc::Rc, time::{Duration, Instant}};
 
 use gpui_kit::{
-    div, img, point, prelude::*, px, rgb, size, AnyElement, AnyWindowHandle, App, Bounds, Context, FocusHandle, ObjectFit, SharedString,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+    div, img, point, prelude::*, px, rgb, size, AnyElement, AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, Hsla, Keystroke,
+    Menu, ObjectFit, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
-use gpui_kit::component::{button::ButtonVariants, tooltip::Tooltip, ActiveTheme, Selectable};
-use vbash_core::{def::{Family, ModuleDef, Native}, patch::{Edit, ModuleId, MAX_MORPH, MORPH_SLOT, PATCH, SCENES}};
+use gpui_kit::component::{
+    button::ButtonVariants, kbd::Kbd, menu::AppMenuBar, tooltip::Tooltip, ActiveTheme, GlobalState, Selectable, WindowExt,
+};
+use vbash_core::{def::{Family, Native}, patch::{Edit, ModuleId, MAX_MORPH, MORPH_SLOT, PATCH, SCENES}};
 use vbash_engine::{FrameBundle, Format, OscMessage, Stats, MAIN_PREVIEW};
 
 use super::{
-    controls::{button, dim, sender, Choice, ChoiceOwner, Knob, KnobLearn, Owner},
+    controls::{button, dim, sender, ChoiceOwner, Knob, KnobLearn, Owner},
     images::{convert, PreviewImages},
+    library::ModuleLibrary,
+    menus::{self, *},
     output_window::{displays, OutputWindow},
-    patch_view::{binding_label, family_info, jack_legend, module_info, Devices, ModuleLibrary, PatchView},
-    CancelLearn, APP_ID,
+    patch_view::{binding_label, describe, family_info, info_panel, jack_legend, module_info, Devices, PatchView},
+    APP_ID,
 };
 use crate::{midi::Midi, osc::OscListener, session::{Command, Session}, watch::watch};
-
-const RESOLUTIONS: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (3840, 2160)];
-const RATES: [u32; 2] = [30, 60];
-/// The OSC input ports to pick from; 0 is off.
-const OSC_PORTS: [u16; 6] = [0, 7000, 8000, 9000, 9001, 10000];
 
 /// What the scene strip does, for its tooltip.
 const SCENES_HELP: &str = "Scenes save every knob in the patch. Click Store, then a number, to save; click a number to recall it. \
     Recalling glides the knobs there over the Morph time (choices switch halfway). Scenes are saved with the patch, and \
     MIDI Learn or OSC can bind the scene buttons and Morph.";
 
+/// How long the MIDI and OSC lamps stay lit after a message.
+const LAMP: Duration = Duration::from_millis(150);
+
 pub(super) struct VbashWindow {
     pub(super) session: Session,
     images: PreviewImages,
     patch_view: PatchView,
     library: ModuleLibrary,
-    /// The module kind the info panel describes.
+    /// The library entry under the pointer, which the inspector describes.
     pointed: Rc<RefCell<Option<String>>>,
     open_choice: Option<SharedString>,
     focus: FocusHandle,
+    /// The menu bar on Windows and Linux; macOS shows the menus itself.
+    menu_bar: Entity<AppMenuBar>,
+    /// What the menus were last built from.
+    menu_state: Option<MenuState>,
+    examples: Vec<PathBuf>,
+    show_library: bool,
+    show_inspector: bool,
     /// The output windows, in Output module order.
     outputs: Vec<OutputView>,
-    /// Camera and audio device names, read again whenever a device dropdown opens.
+    /// Camera names, read again whenever a camera dropdown opens.
     devices: Devices,
     /// The device dropdown the lists were read for.
     devices_for: Option<SharedString>,
+    /// Audio inputs for the Settings menu, read every few seconds.
+    audio_inputs: Vec<String>,
     stats: Stats,
     recording_since: Option<Instant>,
     midi: Option<Midi>,
+    last_midi: Option<Instant>,
     /// The OSC listener, its port, and where it sends messages (set once the window starts).
     osc: Option<OscListener>,
     osc_bound: u16,
     osc_tx: Option<async_channel::Sender<OscMessage>>,
+    last_osc: Option<Instant>,
     _watcher: Option<notify::RecommendedWatcher>,
     title: String,
     choosing: bool,
@@ -96,7 +109,13 @@ impl Owner for VbashWindow {
     }
 }
 
-fn format_choice(format: Format) -> String { format!("{}×{}", format.width, format.height) }
+fn has_media(session: &Session) -> bool { session.patch.modules.iter().any(|m| m.def.native() == Some(Native::Media)) }
+
+/// A lamp that lights for a moment after `last`.
+fn lamp(last: Option<Instant>, on: Hsla, off: Hsla) -> impl IntoElement {
+    let lit = last.is_some_and(|t| t.elapsed() < LAMP);
+    div().size(px(8.)).flex_none().rounded_full().bg(if lit { on } else { off })
+}
 
 impl VbashWindow {
     pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -108,19 +127,20 @@ impl VbashWindow {
             async {}
         }).detach();
         let pointed: Rc<RefCell<Option<String>>> = Rc::default();
-        let patch_view = PatchView::new(pointed.clone());
-        let library = ModuleLibrary::new(pointed.clone());
-        let mut this = Self { session, images: PreviewImages::default(), patch_view, library, pointed, open_choice: None, focus,
-            outputs: Vec::new(), devices: Devices::default(), devices_for: None, stats: Stats::default(),
-            recording_since: None, midi: None, osc: None, osc_bound: 0, osc_tx: None,
-            _watcher: None, title: String::new(), choosing: false,
+        let library = ModuleLibrary::new(pointed.clone(), window, cx);
+        let examples = menus::examples(session.examples_dir.as_deref());
+        let mut this = Self { session, images: PreviewImages::default(), patch_view: PatchView::new(), library, pointed,
+            open_choice: None, focus, menu_bar: AppMenuBar::new(cx), menu_state: None, examples, show_library: true,
+            show_inspector: true, outputs: Vec::new(), devices: Devices::default(), devices_for: None, audio_inputs: Vec::new(),
+            stats: Stats::default(), recording_since: None, midi: None, last_midi: None, osc: None, osc_bound: 0, osc_tx: None,
+            last_osc: None, _watcher: None, title: String::new(), choosing: false,
             morph_knob: Knob::new(cx, 0.0, f64::from(MAX_MORPH), 0.0, |v| format!("{v:.1} s"),
                 |v| Command::Edit(Edit::SetMorph(v as f32))).compact() };
         this.follow_up(window, cx);
         this
     }
 
-    /// Starts the engine frame, MIDI and module watcher loops.
+    /// Starts the engine frame, MIDI, OSC, audio device and module watcher loops.
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(engine) = &self.session.engine {
             let frames = engine.frames();
@@ -134,7 +154,10 @@ impl VbashWindow {
         self.midi = Some(midi);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
-                let sent = this.update_in(cx, |this, window, cx| this.send(Command::Midi(event), window, cx));
+                let sent = this.update_in(cx, |this, window, cx| {
+                    this.last_midi = Some(Instant::now());
+                    this.send(Command::Midi(event), window, cx);
+                });
                 if sent.is_err() { break; }
             }
         }).detach();
@@ -142,12 +165,28 @@ impl VbashWindow {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             if this.update(cx, |this, _| { if let Some(midi) = &mut this.midi { midi.rescan(); } }).is_err() { break; }
         }).detach();
+        // Audio devices come and go; the Settings menu lists the current ones.
+        cx.spawn_in(window, async move |this, cx| loop {
+            let inputs = cx.background_executor().spawn(async { vbash_engine::list_audio_inputs() }).await;
+            let listed = this.update(cx, |this, cx| {
+                if this.audio_inputs != inputs {
+                    this.audio_inputs = inputs;
+                    this.sync_menus(cx);
+                }
+            });
+            if listed.is_err() { break; }
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+        }).detach();
         let (osc_tx, osc_rx) = async_channel::unbounded();
         self.osc_tx = Some(osc_tx);
         self.listen_osc();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(message) = osc_rx.recv().await {
-                if this.update_in(cx, |this, window, cx| this.send(Command::Osc(message), window, cx)).is_err() { break; }
+                let sent = this.update_in(cx, |this, window, cx| {
+                    this.last_osc = Some(Instant::now());
+                    this.send(Command::Osc(message), window, cx);
+                });
+                if sent.is_err() { break; }
             }
         }).detach();
         if let Some((watcher, changes)) = watch(&self.session.modules_dir) {
@@ -205,7 +244,43 @@ impl VbashWindow {
             _ => (),
         }
         self.sync_outputs(cx);
+        self.sync_menus(cx);
         cx.notify();
+    }
+
+    fn selected(&self) -> Option<ModuleId> { self.patch_view.selected(&self.session) }
+
+    fn menu_state(&self) -> MenuState {
+        let s = &self.session;
+        MenuState {
+            recent: s.recent.clone(),
+            examples: self.examples.clone(),
+            undo: s.undo_label(),
+            redo: s.redo_label(),
+            selected: self.selected().is_some(),
+            format: s.format,
+            audio: s.audio_device.clone(),
+            audio_inputs: self.audio_inputs.clone(),
+            osc_port: s.osc_port,
+            output: s.output_open,
+            recording: s.recording,
+            has_media: has_media(s),
+            learning: s.learning,
+            scene_store: s.scene_store,
+            library: self.show_library,
+            inspector: self.show_inspector,
+        }
+    }
+
+    /// Builds the menus again when what they show changed.
+    fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        let state = self.menu_state();
+        if self.menu_state.as_ref() == Some(&state) { return; }
+        #[cfg(target_os = "macos")]
+        cx.set_menus(menus::menus(&state));
+        GlobalState::global_mut(cx).set_app_menus(menus::menus(&state).into_iter().map(Menu::owned).collect());
+        self.menu_bar.update(cx, |bar, cx| bar.reload(cx));
+        self.menu_state = Some(state);
     }
 
     /// Opens and closes output windows to match the Output modules and their display settings, while Output is on.
@@ -280,11 +355,11 @@ impl VbashWindow {
         cx.notify();
     }
 
-    /// The Open dialog, in `start` or else the last patch's folder.
-    fn open_dialog(&mut self, start: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    /// The Open dialog, in the last patch's folder.
+    fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if mem::replace(&mut self.choosing, true) { return; }
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open patch").add_filter("vbash patch", &["vbash"]);
-        if let Some(dir) = start.as_ref().or(self.session.patch_dir.as_ref()) { dialog = dialog.set_directory(dir); }
+        if let Some(dir) = &self.session.patch_dir { dialog = dialog.set_directory(dir); }
         cx.spawn_in(window, async move |this, cx| {
             let file = dialog.pick_file().await.map(|f| f.path().to_path_buf());
             let _ = this.update_in(cx, |this, window, cx| {
@@ -310,45 +385,76 @@ impl VbashWindow {
         }).detach();
     }
 
-    fn toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let session = &self.session;
-        let format = session.format;
-        let resolutions = RESOLUTIONS.iter().map(|&(w, h)| SharedString::from(format!("{w}×{h}"))).collect();
-        let resolution = Choice::new("resolution", format_choice(format), resolutions)
-            .render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| {
-                let (width, height) = RESOLUTIONS[k];
-                let format = Format { width, height, ..this.session.format };
-                this.send(Command::SetFormat(format), window, cx);
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.path.is_some() { self.send(Command::Save, window, cx) } else { self.save_dialog(window, cx) }
+    }
+
+    /// Copies the selected module and selects the copy.
+    fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected() else { return };
+        let before = self.session.patch.modules.len();
+        self.send(Command::Duplicate(id), window, cx);
+        if self.session.patch.modules.len() > before { self.patch_view.select(self.session.patch.modules.last().map(|m| m.id)); }
+    }
+
+    fn toggle_collapsed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(module) = self.selected().and_then(|id| self.session.patch.module(id)) else { return };
+        let edit = Edit::Collapse(module.id, !module.collapsed);
+        self.send(Command::Edit(edit), window, cx);
+    }
+
+    /// Recalls scene `k`, or stores it: Store mode decides which a scene button does, so set it first.
+    fn scene(&mut self, k: usize, store: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.scene_store != store { self.send(Command::ToggleSceneStore, window, cx); }
+        self.send(Command::Scene(k), window, cx);
+    }
+
+    fn set_format(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(Command::SetFormat(format), window, cx);
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.learning {
+            self.send(Command::LearnMode(false), window, cx);
+        } else {
+            self.patch_view.select(None);
+            self.follow_up(window, cx);
+        }
+    }
+
+    fn shortcuts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, _, cx| {
+            let rows = SHORTCUTS.iter().map(|(keys, what)| {
+                div().flex().items_center().justify_between().gap_4().py_0p5()
+                    .child(div().text_sm().child(*what))
+                    .children(Keystroke::parse(keys).ok().map(Kbd::new))
             });
-        let rates = RATES.iter().map(|r| SharedString::from(format!("{r} fps"))).collect();
-        let rate = Choice::new("fps", format!("{} fps", format.fps), rates).render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| {
-            let format = Format { fps: RATES[k], ..this.session.format };
-            this.send(Command::SetFormat(format), window, cx);
+            dialog.title("Keyboard shortcuts").width(px(480.))
+                .child(div().flex().flex_col().children(rows)
+                    .child(div().pt_2().child(dim("In an output window, F toggles fullscreen and Escape leaves it.", cx))))
         });
-        let audio_names = self.devices.audio.clone();
-        let mut audio_options = vec![SharedString::from("Default input")];
-        audio_options.extend(audio_names.iter().map(|n| SharedString::from(n.clone())));
-        let heard = if session.audio_device.is_empty() { "Default input" } else { session.audio_device.as_str() };
-        let audio = Choice::new("audio-device", format!("Audio: {heard}"), audio_options)
-            .render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| {
-                let device = k.checked_sub(1).map_or(String::new(), |k| audio_names[k].clone());
-                this.send(Command::SetAudioDevice(device), window, cx);
-            });
-        let port_label = |port: u16| if port == 0 { SharedString::from("Off") } else { SharedString::from(port.to_string()) };
-        let osc_port = Choice::new("osc-port", format!("OSC: {}", port_label(session.osc_port)),
-            OSC_PORTS.iter().map(|&p| port_label(p)).collect())
-            .render(&self.open_choice, cx, move |this: &mut Self, k, window, cx| this.send(Command::SetOscPort(OSC_PORTS[k]), window, cx));
-        // A caret beside Open… whose menu opens the bundled examples.
-        let examples = session.examples_dir.clone().map(|dir| Choice::new("file-open-more", "", vec!["Open examples…".into()])
-            .render(&self.open_choice, cx, move |this: &mut Self, _, window, cx| this.open_dialog(Some(dir.clone()), window, cx)));
+    }
+
+    fn about_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, _, cx| {
+            dialog.title(format!("vbash {}", env!("CARGO_PKG_VERSION"))).width(px(420.))
+                .child(div().flex().flex_col().gap_2()
+                    .child("A modular video synthesizer: patch sources, shaders and controls into live visuals.")
+                    .child(dim("Free software under the GNU General Public License, version 3.", cx)))
+        });
+    }
+
+    /// The menu bar (not on macOS), MIDI learn's progress, and the performance buttons.
+    fn top_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let session = &self.session;
         let recording = session.recording;
         let elapsed = self.recording_since.map_or(0, |t| t.elapsed().as_secs());
         let record_label = if recording { format!("● {:02}:{:02}", elapsed / 60, elapsed % 60) } else { "Record".into() };
-        let mut record = button("record", record_label).selected(recording).on_click(sender(cx, || Command::ToggleRecording));
+        let mut record = button("record", record_label).selected(recording).tooltip("Start or stop recording the main output")
+            .on_click(sender(cx, || Command::ToggleRecording));
         if recording { record = record.danger(); }
         // With media in the patch, a second button rewinds it and records from its first frame.
-        let has_media = session.patch.modules.iter().any(|m| m.def.native() == Some(Native::Media));
-        let record_from_start = (has_media && !recording).then(|| button("record-from-start", "Record from start")
+        let record_from_start = (has_media(session) && !recording).then(|| button("record-from-start", "Record from start")
             .tooltip("Rewinds every media file and starts recording on its first frame")
             .on_click(sender(cx, || Command::RecordFromStart)));
         let learning = session.learning;
@@ -366,48 +472,95 @@ impl VbashWindow {
             Some(format!("Learning {}.{}{} — move a control", module.def.name, param.label, if amount { " amount" } else { "" }))
         });
         let learn_binding = session.learn.and_then(|(module, slot)| session.patch.binding(module, slot)).map(|b| b.relative);
-        let stats = format!("{:.0} fps · {:.1} ms", self.stats.fps, self.stats.frame_ms);
-        div().flex().flex_wrap().items_center().gap_2()
-            .child(button("file-new", "New").on_click(sender(cx, || Command::New)))
-            .child(div().flex().items_center().gap_0p5()
-                .child(button("file-open", "Open…").on_click(cx.listener(|this: &mut Self, _, window, cx| this.open_dialog(None, window, cx))))
-                .children(examples))
-            .child(button("file-save", "Save").on_click(cx.listener(|this: &mut Self, _, window, cx| {
-                if this.session.path.is_some() { this.send(Command::Save, window, cx) } else { this.save_dialog(window, cx) }
-            })))
-            .child(button("file-save-as", "Save As…").on_click(cx.listener(|this: &mut Self, _, window, cx| this.save_dialog(window, cx))))
-            .child(div().w(px(12.)))
-            .child(resolution)
-            .child(rate)
-            .child(audio)
-            .child(osc_port)
-            .child(div().w(px(12.)))
-            .child(button("output-toggle", "Output").selected(session.output_open).on_click(sender(cx, || Command::ToggleOutput)))
-            .child(record)
-            .children(record_from_start)
-            .child(button("midi-learn", "MIDI Learn").selected(learning).on_click(sender(cx, move || Command::LearnMode(!learning))))
-            .children(learn_text.map(|text| div().flex().items_center().gap_2().child(div().text_sm().text_color(cx.theme().ring).child(text))
+        let theme = cx.theme();
+        div().flex().items_center().gap_2().pb_1().border_b_1().border_color(theme.border)
+            .when(!cfg!(target_os = "macos"), |bar| bar.child(self.menu_bar.clone()))
+            .child(div().flex_1())
+            .children(learn_text.map(|text| div().flex().items_center().gap_2().child(div().text_sm().text_color(theme.ring).child(text))
                 .child(button("learn-clear", "Clear").ghost().on_click(sender(cx, || Command::ClearBinding)))
                 .children(learn_binding.map(|relative| button("learn-relative", "Relative").selected(relative)
                     .tooltip("An endless encoder: each tick turns the knob a step")
                     .on_click(sender(cx, || Command::ToggleRelative))))))
-            .child(div().flex_1())
-            .child(div().id("status").flex().gap_2().text_sm()
-                .child(div().text_color(cx.theme().muted_foreground).child(stats))
-                .child(div().max_w(px(520.)).truncate().child(session.status.clone())))
+            .child(button("output-toggle", "Output").selected(session.output_open).tooltip("Open the output windows")
+                .on_click(sender(cx, || Command::ToggleOutput)))
+            .child(record)
+            .children(record_from_start)
+            .child(button("midi-learn", "MIDI Learn").selected(learning)
+                .tooltip("Click a knob, then move a MIDI control or send OSC to bind it")
+                .on_click(sender(cx, move || Command::LearnMode(!learning))))
             .into_any_element()
     }
 
-    fn info_def(&self) -> Option<Arc<ModuleDef>> {
-        let kind = self.pointed.borrow().clone()?;
-        self.session.registry.get(&kind).or_else(|| self.session.patch.modules.iter().find(|m| m.kind == kind).map(|m| m.def.clone()))
+    /// Frame rate, format, the audio input and its level, MIDI and OSC activity, and the last message.
+    fn status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let session = &self.session;
+        let theme = cx.theme();
+        let (on, off) = (theme.success, theme.foreground.opacity(0.15));
+        let format = session.format;
+        let heard = if session.audio_device.is_empty() { "Default input" } else { session.audio_device.as_str() };
+        // RMS on a −60 to 0 dB scale.
+        let level = self.stats.input.map(|rms| ((20.0 * rms.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0));
+        let meter = div().w(px(56.)).h(px(6.)).rounded_full().bg(off)
+            .children(level.map(|level| div().h_full().rounded_full().bg(on).w(gpui_kit::relative(level))));
+        let ports: Vec<&str> = self.midi.as_ref().map(|m| m.ports().collect()).unwrap_or_default();
+        let midi_tip = SharedString::from(if ports.is_empty() { "No MIDI inputs".to_owned() } else { format!("MIDI: {}", ports.join(", ")) });
+        let osc = if session.osc_port == 0 { "OSC off".to_owned() } else { format!("OSC :{}", session.osc_port) };
+        let muted = theme.muted_foreground;
+        let item = |id: &'static str| div().id(id).flex().items_center().gap_1p5().text_color(muted);
+        let audio_tip = SharedString::from(match level {
+            Some(_) => format!("Audio input: {heard}"),
+            None => format!("Audio input: {heard} (closed until a module listens)"),
+        });
+        div().id("status").flex().items_center().gap_4().pt_1().border_t_1().border_color(theme.border).text_xs()
+            .child(item("status-fps").child(format!("{:.0} fps · {:.1} ms", self.stats.fps, self.stats.frame_ms)))
+            .child(item("status-format").child(format!("{}×{} · {} fps", format.width, format.height, format.fps)))
+            .child(item("status-audio").child(format!("Audio: {heard}")).child(meter)
+                .tooltip(move |window, cx| Tooltip::new(audio_tip.clone()).build(window, cx)))
+            .child(item("status-midi").child("MIDI").child(lamp(self.last_midi, on, off))
+                .tooltip(move |window, cx| Tooltip::new(midi_tip.clone()).build(window, cx)))
+            .child(item("status-osc").child(osc).child(lamp(self.last_osc, on, off)))
+            .child(div().flex_1().min_w_0().truncate().text_right().child(session.status.clone()))
+            .into_any_element()
     }
 
-    /// Reads the device lists again when a device dropdown opens, so devices plugged in later show up.
+    /// The library entry under the pointer, else the selected module, else a hint.
+    fn inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pointed = self.pointed.borrow().clone();
+        if let Some(kind) = pointed {
+            if let Some(family) = kind.strip_prefix("family:").and_then(Family::parse) {
+                return family_info(family, &self.session.registry.family(family), cx);
+            }
+            return module_info(self.session.registry.get(&kind), cx);
+        }
+        let Some(module) = self.selected().and_then(|id| self.session.patch.module(id)) else { return module_info(None, cx) };
+        let (id, def) = (module.id, &module.def);
+        let programs = def.family.map_or(0, |_| vbash_core::def::PROGRAM_ACTIONS.len());
+        let bindings: Vec<String> = (0..def.slot_count() + programs).filter_map(|slot| {
+            let label = binding_label(&self.session.patch, id, slot as u16)?;
+            let what = match def.slot_param(slot) {
+                Some((param, false)) => param.label.clone(),
+                Some((param, true)) => format!("{} amount", param.label),
+                None => ["Previous program", "Next program", "Random program"][def.program_action(slot)?].to_owned(),
+            };
+            Some(format!("{what}: {label}"))
+        }).collect();
+        let bindings = if bindings.is_empty() { "No MIDI or OSC bindings".to_owned() } else { format!("Bound: {}", bindings.join(", ")) };
+        let collapse = if module.collapsed { "Expand" } else { "Collapse" };
+        let actions = div().flex().flex_wrap().gap_1().pt_1()
+            .child(button("inspector-duplicate", "Duplicate").ghost()
+                .on_click(cx.listener(|this, _, window, cx| this.duplicate(window, cx))))
+            .child(button("inspector-reset", "Reset knobs").ghost().on_click(sender(cx, move || Command::ResetModule(id))))
+            .child(button("inspector-collapse", collapse).ghost()
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_collapsed(window, cx))))
+            .child(button("inspector-delete", "Delete").ghost().on_click(sender(cx, move || Command::Edit(Edit::Remove(id)))));
+        describe(info_panel(cx), def, cx).child(dim(bindings, cx)).child(actions).into_any_element()
+    }
+
+    /// Reads the camera list again when a camera dropdown opens, so cameras plugged in later show up.
     fn refresh_devices(&mut self) {
         let open = self.open_choice.clone().filter(|id| id.ends_with("-device"));
         if open.is_some() && open != self.devices_for {
-            self.devices = Devices { cameras: vbash_engine::list_cameras(), audio: vbash_engine::list_audio_inputs() };
+            self.devices = Devices { cameras: vbash_engine::list_cameras() };
         }
         self.devices_for = open;
     }
@@ -448,32 +601,90 @@ impl Render for VbashWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.images.drop_retired(window);
         self.refresh_devices();
-        let toolbar = self.toolbar(cx);
+        let top_bar = self.top_bar(cx);
         let scenes = self.scenes(window, cx);
-        let library = self.library.render(&self.session, cx);
+        let status_bar = self.status_bar(cx);
+        let inspector = self.show_inspector.then(|| self.inspector(cx));
+        let library = self.show_library.then(|| self.library.render(&self.session, cx));
         let Self { session, images, patch_view, open_choice, devices, .. } = self;
         let board = patch_view.render(session, images, open_choice, devices, window, cx);
         let main = images.main_preview();
-        let family = self.pointed.borrow().as_deref().and_then(|k| k.strip_prefix("family:")).and_then(Family::parse);
-        let info = match family {
-            Some(family) => family_info(family, &self.session.registry.family(family), cx),
-            None => module_info(self.info_def(), cx),
-        };
         let theme = cx.theme();
-        div().id("vbash-window").track_focus(&self.focus).key_context("VbashWindow")
-            .on_action(cx.listener(|this: &mut Self, _: &CancelLearn, window, cx| this.send(Command::LearnMode(false), window, cx)))
-            .size_full().flex().flex_col().gap_2().p_3()
+        let root = div().id("vbash-window").track_focus(&self.focus).key_context(menus::MAIN)
+            .size_full().flex().flex_col().gap_2().px_3().pt_1().pb_1()
             .bg(theme.background).text_color(theme.foreground)
-            .child(toolbar)
+            .child(top_bar)
             .child(scenes)
             .child(div().flex_1().min_h_0().flex().gap_3()
-                .child(div().id("library").w(px(220.)).flex_none().overflow_y_scroll().child(library))
+                .children(library.map(|library| div().id("library").w(px(220.)).flex_none().overflow_y_scroll().child(library)))
                 .child(div().flex_1().min_w_0().min_h_0().flex().child(board))
                 .child(div().w(px(MAIN_PREVIEW[0] as f32)).flex_none().flex().flex_col().gap_2()
                     .child(div().id("main-preview").w(px(MAIN_PREVIEW[0] as f32)).h(px(MAIN_PREVIEW[1] as f32)).bg(rgb(0x000000))
                         .children(main.map(|image| img(image).size_full().object_fit(ObjectFit::Contain))))
                     .child(dim(if self.session.engine.is_some() { "Main output" } else { "No engine" }, cx))
-                    .child(info)
-                    .child(jack_legend(cx))))
+                    .children(inspector)
+                    .when(self.show_inspector, |column| column.child(jack_legend(cx)))))
+            .child(status_bar);
+        self.actions(root, cx)
+    }
+}
+
+impl VbashWindow {
+    /// What the menus and shortcuts do.
+    fn actions(&self, root: gpui_kit::Stateful<gpui_kit::Div>, cx: &mut Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
+        root.on_action(cx.listener(|this, _: &CancelLearn, window, cx| this.escape(window, cx)))
+            .on_action(cx.listener(|this, _: &NewPatch, window, cx| this.send(Command::New, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenPatch, window, cx| this.open_dialog(window, cx)))
+            .on_action(cx.listener(|this, open: &OpenPath, window, cx| this.send(Command::Open(open.0.clone()), window, cx)))
+            .on_action(cx.listener(|this, _: &SavePatch, window, cx| this.save(window, cx)))
+            .on_action(cx.listener(|this, _: &SavePatchAs, window, cx| this.save_dialog(window, cx)))
+            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .on_action(cx.listener(|this, _: &ClearRecent, window, cx| this.send(Command::ClearRecent, window, cx)))
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.send(Command::Undo, window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.send(Command::Redo, window, cx)))
+            .on_action(cx.listener(|this, _: &DuplicateModule, window, cx| this.duplicate(window, cx)))
+            .on_action(cx.listener(|this, _: &ResetModule, window, cx| {
+                if let Some(id) = this.selected() { this.send(Command::ResetModule(id), window, cx); }
+            }))
+            .on_action(cx.listener(|this, _: &DeleteModule, window, cx| {
+                if let Some(id) = this.selected() { this.send(Command::Edit(Edit::Remove(id)), window, cx); }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCollapsed, window, cx| this.toggle_collapsed(window, cx)))
+            .on_action(cx.listener(|this, _: &FindModule, window, cx| {
+                this.show_library = true;
+                this.library.focus_search(window, cx);
+                this.follow_up(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleLibrary, window, cx| {
+                this.show_library = !this.show_library;
+                this.follow_up(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
+                this.show_inspector = !this.show_inspector;
+                this.follow_up(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleOutput, window, cx| this.send(Command::ToggleOutput, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleRecording, window, cx| this.send(Command::ToggleRecording, window, cx)))
+            .on_action(cx.listener(|this, _: &RecordFromStart, window, cx| this.send(Command::RecordFromStart, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleLearn, window, cx| {
+                let on = !this.session.learning;
+                this.send(Command::LearnMode(on), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSceneStore, window, cx| this.send(Command::ToggleSceneStore, window, cx)))
+            .on_action(cx.listener(|this, scene: &RecallScene, window, cx| this.scene(scene.0, false, window, cx)))
+            .on_action(cx.listener(|this, scene: &StoreScene, window, cx| this.scene(scene.0, true, window, cx)))
+            .on_action(cx.listener(|this, pick: &SetResolution, window, cx| {
+                let (width, height) = RESOLUTIONS[pick.0];
+                let format = Format { width, height, ..this.session.format };
+                this.set_format(format, window, cx);
+            }))
+            .on_action(cx.listener(|this, pick: &SetFrameRate, window, cx| {
+                let format = Format { fps: RATES[pick.0], ..this.session.format };
+                this.set_format(format, window, cx);
+            }))
+            .on_action(cx.listener(|this, pick: &SetAudioInput, window, cx| this.send(Command::SetAudioDevice(pick.0.clone()), window, cx)))
+            .on_action(cx.listener(|this, pick: &SetOscPort, window, cx| this.send(Command::SetOscPort(pick.0), window, cx)))
+            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| this.shortcuts_dialog(window, cx)))
+            .on_action(cx.listener(|this, _: &About, window, cx| this.about_dialog(window, cx)))
     }
 }

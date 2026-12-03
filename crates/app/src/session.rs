@@ -216,7 +216,7 @@ fn same(a: &Patch, b: &Patch) -> bool {
     a.next_id == b.next_id && a.morph_seconds == b.morph_seconds && a.cables == b.cables && a.midi == b.midi
         && a.osc == b.osc && a.scenes == b.scenes && a.modules.len() == b.modules.len()
         && a.modules.iter().zip(&b.modules).all(|(m, n)| m.id == n.id && m.kind == n.kind && Arc::ptr_eq(&m.def, &n.def)
-            && m.values == n.values && m.settings == n.settings && m.position == n.position)
+            && m.values == n.values && m.settings == n.settings && m.position == n.position && m.collapsed == n.collapsed)
 }
 
 /// The label of a move step: the panel that moved, or "Move modules" when a drop pinned several.
@@ -523,6 +523,8 @@ impl Session {
             Edit::Add { kind, .. } => format!("Add {}", kind.name),
             Edit::Remove(id) => format!("Delete {}", name(*id)),
             Edit::Arrange(id, _) => format!("Move {}", name(*id)),
+            Edit::Collapse(id, true) => format!("Collapse {}", name(*id)),
+            Edit::Collapse(id, false) => format!("Expand {}", name(*id)),
             Edit::Connect { .. } => "Connect cable".into(),
             Edit::Disconnect(_) => "Disconnect cable".into(),
             Edit::SetParam { module, slot, .. } => {

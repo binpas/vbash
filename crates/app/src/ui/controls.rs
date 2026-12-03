@@ -309,11 +309,6 @@ pub(super) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>
     Button::new(id.into()).label(label).small()
 }
 
-/// A section heading.
-pub(super) fn heading(text: impl Into<SharedString>) -> impl IntoElement {
-    div().text_lg().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(text.into())
-}
-
 /// Secondary text.
 pub(super) fn dim(text: impl Into<SharedString>, cx: &gpui_kit::App) -> impl IntoElement {
     div().text_sm().text_color(cx.theme().muted_foreground).child(text.into())

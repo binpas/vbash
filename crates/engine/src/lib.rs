@@ -85,6 +85,8 @@ pub struct Stats {
     pub frame_ms: f32,
     /// The engine frame the bundle's images were rendered at.
     pub frame: u64,
+    /// The audio input's loudness (RMS) this frame, while it is open: something in the patch listens.
+    pub input: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

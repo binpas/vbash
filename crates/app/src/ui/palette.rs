@@ -5,6 +5,7 @@
 
 use gpui_kit::{hsla, rgb, Hsla};
 use gpui_kit::component::Theme;
+use vbash_core::def::Category;
 
 const BLUE_DARK: u32 = 0x1ec8ff;
 const BLUE_LIGHT: u32 = 0x0090d0;
@@ -46,4 +47,20 @@ pub(super) fn apply(theme: &mut Theme) {
     theme.warning = orange;
     theme.chart_1 = blue;
     theme.chart_2 = orange;
+}
+
+/// Each library category's colour: module headers and library entries. Bright enough on the dark board, and apart
+/// from the jack colours where they could be confused.
+pub(super) fn category(category: Category) -> Hsla {
+    color(match category {
+        Category::Source => 0x5ec8ff,
+        Category::Generator => 0x4ade80,
+        Category::Processor => 0xa78bfa,
+        Category::Color => 0xf472b6,
+        Category::Key => 0x2dd4bf,
+        Category::Feedback => 0xfb923c,
+        Category::Control => 0xfacc15,
+        Category::Audio => 0xf87171,
+        Category::Output => 0xe5e7eb,
+    })
 }

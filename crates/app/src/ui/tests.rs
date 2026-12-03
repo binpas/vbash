@@ -164,3 +164,39 @@ fn scrolling_over_a_knob_turns_it_without_clicking_first(cx: &mut TestAppContext
     act(cx, handle, |window, cx| window.scroll("knob-1-1", ScrollDelta::Lines(point(0.0, -1.0)), cx));
     assert!((unit(cx) - before - 0.04).abs() < 1e-4, "{before} -> {}", unit(cx));
 }
+
+/// A shortcut with the platform's command modifier, as the app binds it.
+fn command(key: &str) -> String { format!("{}-{key}", if cfg!(target_os = "macos") { "cmd" } else { "ctrl" }) }
+
+#[gpui_kit::test]
+fn shortcuts_act_on_the_clicked_module(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| window.drag_to("module-library-ramps", "patch-board", cx));
+    act(cx, handle, |window, cx| {
+        window.click("module-1", cx);
+        window.press(&command("d"), cx);
+    });
+    assert_eq!(kinds(cx, &main), [(1, "ramps".to_owned()), (2, "ramps".to_owned())]);
+    // The copy is selected: Delete removes it, and undo brings it back.
+    act(cx, handle, |window, cx| window.press("delete", cx));
+    assert_eq!(kinds(cx, &main), [(1, "ramps".to_owned())]);
+    act(cx, handle, |window, cx| window.press(&command("z"), cx));
+    assert_eq!(kinds(cx, &main), [(1, "ramps".to_owned()), (2, "ramps".to_owned())]);
+    // A click on the empty board selects nothing, so Delete does nothing. The drop put the panel at the board's middle.
+    act(cx, handle, |window, cx| {
+        window.click_at("patch-board", point(px(4.), px(4.)), cx);
+        window.press("delete", cx);
+    });
+    assert_eq!(kinds(cx, &main).len(), 2);
+}
+
+#[gpui_kit::test]
+fn find_module_adds_the_first_match_on_enter(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| {
+        window.press(&command("f"), cx);
+        window.input("ramp", cx);
+        window.press("enter", cx);
+    });
+    assert_eq!(kinds(cx, &main), [(1, "ramps".to_owned())]);
+}

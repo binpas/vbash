@@ -548,7 +548,7 @@ impl ControlModule for AudioModule {
     fn hear(&mut self, sound: Option<&[[f32; 2]]>) { self.ear.hear(sound); }
 
     fn process(&mut self, t: &FrameTime, values: &[f32], _: &[Option<f32>], outputs: &mut [f32]) {
-        // The audio jack's sound when patched, else the toolbar's audio input.
+        // The audio jack's sound when patched, else the chosen audio input.
         let Some(levels) = self.ear.levels.or(t.audio) else {
             outputs.fill(0.0);
             return;
@@ -750,10 +750,10 @@ mod tests {
     }
 
     #[test]
-    fn a_patched_audio_jack_overrides_the_toolbar_input() {
+    fn a_patched_audio_jack_overrides_the_audio_input() {
         let tone: Vec<[f32; 2]> = (0..2048).map(|n| [0.8 * (std::f32::consts::TAU * 1000.0 * n as f32 / RATE as f32).sin(); 2]).collect();
         let silence = FrameTime { dt: 1.0 / FPS, time: 0.0, audio: Some(AudioLevels::default()), midi: Vec::new(), osc: Vec::new() };
-        // Both modules hear a silent toolbar input; only the patched one hears the 1 kHz tone, in its band.
+        // Both modules hear a silent audio input; only the patched one hears the 1 kHz tone, in its band.
         let (mut patched, mut unpatched) = (SpectrumModule::default(), SpectrumModule::default());
         let (mut heard, mut unheard) = ([0.0; BANDS], [0.0; BANDS]);
         patched.hear(Some(&tone));

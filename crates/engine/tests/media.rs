@@ -1,38 +1,51 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Movie playback and recording on this machine's GStreamer. Needs the fixture
+//! Media playback and recording on this machine's GStreamer. Needs the fixture
 //! `build/test.mp4`, with a 100 Hz soundtrack:
 //! `gst-launch-1.0 videotestsrc num-buffers=120 ! x264enc ! mp4mux name=m ! filesink location=build/test.mp4 audiotestsrc num-buffers=200 freq=100 ! audioconvert ! avenc_aac ! m.`
+//! The Output audio input plays through the speakers: run with `PULSE_SINK` naming a null sink.
 
 use std::{path::PathBuf, process::Command, sync::Arc, time::{Duration, Instant}};
 
 use vbash_core::patch::{Edit, Patch};
-use vbash_engine::{natives::audio::MOVIE, registry::Registry, Engine, EngineEvent, EngineMsg, Format};
+use vbash_engine::{natives::audio::OUTPUT, registry::Registry, Engine, EngineEvent, EngineMsg, Format};
 
 fn build_dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build") }
 
-fn movie_patch(path: &str) -> Patch {
+/// A Media module playing `path` into the Output, picture and sound.
+fn media_patch(path: &str) -> Patch {
     let registry = Registry::builtins();
     let mut patch = Patch::default();
-    patch.apply(Edit::Add { kind: registry.get("movie").unwrap(), position: None }).unwrap();
+    patch.apply(Edit::Add { kind: registry.get("media").unwrap(), position: None }).unwrap();
     patch.apply(Edit::Add { kind: registry.get("output").unwrap(), position: None }).unwrap();
-    let (movie, output) = (patch.modules[0].id, patch.modules[1].id);
-    patch.apply(Edit::SetSetting { module: movie, key: "path".into(), value: path.into() }).unwrap();
-    patch.apply(Edit::Connect { from: (movie, 0), to: (output, 0) }).unwrap();
+    let (media, output) = (patch.modules[0].id, patch.modules[1].id);
+    patch.apply(Edit::SetSetting { module: media, key: "path".into(), value: path.into() }).unwrap();
+    patch.apply(Edit::Connect { from: (media, 0), to: (output, 0) }).unwrap();
+    patch.apply(Edit::Connect { from: (media, 1), to: (output, 1) }).unwrap();
     patch
+}
+
+/// Waits up to 3 s for the control output `key` to pass `threshold`.
+fn wait_for_control(engine: &Engine, key: (vbash_core::patch::ModuleId, u8), threshold: f32, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(Instant::now() < deadline, "{what} within 3 s");
+        let bundle = engine.frames().recv_blocking().unwrap();
+        if bundle.controls.iter().any(|(k, v)| *k == key && *v > threshold) { break; }
+    }
 }
 
 #[test]
 #[ignore = "needs build/test.mp4 and GStreamer plugins"]
-fn movie_plays() {
+fn media_plays() {
     let fixture = build_dir().join("test.mp4");
     assert!(fixture.exists(), "missing {}", fixture.display());
     let engine = Engine::spawn(Format { width: 64, height: 36, fps: 30 }).unwrap();
     engine.send(EngineMsg::FullReadback(true));
-    engine.send(EngineMsg::Load(Arc::new(movie_patch(fixture.to_str().unwrap()))));
+    engine.send(EngineMsg::Load(Arc::new(media_patch(fixture.to_str().unwrap()))));
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        assert!(Instant::now() < deadline, "no movie frame within 2 s");
+        assert!(Instant::now() < deadline, "no media frame within 2 s");
         let bundle = engine.frames().recv_blocking().unwrap();
         for event in &bundle.events {
             if let EngineEvent::ModuleError { message, .. } = event { panic!("{message}"); }
@@ -42,33 +55,47 @@ fn movie_plays() {
 }
 
 #[test]
-#[ignore = "needs build/test.mp4 with sound and GStreamer plugins"]
-fn movie_sound_is_an_audio_input() {
+#[ignore = "needs build/test.mp4 with sound, GStreamer plugins, and PULSE_SINK on a null sink"]
+fn media_sound_through_a_mixer_plays_through_the_output_audio_input() {
     let fixture = build_dir().join("test.mp4");
     assert!(fixture.exists(), "missing {}", fixture.display());
     let engine = Engine::spawn(Format { width: 64, height: 36, fps: 30 }).unwrap();
-    engine.send(EngineMsg::SetAudioDevice(MOVIE.into()));
-    let mut patch = movie_patch(fixture.to_str().unwrap());
-    patch.apply(Edit::Add { kind: Registry::builtins().get("audio").unwrap(), position: None }).unwrap();
+    engine.send(EngineMsg::SetAudioDevice(OUTPUT.into()));
+    let registry = Registry::builtins();
+    let mut patch = media_patch(fixture.to_str().unwrap());
+    let (media, output) = (patch.modules[0].id, patch.modules[1].id);
+    patch.apply(Edit::Add { kind: registry.get("audio_mixer").unwrap(), position: None }).unwrap();
+    let mixer = patch.modules.last().unwrap().id;
+    patch.apply(Edit::Connect { from: (media, 1), to: (mixer, 0) }).unwrap();
+    patch.apply(Edit::Connect { from: (mixer, 0), to: (output, 1) }).unwrap();
+    patch.apply(Edit::Add { kind: registry.get("audio").unwrap(), position: None }).unwrap();
     let audio = patch.modules.last().unwrap().id;
     engine.send(EngineMsg::Load(Arc::new(patch)));
-    // The Audio module's level swatch lights up once the movie's tone arrives.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        assert!(Instant::now() < deadline, "the Audio module heard nothing from the movie within 3 s");
-        let bundle = engine.frames().recv_blocking().unwrap();
-        let level = bundle.previews.iter().find(|((id, out), _)| (*id, *out) == (audio, 0)).map(|(_, tile)| tile.get_pixel(80, 45)[0]);
-        if level.is_some_and(|l| l > 50) { break; }
-    }
+    wait_for_control(&engine, (audio, 0), 0.2, "the Audio module heard nothing from the Output");
 }
 
-/// Records `patch` for 2 s, `settle` after loading it, and returns the Recording note and gst-discoverer's report.
-/// The audio input is `VBASH_AUDIO_DEVICE`, or the system output.
-fn record(patch: Patch, settle: Duration, name: &str) -> (Option<String>, String) {
+#[test]
+#[ignore = "needs build/test.mp4 with sound and GStreamer plugins"]
+fn an_audio_modules_jack_hears_media_sound_without_any_input() {
+    let fixture = build_dir().join("test.mp4");
+    assert!(fixture.exists(), "missing {}", fixture.display());
+    let engine = Engine::spawn(Format { width: 64, height: 36, fps: 30 }).unwrap();
+    engine.send(EngineMsg::SetAudioDevice("no such device".into()));
+    let mut patch = media_patch(fixture.to_str().unwrap());
+    patch.apply(Edit::Add { kind: Registry::builtins().get("audio").unwrap(), position: None }).unwrap();
+    let (media, audio) = (patch.modules[0].id, patch.modules.last().unwrap().id);
+    patch.apply(Edit::Connect { from: (media, 1), to: (audio, 0) }).unwrap();
+    engine.send(EngineMsg::Load(Arc::new(patch)));
+    wait_for_control(&engine, (audio, 0), 0.2, "the Audio module heard nothing on its jack");
+}
+
+/// Records `patch` for 2 s from the audio input `device`, `settle` after loading it, and returns the Recording note
+/// and gst-discoverer's report.
+fn record(patch: Patch, device: Option<String>, settle: Duration, name: &str) -> (Option<String>, String) {
     let path = build_dir().join(name);
     let _ = std::fs::remove_file(&path);
     let engine = Engine::spawn(Format { width: 320, height: 180, fps: 30 }).unwrap();
-    if let Ok(device) = std::env::var("VBASH_AUDIO_DEVICE") { engine.send(EngineMsg::SetAudioDevice(device)); }
+    if let Some(device) = device { engine.send(EngineMsg::SetAudioDevice(device)); }
     engine.send(EngineMsg::Load(Arc::new(patch)));
     std::thread::sleep(settle);
     engine.send(EngineMsg::StartRecording(path.clone()));
@@ -105,7 +132,7 @@ fn difference(a: &[u8], b: &[u8]) -> u32 { a.iter().zip(b).map(|(x, y)| u32::fro
 
 #[test]
 #[ignore = "needs GStreamer with x264enc, and ffmpeg"]
-fn recording_from_start_begins_on_the_movies_first_frame() {
+fn recording_from_start_begins_on_the_medias_first_frame() {
     // A ball that moves every frame, so frames from different times differ.
     let clip = build_dir().join("test-ball.mp4");
     if !clip.exists() {
@@ -117,7 +144,7 @@ fn recording_from_start_begins_on_the_movies_first_frame() {
     let path = build_dir().join("test-from-start.mp4");
     let _ = std::fs::remove_file(&path);
     let engine = Engine::spawn(Format { width: 320, height: 180, fps: 30 }).unwrap();
-    engine.send(EngineMsg::Load(Arc::new(movie_patch(clip.to_str().unwrap()))));
+    engine.send(EngineMsg::Load(Arc::new(media_patch(clip.to_str().unwrap()))));
     // Let the movie play on, then record from its start.
     std::thread::sleep(Duration::from_millis(1500));
     engine.send(EngineMsg::StartRecordingFromStart(path.clone()));
@@ -155,7 +182,7 @@ fn ramps_patch(registry: &Registry) -> Patch {
 #[test]
 #[ignore = "needs an H.264 encoder and gst-discoverer-1.0"]
 fn recording_writes_h264() {
-    let (note, report) = record(ramps_patch(&Registry::builtins()), Duration::ZERO, "record-test.mp4");
+    let (note, report) = record(ramps_patch(&Registry::builtins()), None, Duration::ZERO, "record-test.mp4");
     assert_eq!(note, None);
     assert!(report.contains("H.264"), "{report}");
     assert!(report.contains("Width: 320") && report.contains("Height: 180"), "{report}");
@@ -168,7 +195,7 @@ fn seconds(report: &str) -> f64 {
     text.split(':').fold(0.0, |total, part| total * 60.0 + part.parse::<f64>().unwrap_or(0.0))
 }
 
-/// Records the sound of the audio input while an Audio module is in the patch.
+/// Records the sound of the audio input (`VBASH_AUDIO_DEVICE`, or the system output) while an Audio module is in the patch.
 #[test]
 #[ignore = "needs an audio session, an AAC encoder and gst-discoverer-1.0"]
 fn recording_includes_the_audio_module_sound() {
@@ -176,9 +203,21 @@ fn recording_includes_the_audio_module_sound() {
     let mut patch = ramps_patch(&registry);
     patch.apply(Edit::Add { kind: registry.get("audio").unwrap(), position: None }).unwrap();
     // The input takes about two seconds to start.
-    let (note, report) = record(patch, Duration::from_secs(3), "record-audio-test.mp4");
+    let (note, report) = record(patch, std::env::var("VBASH_AUDIO_DEVICE").ok(), Duration::from_secs(3), "record-audio-test.mp4");
     assert_eq!(note, None);
     assert!(report.contains("H.264"), "{report}");
     assert!(report.contains("audio #") && report.contains("AAC"), "{report}");
     assert!(seconds(&report) > 1.5, "{report}");
+}
+
+/// With the Output audio input, a recording carries the patch's own sound, without any Audio module.
+#[test]
+#[ignore = "needs build/test.mp4 with sound, an AAC encoder, gst-discoverer-1.0, and PULSE_SINK on a null sink"]
+fn recording_from_the_output_input_includes_the_media_sound() {
+    let fixture = build_dir().join("test.mp4");
+    assert!(fixture.exists(), "missing {}", fixture.display());
+    let (note, report) = record(media_patch(fixture.to_str().unwrap()), Some(OUTPUT.into()), Duration::from_millis(500),
+        "record-output-test.mp4");
+    assert_eq!(note, None);
+    assert!(report.contains("audio #") && report.contains("AAC"), "{report}");
 }

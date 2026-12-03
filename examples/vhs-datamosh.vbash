@@ -1,7 +1,7 @@
 {
   "version": 1,
   "modules": [
-    { "id": 1, "kind": "movie", "params": { "fit": 2.0 }, "settings": { "path": "" } },
+    { "id": 1, "kind": "media", "params": { "fit": 2.0 }, "settings": { "path": "" } },
     { "id": 2, "kind": "isf_glitch_shifter", "params": { "glitch_size": 0.12, "glitch_horizontal": 0.1, "glitch_horizontal.amount": 0.6 }, "settings": {} },
     { "id": 3, "kind": "feedback", "params": { "amount": 0.93, "zoom": 1.02, "rotate": 0.004, "hue": 0.02, "mode": 2.0, "threshold": 0.35 }, "settings": {} },
     { "id": 4, "kind": "isf_chromatic_aberration", "params": { "amount": 0.02, "amount.amount": 0.4, "falloff": 1.5 }, "settings": {} },
@@ -11,6 +11,7 @@
     { "id": 8, "kind": "audio", "params": { "release": 0.12, "low_trim": 3.0, "pulse": 0.15 }, "settings": {} }
   ],
   "cables": [
+    { "from": { "module": 1, "port": "sound" }, "to": { "module": 7, "port": "audio" } },
     { "from": { "module": 1, "port": "out" }, "to": { "module": 2, "port": "in" } },
     { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "in" } },
     { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "in" } },

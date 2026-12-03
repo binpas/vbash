@@ -21,7 +21,7 @@ use crate::{
     gpu::{begin_pass, clear, f16_bits, next_serial, render_pipeline, sampler_entry, texture_entry, Fit, Gpu, OutputTex, Target, FIELD},
     natives::{
         self,
-        audio::{AudioInput, AudioSource, Beat, Follower, MovieAudio, SPECTRUM, SYSTEM_OUTPUT, WAVE},
+        audio::{AudioInput, AudioSource, Beat, Follower, OutputSound, Speaker, OUTPUT, RATE, SPECTRUM, SYSTEM_OUTPUT, WAVE},
         midi::MidiEvent, osc::OscMessage, AudioLevels, ControlModule, FrameTime, SourceModule,
     },
     readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
@@ -185,6 +185,7 @@ enum Instance {
     Text(TextInst),
     Model(ModelInst),
     Output,
+    AudioMixer,
 }
 
 struct Slot {
@@ -231,6 +232,7 @@ impl Slot {
 enum Feed {
     Texture { from: PortKey, back: bool },
     Control(PortKey),
+    Sound(PortKey),
 }
 
 /// What shaders read about the audio: auto-levelled levels, beats, the waveform and the spectrum.
@@ -287,7 +289,7 @@ pub struct Renderer {
     patch: Patch,
     order: Vec<ModuleId>,
     feeds: HashMap<PortKey, Feed>,
-    /// The input the toolbar chose, opened while a module in the patch reads audio.
+    /// The input the toolbar chose, opened while a module in the patch reads audio or it is [`OUTPUT`].
     audio_device: String,
     /// A shader module in the patch reads the audio texture.
     shaders_hear: bool,
@@ -298,8 +300,16 @@ pub struct Renderer {
     /// 1×1 swatches of control outputs, for previews.
     swatches: HashMap<PortKey, OutputTex>,
     audio: Option<AudioSource>,
-    /// Where Movie modules send their sound, for the Movie audio input.
-    movie_audio: MovieAudio,
+    /// The main Output's audio, for the [`OUTPUT`] audio input.
+    output_sound: OutputSound,
+    /// Plays the main Output's audio while the audio input is [`OUTPUT`].
+    speaker: Option<Speaker>,
+    /// The newest block of sound on each audio output, at [`RATE`]; last frame's for outputs not yet run this frame.
+    sounds: HashMap<PortKey, Vec<[f32; 2]>>,
+    /// The part of a sample the frames so far were short of, so sound keeps exactly to [`RATE`].
+    sound_clock: f64,
+    /// The main Output's audio this frame.
+    out_sound: Vec<[f32; 2]>,
     /// The main output: the lowest-id Output module, black without one. The preview and recordings show it.
     main: OutputTex,
     /// The other Output modules' images.
@@ -343,7 +353,8 @@ impl Renderer {
         let readback = [ReadbackSet::new(&gpu.device), ReadbackSet::new(&gpu.device)];
         let now = Instant::now();
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
-            prev: HashMap::new(), swatches: HashMap::new(), audio: None, movie_audio: MovieAudio::default(), main, outputs: Vec::new(),
+            prev: HashMap::new(), swatches: HashMap::new(), audio: None, output_sound: OutputSound::default(), speaker: None,
+            sounds: HashMap::new(), sound_clock: 0.0, out_sound: Vec::new(), main, outputs: Vec::new(),
             atlas, main_preview, readback,
             full_readback: false, recorder: None, pending_recording: None, record_from: 0, recorded_sound: Vec::new(), midi: Vec::new(),
             osc: Vec::new(),
@@ -398,10 +409,8 @@ impl Renderer {
             EngineMsg::SetFormat(format) => self.set_format(format),
             EngineMsg::FullReadback(on) => self.full_readback = on,
             EngineMsg::SetAudioDevice(device) => {
-                if self.audio.as_ref().is_some_and(|source| source.device() != device) {
-                    self.audio = Some(AudioSource::open(&device, &self.movie_audio));
-                }
                 self.audio_device = device;
+                self.sync_audio();
             }
             EngineMsg::StartRecording(path) => self.start_recording(path),
             EngineMsg::StartRecordingFromStart(path) => {
@@ -500,12 +509,13 @@ impl Renderer {
                     let (module, result) = natives::control(native, &m.settings_with_defaults()).expect("a control native");
                     (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, result)
                 }
-                Some(native @ (Native::Camera | Native::Movie)) => {
-                    let module = natives::source(native, &m.settings_with_defaults(), &self.movie_audio).expect("a source native");
+                Some(native @ (Native::Camera | Native::Media)) => {
+                    let module = natives::source(native, &m.settings_with_defaults()).expect("a source native");
                     let out = OutputTex::field(&self.gpu.device, size);
                     clear(&mut encoder, &out.view, 0.0);
                     (Instance::Source { module, out }, Ok(()))
                 }
+                Some(Native::AudioMixer) => (Instance::AudioMixer, Ok(())),
                 Some(Native::Blur) => {
                     let out = OutputTex::field(&self.gpu.device, size);
                     clear(&mut encoder, &out.view, 0.0);
@@ -524,6 +534,7 @@ impl Renderer {
         self.feeds = patch.cables.iter().enumerate().map(|(k, c)| {
             let feed = match patch.output_kind(c.from) {
                 Some(PortKind::Control) => Feed::Control(c.from),
+                Some(PortKind::Audio) => Feed::Sound(c.from),
                 _ => Feed::Texture { from: c.from, back: plan.back_edges.contains(&k) },
             };
             (c.to, feed)
@@ -542,14 +553,65 @@ impl Renderer {
         }
         self.order = plan.order;
         self.shaders_hear = patch.modules.iter().any(|m| m.def.audio && m.def.native().is_none());
-        if !patch.modules.iter().any(|m| m.def.audio) {
-            self.audio = None;
-        } else if self.audio.as_ref().map(AudioSource::device) != Some(self.audio_device.as_str()) {
-            self.audio = Some(AudioSource::open(&self.audio_device, &self.movie_audio));
-        }
+        self.sounds.retain(|key, _| patch.module(key.0).is_some());
         self.patch = patch;
+        self.sync_audio();
         self.gpu.queue.submit([encoder.finish()]);
         if let Ok(mut queue) = self.events.lock() { queue.extend(events); }
+    }
+
+    /// Opens the toolbar's audio input while anything listens: an Audio or Spectrum module, an audio shader, or the
+    /// [`OUTPUT`] input, which hears the patch itself and plays it through the speakers.
+    fn sync_audio(&mut self) {
+        let hears_output = self.audio_device == OUTPUT;
+        if !hears_output && !self.patch.modules.iter().any(|m| m.def.audio) {
+            self.audio = None;
+        } else if self.audio.as_ref().map(AudioSource::device) != Some(self.audio_device.as_str()) {
+            self.audio = Some(AudioSource::open(&self.audio_device, &self.output_sound));
+        }
+        if !hears_output {
+            self.speaker = None;
+        } else if self.speaker.is_none() {
+            self.speaker = Some(Speaker::start());
+        }
+    }
+
+    /// The block of sound an audio input jack hears, if it is patched.
+    fn heard(&self, input: PortKey) -> Option<&[[f32; 2]]> {
+        match self.feeds.get(&input) {
+            Some(Feed::Sound(from)) => self.sounds.get(from).map(Vec::as_slice),
+            _ => None,
+        }
+    }
+
+    /// Sums the Audio Mixer's inputs, each times its gain, times the master gain.
+    fn run_mixer(&mut self, id: ModuleId, def: &ModuleDef, values: &[f32], block: usize) {
+        let master = self.modulated(id, def, values, 4);
+        let mut out = self.sounds.remove(&(id, 0)).unwrap_or_default();
+        out.clear();
+        out.resize(block, [0.0; 2]);
+        for j in 0..def.inputs.len() {
+            let gain = self.modulated(id, def, values, j) * master;
+            let Some(input) = self.heard((id, j as u8)) else { continue };
+            for (o, i) in out.iter_mut().zip(input) {
+                o[0] += i[0] * gain;
+                o[1] += i[1] * gain;
+            }
+        }
+        self.sounds.insert((id, 0), out);
+    }
+
+    /// Sends the main Output's audio jack to the [`OUTPUT`] input and, while that is chosen, the speakers.
+    fn send_output_sound(&mut self, block: usize) {
+        let jack = self.patch.outputs().first().and_then(|&id| self.patch.module(id))
+            .and_then(|m| m.def.inputs.iter().position(|p| p.kind == PortKind::Audio).map(|j| (m.id, j as u8)));
+        let mut out = std::mem::take(&mut self.out_sound);
+        out.clear();
+        if let Some(sound) = jack.and_then(|key| self.heard(key)) { out.extend(sound.iter().take(block)); }
+        out.resize(block, [0.0; 2]);
+        self.output_sound.send(&out);
+        if let Some(speaker) = &mut self.speaker { speaker.play(&out); }
+        self.out_sound = out;
     }
 
     /// The view an input jack samples, or how it reads otherwise.
@@ -563,7 +625,8 @@ impl Renderer {
                     None => (0.0, 0.0, None),
                 }
             }
-            None => (0.0, default, None),
+            // Sound never reaches a video jack: patching refuses it.
+            Some(Feed::Sound(_)) | None => (0.0, default, None),
         }
     }
 
@@ -630,6 +693,10 @@ impl Renderer {
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
         let time = now.duration_since(self.start).as_secs_f64();
+        // This frame's sound: as many samples as the frame took, carrying the fraction over.
+        self.sound_clock += f64::from(dt) * f64::from(RATE);
+        let block = self.sound_clock as usize;
+        self.sound_clock -= block as f64;
         let size = self.size();
         self.gpu.blitter.begin_frame();
         self.gpu.blur.begin_frame();
@@ -655,7 +722,7 @@ impl Renderer {
             let values = module.values.clone();
             let Some(kind) = self.slots.get(&id).map(|s| match s.instance {
                 Instance::Shader(_) => 0, Instance::Control { .. } => 1, Instance::Source { .. } => 2, Instance::Output => 3,
-                Instance::Blur { .. } => 4, Instance::Text(_) => 5, Instance::Model(_) => 6,
+                Instance::Blur { .. } => 4, Instance::Text(_) => 5, Instance::Model(_) => 6, Instance::AudioMixer => 7,
             }) else { continue };
             match kind {
                 0 => self.run_shader(id, &def, &values, time, size, &mut encoder),
@@ -663,10 +730,17 @@ impl Renderer {
                     let inputs: Vec<Option<f32>> = (0..def.input_jack_count())
                         .map(|j| match self.feeds.get(&(id, j as u8)) { Some(Feed::Control(from)) => Some(self.control(*from)), _ => None })
                         .collect();
+                    let ear = def.inputs.iter().position(|p| p.kind == PortKind::Audio)
+                        .and_then(|j| match self.feeds.get(&(id, j as u8)) { Some(Feed::Sound(from)) => Some(*from), _ => None });
+                    let heard = ear.map(|from| self.sounds.get(&from).map_or(&[][..], Vec::as_slice));
                     let slot = self.slots.get_mut(&id).expect("slot exists");
-                    if let Instance::Control { module, outputs } = &mut slot.instance { module.process(&frame_time, &values, &inputs, outputs); }
+                    if let Instance::Control { module, outputs } = &mut slot.instance {
+                        module.hear(heard);
+                        module.process(&frame_time, &values, &inputs, outputs);
+                    }
+                    // A patched audio jack does not need the toolbar's input.
                     if def.native() == Some(Native::Audio) {
-                        slot.report(id, audio_error.clone().map_or(Ok(()), Err), &mut events);
+                        slot.report(id, audio_error.clone().filter(|_| heard.is_none()).map_or(Ok(()), Err), &mut events);
                     }
                 }
                 2 => {
@@ -674,6 +748,13 @@ impl Renderer {
                     if let Instance::Source { module, out } = &mut slot.instance {
                         let result = module.prepare(&self.gpu, &mut encoder, &values, out);
                         if result.is_err() { clear(&mut encoder, &out.view, 0.0); }
+                        // Always drawn, so a file's sound keeps pace even while its jack is unpatched.
+                        if let Some(j) = def.outputs.iter().position(|p| p.kind == PortKind::Audio) {
+                            let mut sound = self.sounds.remove(&(id, j as u8)).unwrap_or_default();
+                            sound.resize(block, [0.0; 2]);
+                            module.sound(&mut sound);
+                            self.sounds.insert((id, j as u8), sound);
+                        }
                         slot.report(id, result, &mut events);
                     }
                 }
@@ -683,9 +764,11 @@ impl Renderer {
                     let result = self.run_model(id, &def, &values, dt, &mut encoder);
                     if let Some(slot) = self.slots.get_mut(&id) { slot.report(id, result, &mut events); }
                 }
+                7 => self.run_mixer(id, &def, &values, block),
                 _ => (),
             }
         }
+        self.send_output_sound(block);
         // A recording from the start begins once every movie shows its beginning again.
         if let Some((_, asked)) = &self.pending_recording {
             let rewound = self.slots.values().all(|s| match &s.instance { Instance::Source { module, .. } => module.restarted(), _ => true });
@@ -904,10 +987,13 @@ impl Renderer {
                 outputs: images.outputs,
                 main_preview: images.main_preview,
                 previews: images.previews,
+                // Control values, and the loudness of each sound, for meters and lit jacks.
                 controls: self.slots.iter().flat_map(|(id, slot)| {
                     let outputs: &[f32] = if let Instance::Control { outputs, .. } = &slot.instance { outputs } else { &[] };
                     outputs.iter().enumerate().map(move |(k, &value)| ((*id, k as u8), value))
-                }).collect(),
+                }).chain(self.sounds.iter().map(|(key, sound)| {
+                    (*key, sound.iter().fold(0.0f32, |peak, [l, r]| peak.max(l.abs()).max(r.abs())).min(1.0))
+                })).collect(),
                 stats: Stats { fps: self.frame_times.len() as f32, frame_ms: self.frame_ms, frame: images.frame },
                 events,
             };

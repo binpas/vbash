@@ -718,8 +718,8 @@ mod tests {
         std::fs::create_dir_all(&patches).unwrap();
         let (settings, modules) = (dir.join("settings.json"), std::env::temp_dir().join("vbash-no-user-modules"));
         let mut s = Session::new(Some(settings.clone()), modules.clone(), None);
-        let movie = s.registry.get("movie").unwrap();
-        s.apply(Command::Edit(Edit::Add { kind: movie, position: None })).unwrap();
+        let media = s.registry.get("media").unwrap();
+        s.apply(Command::Edit(Edit::Add { kind: media, position: None })).unwrap();
         s.apply(Command::Edit(Edit::SetSetting { module: ModuleId(1), key: "path".into(), value: "/clips/night/a.mp4".into() })).unwrap();
         s.apply(Command::SaveAs(patches.join("set"))).unwrap();
         let next = Session::new(Some(settings), modules, None);

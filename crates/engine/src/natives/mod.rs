@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Modules written in Rust: control sources (LFO, audio, MIDI, OSC), media
-//! sources (camera, movie), and the output.
+//! sources (camera, media files), the audio mixer, and the output.
 
 pub mod audio;
 pub mod lfo;
@@ -41,12 +41,16 @@ pub struct FrameTime {
 
 pub trait ControlModule: Send {
     fn process(&mut self, t: &FrameTime, values: &[f32], inputs: &[Option<f32>], outputs: &mut [f32]);
+    /// This frame's sound on the module's audio jack, `None` while it is unpatched; called before `process`.
+    fn hear(&mut self, _sound: Option<&[[f32; 2]]>) {}
 }
 
 pub trait SourceModule: Send {
     /// Uploads the newest frame and fits it into `out`.
     fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], out: &OutputTex) -> Result<(), String>;
-    /// Goes back to the beginning: movies rewind.
+    /// Fills `out` with this frame's sound at [`audio::RATE`]; silence when there is none.
+    fn sound(&mut self, out: &mut [[f32; 2]]) { out.fill([0.0; 2]); }
+    /// Goes back to the beginning: media rewinds.
     fn restart(&mut self) {}
     /// Whether the source shows its beginning again since [`SourceModule::restart`].
     fn restarted(&self) -> bool { true }
@@ -91,11 +95,12 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![rate, choice("shape", "Shape", &["sine", "triangle", "saw", "square", "random"], 0.0), param("phase", "Phase", 0.0, 1.0, 0.0)],
             vec![port("out", PortKind::Control)], Vec::new()),
         def(Native::Audio, "audio", "Audio", Category::Control,
-            "Follows the audio input chosen in the toolbar: overall level, low, mid and high bands, each auto-ranged to swing 0 to 1 \
+            "Follows the sound on its audio jack, or the audio input chosen in the toolbar while that is unpatched: overall \
+             level, low, mid and high bands, each auto-ranged to swing 0 to 1 \
              with the recent music. Beat is a short gate on kicks; pulse jumps to 1 on each beat and fades over Pulse s. \
              Gain lifts every band within its range and each band's dB knob trims it; Release smooths the bands' fall; \
              Sensitivity catches softer kicks.",
-            Vec::new(),
+            vec![port("in", PortKind::Audio)],
             vec![param("gain", "Gain dB", -24.0, 24.0, 0.0), param("release", "Release s", 0.01, 1.0, 0.2),
                 param("level_trim", "Level dB", -24.0, 24.0, 0.0), param("low_trim", "Low dB", -24.0, 24.0, 0.0),
                 param("mid_trim", "Mid dB", -24.0, 24.0, 0.0), param("high_trim", "High dB", -24.0, 24.0, 0.0),
@@ -103,8 +108,9 @@ pub fn defs() -> Vec<ModuleDef> {
             ["level", "low", "mid", "high", "beat", "pulse"].iter().map(|n| port(n, PortKind::Control)).collect(),
             Vec::new()),
         def(Native::Spectrum, "spectrum", "Spectrum", Category::Control,
-            "Nine frequency bands of the audio input, 40 Hz to 16 kHz, each auto-ranged to swing 0 to 1 with the recent music.",
-            Vec::new(),
+            "Nine frequency bands, 40 Hz to 16 kHz, of the sound on its audio jack, or of the toolbar's audio input while that \
+             is unpatched; each auto-ranged to swing 0 to 1 with the recent music.",
+            vec![port("in", PortKind::Audio)],
             vec![param("gain", "Gain dB", -24.0, 24.0, 0.0), param("release", "Release s", 0.01, 1.0, 0.2)],
             (1..=audio::BANDS).map(|k| port(&format!("b{k}"), PortKind::Control)).collect(),
             Vec::new()),
@@ -130,13 +136,24 @@ pub fn defs() -> Vec<ModuleDef> {
         def(Native::Camera, "camera", "Camera", Category::Source, "Live video from a camera.",
             Vec::new(), vec![choice("fit", "Fit", &FIT, 2.0)], vec![port("out", PortKind::Rgb)],
             vec![setting("device", "Camera", SettingKind::Camera, "")]),
-        def(Native::Movie, "movie", "Movie", Category::Source, "Plays a movie in a loop, or shows a still image.",
+        def(Native::Media, "media", "Media", Category::Source,
+            "Plays a movie or an audio file in a loop, or shows a still image. Its sound comes out of the sound jack: \
+             patch it into an Output's audio jack to hear it.",
             Vec::new(), vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0)],
-            vec![port("out", PortKind::Rgb)], vec![setting("path", "File", file("Open movie or image", &[]), "")]),
+            vec![port("out", PortKind::Rgb), port("sound", PortKind::Audio)],
+            vec![setting("path", "File", file("Open media", &[]), "")]),
+        def(Native::AudioMixer, "audio_mixer", "Audio Mixer", Category::Audio,
+            "Mixes four audio inputs. Each gain and the master go from silent at 0 to double at 2; \
+             patch control values into them to duck or swell the sound.",
+            ["a", "b", "c", "d"].iter().map(|n| port(n, PortKind::Audio)).collect(),
+            [("gain_a", "A"), ("gain_b", "B"), ("gain_c", "C"), ("gain_d", "D"), ("master", "Master")].iter()
+                .map(|(name, label)| ParamDef { cv: true, ..param(name, label, 0.0, 2.0, 1.0) }).collect(),
+            vec![port("out", PortKind::Audio)], Vec::new()),
         def(Native::Output, "output", "Output", Category::Output,
-            "An image for a window or a display. The lowest-numbered Output is the main one: the preview and recordings show it. \
-             Brightness down to 0 blacks it out.",
-            vec![port("in", PortKind::Rgb)],
+            "An image for a window or a display. The lowest-numbered Output is the main one: the preview and recordings show it, \
+             and its audio jack is the patch's sound, which plays, is analysed and is recorded while the toolbar's audio input \
+             is Output. Brightness down to 0 blacks it out.",
+            vec![port("in", PortKind::Rgb), port("audio", PortKind::Audio)],
             vec![ParamDef { cv: true, ..param("brightness", "Brightness", 0.0, 1.0, 1.0) },
                 ParamDef { cv: true, ..param("hue", "Hue", -0.5, 0.5, 0.0) },
                 ParamDef { cv: true, ..param("saturation", "Saturation", 0.0, 2.0, 1.0) }],
@@ -199,12 +216,12 @@ pub fn control(native: Native, settings: &BTreeMap<String, String>) -> Option<(B
     }
 }
 
-/// A source module; Movie modules send their sound to `movie_audio`.
-pub fn source(native: Native, settings: &BTreeMap<String, String>, movie_audio: &audio::MovieAudio) -> Option<Box<dyn SourceModule>> {
+/// A source module.
+pub fn source(native: Native, settings: &BTreeMap<String, String>) -> Option<Box<dyn SourceModule>> {
     let get = |key: &str| settings.get(key).cloned().unwrap_or_default();
     match native {
         Native::Camera => Some(Box::new(media::Camera::new(&get("device")))),
-        Native::Movie => Some(Box::new(media::Movie::new(&get("path"), movie_audio.clone()))),
+        Native::Media => Some(Box::new(media::Media::new(&get("path")))),
         _ => None,
     }
 }

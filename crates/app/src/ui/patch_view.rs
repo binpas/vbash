@@ -42,6 +42,7 @@ const RGB_CABLES: [u32; 3] = [0xff4fd8, 0x39d98a, 0x1ec8ff];
 const RGB_JACK: u32 = 0x1ec8ff;
 const MONO: u32 = 0xb38cff;
 const CONTROL: u32 = 0xffd23f;
+const AUDIO: u32 = 0xff7a45;
 
 fn columns(def: &ModuleDef) -> usize { def.params.len().clamp(2, 4) }
 
@@ -110,7 +111,7 @@ fn led(color: Hsla) -> Div {
 }
 
 fn kind_color(kind: PortKind) -> Hsla {
-    rgb(match kind { PortKind::Mono => MONO, PortKind::Rgb => RGB_JACK, PortKind::Control => CONTROL }).into()
+    rgb(match kind { PortKind::Mono => MONO, PortKind::Rgb => RGB_JACK, PortKind::Control => CONTROL, PortKind::Audio => AUDIO }).into()
 }
 
 /// What the jack colours mean, for under the info panel.
@@ -122,6 +123,7 @@ pub(super) fn jack_legend(cx: &App) -> AnyElement {
         .child(entry(PortKind::Mono, "mono", "greyscale and CV"))
         .child(entry(PortKind::Rgb, "rgb", "colour video"))
         .child(entry(PortKind::Control, "control", "one value per frame"))
+        .child(entry(PortKind::Audio, "audio", "sound"))
         .into_any_element()
 }
 
@@ -141,13 +143,14 @@ fn preview(image: Option<Arc<gpui_kit::RenderImage>>) -> Div {
         .children(image.map(|image| img(image).size_full().object_fit(ObjectFit::Contain)))
 }
 
-/// Live bars for a module whose outputs are all control values (Audio, Spectrum, LFO…), in the preview's place.
+/// Live bars, in the preview's place, for a module whose outputs are all control values (Audio, Spectrum, LFO…) or all
+/// sound (the Audio Mixer's loudness).
 fn meters(def: &ModuleDef, id: ModuleId, images: &PreviewImages, theme: &Theme) -> Div {
     let bars = def.outputs.iter().enumerate().map(|(k, port)| {
         let value = images.control((id, k as u8)).unwrap_or(0.0).clamp(0.0, 1.0);
         div().flex_1().min_w_0().h_full().flex().flex_col().items_center().gap_0p5()
             .child(div().w(px(10.)).flex_1().flex().flex_col().justify_end().rounded_sm().bg(theme.foreground.opacity(0.08))
-                .child(div().w_full().h(gpui_kit::relative(value)).rounded_sm().bg(rgb(CONTROL))))
+                .child(div().w_full().h(gpui_kit::relative(value)).rounded_sm().bg(kind_color(port.kind))))
             .child(div().w_full().text_xs().text_center().truncate().text_color(theme.muted_foreground).child(port.name.clone()))
     });
     div().w(px(PREVIEW[0])).h(px(PREVIEW[1])).flex_none().mx_auto().flex().gap_0p5().p_1().rounded_sm().bg(rgb(0x000000))
@@ -328,7 +331,8 @@ impl PatchView {
             (!def.outputs.is_empty()).then(|| images.get((id, output))).flatten()
         };
         let show_preview = !def.outputs.is_empty() || def.native() == Some(Native::Output);
-        let metered = !def.outputs.is_empty() && def.outputs.iter().all(|p| p.kind == PortKind::Control);
+        let metered = def.outputs.first().is_some_and(|first| matches!(first.kind, PortKind::Control | PortKind::Audio)
+            && def.outputs.iter().all(|p| p.kind == first.kind));
         let learn = |slot: usize| KnobLearn {
             pick: session.learning.then_some(Command::LearnTarget(id, slot as u16)),
             target: session.learn == Some((id, slot as u16)),
@@ -353,9 +357,10 @@ impl PatchView {
             }
         }).collect::<Vec<_>>();
         let inputs = def.input_jacks().enumerate().map(|(j, (name, kind))| {
-            // A control value into a jack lights it, like the output it comes from.
+            // A control value or sound into a jack lights it, like the output it comes from.
             let source = session.patch.source((id, j as u8));
-            let glow = source.filter(|s| session.patch.output_kind(*s) == Some(PortKind::Control)).and_then(|s| images.control(s));
+            let glow = source.filter(|s| matches!(session.patch.output_kind(*s), Some(PortKind::Control | PortKind::Audio)))
+                .and_then(|s| images.control(s));
             let jack = self.jack((id, false, j as u8), name, kind, source.is_some(), glow, theme, cx);
             let amount = j.checked_sub(def.inputs.len()).and_then(|k| def.cv_params().nth(k)).and_then(|(param, _)| def.amount_slot(param));
             match amount.and_then(|slot| knobs[slot].as_ref().map(|knob| (slot, knob))) {

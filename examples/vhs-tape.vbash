@@ -1,7 +1,7 @@
 {
   "version": 1,
   "modules": [
-    { "id": 1, "kind": "movie", "params": { "fit": 2.0 }, "settings": { "path": "" } },
+    { "id": 1, "kind": "media", "params": { "fit": 2.0 }, "settings": { "path": "" } },
     { "id": 2, "kind": "delay", "params": { "frames": 4.0 }, "settings": {} },
     { "id": 3, "kind": "mixer", "params": { "gain_a": 0.85, "gain_b": 0.3 }, "settings": {} },
     { "id": 4, "kind": "vhs", "params": { "smear": 0.5, "chroma": 0.8, "shift": 0.006, "saturation": 1.1, "wobble": 0.3, "wobble.amount": 0.6, "tracking": 0.15, "tracking.amount": 0.8, "noise": 0.2, "scanlines": 0.25, "lines": 240.0 }, "settings": {} },
@@ -14,6 +14,7 @@
     { "id": 11, "kind": "lfo", "params": { "rate": 0.35, "shape": 4.0 }, "settings": {} }
   ],
   "cables": [
+    { "from": { "module": 1, "port": "sound" }, "to": { "module": 9, "port": "audio" } },
     { "from": { "module": 1, "port": "out" }, "to": { "module": 2, "port": "in" } },
     { "from": { "module": 1, "port": "out" }, "to": { "module": 3, "port": "a" } },
     { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "b" } },

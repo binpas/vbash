@@ -131,6 +131,7 @@ pub enum Change {
 
 pub const UNKNOWN: &str = "Unknown module or port";
 pub const VIDEO_INTO_CONTROL: &str = "Video outputs cannot patch into control inputs";
+pub const AUDIO_ONLY: &str = "Audio jacks connect only to audio jacks";
 /// Output modules per patch: one window or display each.
 pub const MAX_OUTPUTS: usize = 4;
 pub const TOO_MANY_OUTPUTS: &str = "At most 4 Output modules per patch";
@@ -235,6 +236,7 @@ impl Patch {
             Edit::Connect { from, to } => {
                 let source = self.output_kind(from).ok_or(UNKNOWN)?;
                 let target = self.module(to.0).and_then(|m| m.def.input_jack(usize::from(to.1))).map(|(_, k)| k).ok_or(UNKNOWN)?;
+                if (source == PortKind::Audio) != (target == PortKind::Audio) { return Err(AUDIO_ONLY.into()); }
                 if target == PortKind::Control && source != PortKind::Control { return Err(VIDEO_INTO_CONTROL.into()); }
                 let replaced = self.cables.iter().position(|c| c.to == to);
                 match replaced {
@@ -413,7 +415,8 @@ impl Patch {
             }).collect();
             let settings = w.settings.iter().filter(|(k, _)| def.settings.iter().any(|s| &s.key == *k))
                 .map(|(k, v)| (k.clone(), v.clone())).collect();
-            patch.modules.push(Module { id: ModuleId(w.id), kind: w.kind.clone(), def, values, settings, position: w.position });
+            // The def's id, not the file's kind, so renamed modules (movie → media) save under their new name.
+            patch.modules.push(Module { id: ModuleId(w.id), kind: def.id.clone(), def, values, settings, position: w.position });
         }
         if patch.modules.len() > MAX_MODULES { return Err(FULL.into()); }
         for c in &wire.cables {
@@ -578,6 +581,18 @@ pub(crate) mod tests {
         assert_eq!(patch.apply(Edit::Connect { from: (v, 0), to: (b, 0) }).unwrap_err(), VIDEO_INTO_CONTROL);
         assert_eq!(patch.apply(Edit::Connect { from: (a, 0), to: (v, 0) }), Ok(Change::Structure));
         assert_eq!(patch.apply(Edit::Connect { from: (a, 5), to: (v, 0) }).unwrap_err(), UNKNOWN);
+        // Audio jacks connect only to each other.
+        let mut mixer = (*lfo).clone();
+        (mixer.id, mixer.body, mixer.params) = ("mix".into(), Body::Native(Native::AudioMixer), Vec::new());
+        mixer.inputs = vec![PortDef { name: "a".into(), kind: PortKind::Audio, default: 0.0 }];
+        mixer.outputs = vec![PortDef { name: "out".into(), kind: PortKind::Audio, default: 0.0 }];
+        let mixer = Arc::new(mixer);
+        let (m1, m2) = (add(&mut patch, &mixer), add(&mut patch, &mixer));
+        assert_eq!(patch.apply(Edit::Connect { from: (m1, 0), to: (m2, 0) }), Ok(Change::Structure));
+        assert_eq!(patch.apply(Edit::Connect { from: (m1, 0), to: (v, 0) }).unwrap_err(), AUDIO_ONLY);
+        assert_eq!(patch.apply(Edit::Connect { from: (a, 0), to: (m2, 0) }).unwrap_err(), AUDIO_ONLY);
+        patch.apply(Edit::Remove(m1)).unwrap();
+        patch.apply(Edit::Remove(m2)).unwrap();
         // A new cable into a patched input replaces the old one.
         patch.apply(Edit::Connect { from: (b, 0), to: (v, 0) }).unwrap();
         assert_eq!(patch.cables.len(), 2);

@@ -114,7 +114,11 @@ impl Registry {
         defs
     }
 
-    pub fn get(&self, id: &str) -> Option<Arc<ModuleDef>> { self.entries.get(id).and_then(|e| e.def.clone()) }
+    /// The def of a module kind. `movie`, Media's name before it also played audio files, still finds it.
+    pub fn get(&self, id: &str) -> Option<Arc<ModuleDef>> {
+        let id = if id == "movie" { "media" } else { id };
+        self.entries.get(id).and_then(|e| e.def.clone())
+    }
 
     /// The entry a user file defined last.
     fn key_of(&self, path: &Path) -> Option<String> {
@@ -188,6 +192,7 @@ mod tests {
         let registry = Registry::builtins();
         assert!(registry.entries.values().all(|e| e.error.is_none()));
         assert_eq!(registry.entries.len(), BUILTIN.len() + natives::defs().len());
+        assert_eq!(registry.get("movie").unwrap().id, "media");
     }
 
     #[test]

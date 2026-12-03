@@ -5,13 +5,13 @@
 
 use serde::Deserialize;
 
-/// What a jack carries: a mono or RGB voltage field, or one control value per frame.
+/// What a jack carries: a mono or RGB voltage field, one control value per frame, or sound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PortKind { Mono, Rgb, Control }
+pub enum PortKind { Mono, Rgb, Control, Audio }
 
 impl PortKind {
     pub fn label(self) -> &'static str {
-        match self { Self::Mono => "mono", Self::Rgb => "rgb", Self::Control => "control" }
+        match self { Self::Mono => "mono", Self::Rgb => "rgb", Self::Control => "control", Self::Audio => "audio" }
     }
 }
 
@@ -78,7 +78,7 @@ pub enum SettingKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Native { Lfo, Audio, Spectrum, Midi, Osc, OscOut, Camera, Movie, Output, Blur, Text, Model }
+pub enum Native { Lfo, Audio, Spectrum, Midi, Osc, OscOut, Camera, Media, Output, Blur, Text, Model, AudioMixer }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
@@ -118,11 +118,11 @@ pub struct Geometry {
 pub const MAX_VERTICES: u32 = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Category { Source, Generator, Processor, Color, Key, Feedback, Control, Output }
+pub enum Category { Source, Generator, Processor, Color, Key, Feedback, Control, Audio, Output }
 
 impl Category {
-    pub const ALL: [Category; 8] = [Self::Source, Self::Generator, Self::Processor, Self::Color, Self::Key,
-        Self::Feedback, Self::Control, Self::Output];
+    pub const ALL: [Category; 9] = [Self::Source, Self::Generator, Self::Processor, Self::Color, Self::Key,
+        Self::Feedback, Self::Control, Self::Audio, Self::Output];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -133,6 +133,7 @@ impl Category {
             Self::Key => "key",
             Self::Feedback => "feedback",
             Self::Control => "control",
+            Self::Audio => "audio",
             Self::Output => "output",
         }
     }
@@ -146,6 +147,7 @@ impl Category {
             Self::Key => "Keyers",
             Self::Feedback => "Feedback",
             Self::Control => "Control",
+            Self::Audio => "Audio",
             Self::Output => "Output",
         }
     }
@@ -452,6 +454,7 @@ fn port_kind(kind: &str) -> Result<PortKind, String> {
         "mono" => Ok(PortKind::Mono),
         "rgb" => Ok(PortKind::Rgb),
         "control" => Err("shader modules cannot use the control kind".into()),
+        "audio" => Err("shader modules cannot use the audio kind".into()),
         other => Err(format!("unknown port kind '{other}'")),
     }
 }

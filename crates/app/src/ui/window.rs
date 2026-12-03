@@ -341,10 +341,10 @@ impl VbashWindow {
         let record_label = if recording { format!("● {:02}:{:02}", elapsed / 60, elapsed % 60) } else { "Record".into() };
         let mut record = button("record", record_label).selected(recording).on_click(sender(cx, || Command::ToggleRecording));
         if recording { record = record.danger(); }
-        // With movies in the patch, a second button rewinds them and records from their first frame.
-        let has_movie = session.patch.modules.iter().any(|m| m.def.native() == Some(Native::Movie));
-        let record_from_start = (has_movie && !recording).then(|| button("record-from-start", "Record from start")
-            .tooltip("Rewinds every movie and starts recording on its first frame")
+        // With media in the patch, a second button rewinds it and records from its first frame.
+        let has_media = session.patch.modules.iter().any(|m| m.def.native() == Some(Native::Media));
+        let record_from_start = (has_media && !recording).then(|| button("record-from-start", "Record from start")
+            .tooltip("Rewinds every media file and starts recording on its first frame")
             .on_click(sender(cx, || Command::RecordFromStart)));
         let learning = session.learning;
         let learn_text = session.learn.and_then(|(module, slot)| {

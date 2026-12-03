@@ -54,7 +54,10 @@ impl Video {
     fn pull(&mut self, gpu: &Gpu) {
         let mut newest = None;
         while let Some(sample) = self.sink.try_pull_sample(gst::ClockTime::ZERO) { newest = Some(sample); }
-        let Some(sample) = newest else { return };
+        if let Some(sample) = newest { self.upload(gpu, &sample); }
+    }
+
+    fn upload(&mut self, gpu: &Gpu, sample: &gst::Sample) {
         let (Some(caps), Some(buffer)) = (sample.caps(), sample.buffer()) else { return };
         let Ok(info) = gst_video::VideoInfo::from_caps(caps) else { return };
         let Ok(map) = buffer.map_readable() else { return };
@@ -130,7 +133,8 @@ enum Media {
     Still(OutputTex),
     /// A decoded still waiting for the GPU.
     Pending(image::RgbaImage),
-    Movie { video: Video, rate: f64, paused: bool },
+    /// `rewinding` from a restart until the first frame after the seek shows.
+    Movie { video: Video, rate: f64, paused: bool, rewinding: bool },
     Failed(String),
 }
 
@@ -181,7 +185,7 @@ impl Movie {
             .property("video-sink", &sink)
             .property("audio-sink", &sound_sink(audio.clone(), id)?)
             .build().map_err(|e| e.to_string())?;
-        Ok(Media::Movie { video: Video::start(playbin, sink)?, rate: 1.0, paused: false })
+        Ok(Media::Movie { video: Video::start(playbin, sink)?, rate: 1.0, paused: false, rewinding: false })
     }
 }
 
@@ -210,8 +214,18 @@ impl SourceModule for Movie {
             Media::Empty | Media::Pending(_) => clear(encoder, &out.view, 0.0),
             Media::Failed(error) => return Err(error.clone()),
             Media::Still(still) => gpu.blitter.blit(encoder, &still.view, still.size, out.target(), None, fit),
-            Media::Movie { video, rate, paused } => {
+            Media::Movie { video, rate, paused, rewinding } => {
                 let pipeline = video.pipeline.clone();
+                // A rewind seeks while paused, which prerolls exactly the first frame: show it, then play on from there.
+                if *rewinding {
+                    if let Some(sample) = video.sink.try_pull_preroll(gst::ClockTime::ZERO) {
+                        video.upload(gpu, &sample);
+                        *rewinding = false;
+                        if !*paused { let _ = pipeline.set_state(gst::State::Playing); }
+                    }
+                    video.show(gpu, encoder, fit, out);
+                    return Ok(());
+                }
                 if video.poll_bus()? { seek(&pipeline, *rate, gst::ClockTime::ZERO); }
                 let playing = pipeline.current_state() == gst::State::Playing;
                 if speed < 0.01 {
@@ -229,4 +243,14 @@ impl SourceModule for Movie {
         }
         Ok(())
     }
+
+    fn restart(&mut self) {
+        if let Media::Movie { video, rate, paused, rewinding } = &mut self.media {
+            let _ = video.pipeline.set_state(gst::State::Paused);
+            *rewinding = seek(&video.pipeline, *rate, gst::ClockTime::ZERO);
+            if !*rewinding && !*paused { let _ = video.pipeline.set_state(gst::State::Playing); }
+        }
+    }
+
+    fn restarted(&self) -> bool { !matches!(self.media, Media::Movie { rewinding: true, .. }) }
 }

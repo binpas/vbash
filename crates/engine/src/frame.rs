@@ -309,6 +309,10 @@ pub struct Renderer {
     readback: [ReadbackSet; 2],
     full_readback: bool,
     recorder: Option<Recorder>,
+    /// A recording from the start, waiting for the movies to rewind: its path and when it was asked for.
+    pending_recording: Option<(std::path::PathBuf, Instant)>,
+    /// The first frame the recorder takes: frames rendered earlier may still be on their way back from the GPU.
+    record_from: u64,
     /// This frame's sound for the recorder, as interleaved stereo.
     recorded_sound: Vec<f32>,
     /// MIDI messages since the last frame, for MIDI modules.
@@ -341,7 +345,8 @@ impl Renderer {
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, movie_audio: MovieAudio::default(), main, outputs: Vec::new(),
             atlas, main_preview, readback,
-            full_readback: false, recorder: None, recorded_sound: Vec::new(), midi: Vec::new(), osc: Vec::new(),
+            full_readback: false, recorder: None, pending_recording: None, record_from: 0, recorded_sound: Vec::new(), midi: Vec::new(),
+            osc: Vec::new(),
             events: Arc::default(), frame: 0, start: now,
             audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, feed: AudioFeed::default(),
             last: now, frame_times: Vec::new(), frame_ms: 0.0, fonts: None }
@@ -399,7 +404,14 @@ impl Renderer {
                 self.audio_device = device;
             }
             EngineMsg::StartRecording(path) => self.start_recording(path),
+            EngineMsg::StartRecordingFromStart(path) => {
+                for slot in self.slots.values_mut() {
+                    if let Instance::Source { module, .. } = &mut slot.instance { module.restart(); }
+                }
+                self.pending_recording = Some((path, Instant::now()));
+            }
             EngineMsg::StopRecording => {
+                self.pending_recording = None;
                 if let Some(recorder) = self.recorder.take() { recorder.stop(self.events.clone()); }
             }
             EngineMsg::Midi(event) => self.midi.push(event),
@@ -407,6 +419,9 @@ impl Renderer {
             EngineMsg::Shutdown => (),
         }
     }
+
+    /// The longest a recording from the start waits for the movies to rewind.
+    const RESTART_WAIT: Duration = Duration::from_secs(1);
 
     fn start_recording(&mut self, path: std::path::PathBuf) {
         if let Some(old) = self.recorder.take() { old.stop(self.events.clone()); }
@@ -420,6 +435,7 @@ impl Renderer {
         match Recorder::start(&path, self.format, audio_rate) {
             Ok((recorder, note)) => {
                 self.recorder = Some(recorder);
+                self.record_from = self.frame;
                 self.push_event(EngineEvent::Recording { path, note: waiting.or(note) });
             }
             Err(error) => self.push_event(EngineEvent::RecordingStopped { path, error: Some(error) }),
@@ -670,6 +686,14 @@ impl Renderer {
                 _ => (),
             }
         }
+        // A recording from the start begins once every movie shows its beginning again.
+        if let Some((_, asked)) = &self.pending_recording {
+            let rewound = self.slots.values().all(|s| match &s.instance { Instance::Source { module, .. } => module.restarted(), _ => true });
+            if rewound || asked.elapsed() > Self::RESTART_WAIT {
+                let (path, _) = self.pending_recording.take().expect("checked above");
+                self.start_recording(path);
+            }
+        }
         self.write_history(&mut encoder);
         for (key, prev) in &self.prev {
             if let Some(src) = self.slots.get(&key.0).and_then(|s| s.texture(key.1)) {
@@ -865,7 +889,7 @@ impl Renderer {
         for set in order {
             let Some(images) = self.readback[set].collect() else { continue };
             // The main output comes first; it is the one recorded.
-            if let (Some(recorder), Some((_, main))) = (&mut self.recorder, images.outputs.first()) {
+            if let (Some(recorder), Some((_, main)), true) = (&mut self.recorder, images.outputs.first(), images.frame >= self.record_from) {
                 if [main.width(), main.height()] == [recorder.format.width, recorder.format.height] {
                     recorder.push_video(main.as_raw(), images.rendered);
                 }

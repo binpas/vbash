@@ -50,6 +50,9 @@ pub enum EngineMsg {
     /// The audio input: a device name, empty for the default input, or "System output".
     SetAudioDevice(String),
     StartRecording(PathBuf),
+    /// Rewinds every movie and starts recording on the frame they all show their beginning again,
+    /// at most a second later.
+    StartRecordingFromStart(PathBuf),
     StopRecording,
     /// A MIDI message for MIDI modules.
     Midi(MidiEvent),

@@ -46,6 +46,10 @@ pub trait ControlModule: Send {
 pub trait SourceModule: Send {
     /// Uploads the newest frame and fits it into `out`.
     fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], out: &OutputTex) -> Result<(), String>;
+    /// Goes back to the beginning: movies rewind.
+    fn restart(&mut self) {}
+    /// Whether the source shows its beginning again since [`SourceModule::restart`].
+    fn restarted(&self) -> bool { true }
 }
 
 fn param(name: &str, label: &str, min: f32, max: f32, default: f32) -> ParamDef {

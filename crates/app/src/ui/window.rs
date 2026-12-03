@@ -10,7 +10,7 @@ use gpui_kit::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 use gpui_kit::component::{button::ButtonVariants, tooltip::Tooltip, ActiveTheme, Selectable};
-use vbash_core::{def::{Family, ModuleDef}, patch::{Edit, ModuleId, MAX_MORPH, MORPH_SLOT, PATCH, SCENES}};
+use vbash_core::{def::{Family, ModuleDef, Native}, patch::{Edit, ModuleId, MAX_MORPH, MORPH_SLOT, PATCH, SCENES}};
 use vbash_engine::{FrameBundle, Format, OscMessage, Stats, MAIN_PREVIEW};
 
 use super::{
@@ -341,6 +341,11 @@ impl VbashWindow {
         let record_label = if recording { format!("● {:02}:{:02}", elapsed / 60, elapsed % 60) } else { "Record".into() };
         let mut record = button("record", record_label).selected(recording).on_click(sender(cx, || Command::ToggleRecording));
         if recording { record = record.danger(); }
+        // With movies in the patch, a second button rewinds them and records from their first frame.
+        let has_movie = session.patch.modules.iter().any(|m| m.def.native() == Some(Native::Movie));
+        let record_from_start = (has_movie && !recording).then(|| button("record-from-start", "Record from start")
+            .tooltip("Rewinds every movie and starts recording on its first frame")
+            .on_click(sender(cx, || Command::RecordFromStart)));
         let learning = session.learning;
         let learn_text = session.learn.and_then(|(module, slot)| {
             if module == PATCH {
@@ -372,6 +377,7 @@ impl VbashWindow {
             .child(div().w(px(12.)))
             .child(button("output-toggle", "Output").selected(session.output_open).on_click(sender(cx, || Command::ToggleOutput)))
             .child(record)
+            .children(record_from_start)
             .child(button("midi-learn", "MIDI Learn").selected(learning).on_click(sender(cx, move || Command::LearnMode(!learning))))
             .children(learn_text.map(|text| div().flex().items_center().gap_2().child(div().text_sm().text_color(cx.theme().ring).child(text))
                 .child(button("learn-clear", "Clear").ghost().on_click(sender(cx, || Command::ClearBinding)))

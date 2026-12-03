@@ -93,6 +93,57 @@ fn record(patch: Patch, settle: Duration, name: &str) -> (Option<String>, String
     (note, String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// The frame of `path` at `seconds`, as 64×36 greyscale bytes.
+fn frame_at(path: &std::path::Path, seconds: f32) -> Vec<u8> {
+    let output = Command::new("ffmpeg").args(["-v", "error", "-ss", &seconds.to_string(), "-i"]).arg(path)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "64x36", "-"]).output().expect("ffmpeg");
+    assert_eq!(output.stdout.len(), 64 * 36, "{}", String::from_utf8_lossy(&output.stderr));
+    output.stdout
+}
+
+fn difference(a: &[u8], b: &[u8]) -> u32 { a.iter().zip(b).map(|(x, y)| u32::from(x.abs_diff(*y))).sum() }
+
+#[test]
+#[ignore = "needs GStreamer with x264enc, and ffmpeg"]
+fn recording_from_start_begins_on_the_movies_first_frame() {
+    // A ball that moves every frame, so frames from different times differ.
+    let clip = build_dir().join("test-ball.mp4");
+    if !clip.exists() {
+        let status = Command::new("gst-launch-1.0").args(["-q", "videotestsrc", "pattern=ball", "num-buffers=150", "!",
+            "video/x-raw,width=320,height=180,framerate=30/1", "!", "x264enc", "!", "mp4mux", "!", "filesink"])
+            .arg(format!("location={}", clip.display())).status().expect("gst-launch-1.0");
+        assert!(status.success());
+    }
+    let path = build_dir().join("test-from-start.mp4");
+    let _ = std::fs::remove_file(&path);
+    let engine = Engine::spawn(Format { width: 320, height: 180, fps: 30 }).unwrap();
+    engine.send(EngineMsg::Load(Arc::new(movie_patch(clip.to_str().unwrap()))));
+    // Let the movie play on, then record from its start.
+    std::thread::sleep(Duration::from_millis(1500));
+    engine.send(EngineMsg::StartRecordingFromStart(path.clone()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut started, mut result) = (None::<Instant>, None);
+    while result.is_none() {
+        assert!(Instant::now() < deadline, "the recording did not stop");
+        if started.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+            engine.send(EngineMsg::StopRecording);
+            started = None;
+        }
+        for event in engine.frames().recv_blocking().unwrap().events {
+            match event {
+                EngineEvent::Recording { .. } => started = Some(Instant::now()),
+                EngineEvent::RecordingStopped { error, .. } => result = Some(error),
+                _ => (),
+            }
+        }
+    }
+    assert_eq!(result, Some(None));
+    // The recording opens on the movie's very first frame, not the one after it.
+    let first = frame_at(&path, 0.0);
+    let (start, next) = (difference(&first, &frame_at(&clip, 0.0)), difference(&first, &frame_at(&clip, 1.0 / 30.0)));
+    assert!(start * 4 < next, "the recording opens {start} away from the movie's first frame and {next} from its second");
+}
+
 fn ramps_patch(registry: &Registry) -> Patch {
     let mut patch = Patch::default();
     patch.apply(Edit::Add { kind: registry.get("ramps").unwrap(), position: None }).unwrap();

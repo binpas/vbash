@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Camera and media-file sources through GStreamer appsinks, and still images.
-//! A media file's sound reaches the engine through a lock-free ring.
+//! A media file's sound reaches the engine timed by its position in the file, so it plays in step with the picture.
 
-use std::path::Path;
+use std::{collections::VecDeque, path::Path, sync::{Arc, Mutex}};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -69,18 +69,19 @@ impl Video {
         }
     }
 
-    /// Reads the bus: whether the stream ended, or its error.
-    fn poll_bus(&self) -> Result<bool, String> {
-        let Some(bus) = self.pipeline.bus() else { return Ok(false) };
-        let mut eos = false;
+    /// Reads the bus: whether the stream ended, whether a seek's preroll finished, or the pipeline's error.
+    fn poll_bus(&self) -> Result<BusNews, String> {
+        let mut news = BusNews::default();
+        let Some(bus) = self.pipeline.bus() else { return Ok(news) };
         while let Some(message) = bus.pop() {
             match message.view() {
-                gst::MessageView::Eos(_) => eos = true,
+                gst::MessageView::Eos(_) => news.ended = true,
+                gst::MessageView::AsyncDone(_) => news.prerolled = true,
                 gst::MessageView::Error(error) => return Err(error.error().to_string()),
                 _ => (),
             }
         }
-        Ok(eos)
+        Ok(news)
     }
 
     fn show(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, fit: Fit, out: &OutputTex) {
@@ -89,6 +90,14 @@ impl Video {
             None => clear(encoder, &out.view, 0.0),
         }
     }
+}
+
+/// What a pipeline's bus reported since the last look.
+#[derive(Default)]
+struct BusNews {
+    ended: bool,
+    /// Every sink has data again after a seek, video or not.
+    prerolled: bool,
 }
 
 impl Drop for Video {
@@ -141,52 +150,51 @@ enum Content {
 /// Slots: speed, fit.
 pub struct Media {
     content: Content,
-    /// The file's sound, while it plays one.
-    sound: Option<Sound>,
+    /// The file's sound, while it plays one; GStreamer's sink thread adds to it.
+    sound: Option<Arc<Mutex<Sound>>>,
 }
 
 const STILLS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
-/// Sound held back against GStreamer's uneven delivery before it plays.
-const CUSHION: usize = RATE as usize / 25;
-/// Sound further behind than this (after a speed-up or a stall) is dropped.
-const MAX_LAG: usize = RATE as usize / 10;
+/// The most sound a file keeps queued, in frames: half a second.
+const MAX_QUEUED: usize = RATE as usize / 2;
 
-/// A media file's sound at [`RATE`] on its way from GStreamer to the engine.
+/// A media file's sound at [`RATE`], timed by where it sits in the file, so each frame plays the sound that ends
+/// at the picture's position. Counting samples instead would keep whatever backlog playback started with: a
+/// fixed delay that depends on how the file packs its sound.
+#[derive(Default)]
 struct Sound {
-    frames: rtrb::Consumer<[f32; 2]>,
-    /// Whether the cushion has filled since the start or the last time the sound ran dry.
-    primed: bool,
+    frames: VecDeque<[f32; 2]>,
+    /// The file position (in frames at [`RATE`]) where the newest queued frame ends; `None` until sound arrives.
+    end: Option<i64>,
 }
 
 impl Sound {
-    fn fill(&mut self, out: &mut [[f32; 2]]) {
-        let available = self.frames.slots();
-        let excess = available.saturating_sub(out.len() + CUSHION + MAX_LAG);
-        if let Ok(chunk) = self.frames.read_chunk(excess) { chunk.commit_all(); }
-        if !self.primed && available >= out.len() + CUSHION { self.primed = true; }
-        let mut filled = 0;
-        if self.primed {
-            filled = out.len().min(self.frames.slots());
-            if let Ok(chunk) = self.frames.read_chunk(filled) {
-                let (a, b) = chunk.as_slices();
-                out[..a.len()].copy_from_slice(a);
-                out[a.len()..filled].copy_from_slice(b);
-                chunk.commit_all();
-            }
-            if filled < out.len() { self.primed = false; }
+    /// Fills `out` with the sound that ends at the file position `now` (frames at [`RATE`]): older sound is dropped,
+    /// and where the queue begins later, silence leads in.
+    fn fill(&mut self, out: &mut [[f32; 2]], now: Option<i64>) {
+        out.fill([0.0; 2]);
+        let (Some(now), Some(end)) = (now, self.end) else { return };
+        let head = end - self.frames.len() as i64;
+        let late = now - out.len() as i64 - head;
+        if late > 0 { self.frames.drain(..(late as usize).min(self.frames.len())); }
+        let lead = usize::try_from(-late).unwrap_or(0);
+        for slot in out.iter_mut().skip(lead) {
+            match self.frames.pop_front() { Some(frame) => *slot = frame, None => break }
         }
-        out[filled..].fill([0.0; 2]);
     }
 
     /// Forgets the queued sound, after a seek.
     fn flush(&mut self) {
-        if let Ok(chunk) = self.frames.read_chunk(self.frames.slots()) { chunk.commit_all(); }
-        self.primed = false;
+        self.frames.clear();
+        self.end = None;
     }
 }
 
-/// The file's audio sink: its sound as stereo float at [`RATE`], pushed into the ring that [`Sound`] reads.
-fn sound_sink(mut frames: rtrb::Producer<[f32; 2]>) -> Result<gst::Element, String> {
+/// A file position in frames at [`RATE`].
+fn frames_at(time: gst::ClockTime) -> i64 { (u128::from(time.nseconds()) * u128::from(RATE) / 1_000_000_000) as i64 }
+
+/// The file's audio sink: its sound as stereo float at [`RATE`], queued in `sound` with where it ends in the file.
+fn sound_sink(sound: Arc<Mutex<Sound>>) -> Result<gst::Element, String> {
     let bin = gst::parse::bin_from_description("audioconvert ! audioresample ! appsink name=sound", true).map_err(|e| e.to_string())?;
     let sink = bin.by_name("sound").and_then(|e| e.downcast::<gst_app::AppSink>().ok()).ok_or("no sound sink")?;
     sink.set_caps(Some(&gst::Caps::builder("audio/x-raw").field("format", "F32LE").field("layout", "interleaved")
@@ -194,11 +202,17 @@ fn sound_sink(mut frames: rtrb::Producer<[f32; 2]>) -> Result<gst::Element, Stri
     sink.set_sync(true);
     sink.set_callbacks(gst_app::AppSinkCallbacks::builder().new_sample(move |sink| {
         let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-        if let Some(map) = sample.buffer().and_then(|b| b.map_readable().ok()) {
-            let sample = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            for frame in map.chunks_exact(8) {
-                if frames.push([sample(&frame[..4]), sample(&frame[4..])]).is_err() { break; }
-            }
+        let Some(buffer) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
+        let Ok(map) = buffer.map_readable() else { return Ok(gst::FlowSuccess::Ok) };
+        let value = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let frames = map.chunks_exact(8).map(|f| [value(&f[..4]), value(&f[4..])]);
+        let start = sample.segment().and_then(|s| s.downcast_ref::<gst::ClockTime>())
+            .zip(buffer.pts()).and_then(|(segment, pts)| segment.to_stream_time(pts));
+        if let Ok(mut sound) = sound.lock() {
+            sound.frames.extend(frames);
+            let excess = sound.frames.len().saturating_sub(MAX_QUEUED);
+            sound.frames.drain(..excess);
+            if let Some(start) = start { sound.end = Some(frames_at(start) + (map.len() / 8) as i64); }
         }
         Ok(gst::FlowSuccess::Ok)
     }).build());
@@ -219,15 +233,15 @@ impl Media {
         }
         let uri = gst::glib::filename_to_uri(path, None).map_err(|e| e.to_string())?;
         let sink = rgba_sink(true);
-        let (producer, consumer) = rtrb::RingBuffer::new(RATE as usize / 2);
+        let sound = Arc::new(Mutex::new(Sound::default()));
         let playbin = gst::ElementFactory::make("playbin3")
             .property("uri", uri.as_str())
             .property("video-sink", &sink)
-            .property("audio-sink", &sound_sink(producer)?)
+            .property("audio-sink", &sound_sink(sound.clone())?)
             .build().map_err(|e| e.to_string())?;
         Ok(Self {
             content: Content::Playing { video: Video::start(playbin, sink)?, rate: 1.0, paused: false, rewinding: false },
-            sound: Some(Sound { frames: consumer, primed: false }),
+            sound: Some(sound),
         })
     }
 }
@@ -251,17 +265,18 @@ impl SourceModule for Media {
             Content::Still(still) => gpu.blitter.blit(encoder, &still.view, still.size, out.target(), None, fit),
             Content::Playing { video, rate, paused, rewinding } => {
                 let pipeline = video.pipeline.clone();
-                // A rewind seeks while paused, which prerolls exactly the first frame: show it, then play on from there.
+                // A rewind seeks while paused. Once every sink has prerolled (an audio file has no picture to wait
+                // for), show the first frame, if any, and play on from there.
                 if *rewinding {
-                    if let Some(sample) = video.sink.try_pull_preroll(gst::ClockTime::ZERO) {
-                        video.upload(gpu, &sample);
+                    if video.poll_bus()?.prerolled {
+                        if let Some(sample) = video.sink.try_pull_preroll(gst::ClockTime::ZERO) { video.upload(gpu, &sample); }
                         *rewinding = false;
                         if !*paused { let _ = pipeline.set_state(gst::State::Playing); }
                     }
                     video.show(gpu, encoder, fit, out);
                     return Ok(());
                 }
-                if video.poll_bus()? { seek(&pipeline, *rate, gst::ClockTime::ZERO); }
+                if video.poll_bus()?.ended { seek(&pipeline, *rate, gst::ClockTime::ZERO); }
                 let playing = pipeline.current_state() == gst::State::Playing;
                 if speed < 0.01 {
                     if !*paused { let _ = pipeline.set_state(gst::State::Paused); *paused = true; }
@@ -280,19 +295,26 @@ impl SourceModule for Media {
     }
 
     fn sound(&mut self, out: &mut [[f32; 2]]) {
-        match &mut self.sound {
-            Some(sound) => sound.fill(out),
+        // Where the picture is in the file now.
+        let now = match &self.content {
+            Content::Playing { video, .. } => video.pipeline.query_position::<gst::ClockTime>().map(frames_at),
+            _ => None,
+        };
+        match self.sound.as_ref().and_then(|sound| sound.lock().ok()) {
+            Some(mut sound) => sound.fill(out, now),
             None => out.fill([0.0; 2]),
         }
     }
 
     fn restart(&mut self) {
         if let Content::Playing { video, rate, paused, rewinding } = &mut self.content {
+            // Old news must not end the rewind early.
+            let _ = video.poll_bus();
             let _ = video.pipeline.set_state(gst::State::Paused);
             *rewinding = seek(&video.pipeline, *rate, gst::ClockTime::ZERO);
             if !*rewinding && !*paused { let _ = video.pipeline.set_state(gst::State::Playing); }
         }
-        if let Some(sound) = &mut self.sound { sound.flush(); }
+        if let Some(mut sound) = self.sound.as_ref().and_then(|sound| sound.lock().ok()) { sound.flush(); }
     }
 
     fn restarted(&self) -> bool { !matches!(self.content, Content::Playing { rewinding: true, .. }) }
@@ -302,35 +324,34 @@ impl SourceModule for Media {
 mod tests {
     use super::*;
 
-    fn ramp(producer: &mut rtrb::Producer<[f32; 2]>, from: usize, count: usize) {
-        for n in from..from + count { producer.push([n as f32; 2]).unwrap(); }
+    fn ramp(sound: &mut Sound, from: i64, count: i64) {
+        sound.frames.extend((from..from + count).map(|n| [n as f32; 2]));
+        sound.end = Some(from + count);
     }
 
     #[test]
-    fn sound_waits_for_a_cushion_keeps_order_and_drops_stale_backlog() {
-        let (mut producer, consumer) = rtrb::RingBuffer::new(RATE as usize / 2);
-        let mut sound = Sound { frames: consumer, primed: false };
+    fn sound_plays_what_ends_at_the_pictures_position() {
+        let mut sound = Sound::default();
         let mut out = vec![[9.0; 2]; 800];
-        // Less than a block plus the cushion: silence while it fills.
-        ramp(&mut producer, 0, 800 + CUSHION - 1);
-        sound.fill(&mut out);
+        // Nothing has arrived: silence.
+        sound.fill(&mut out, Some(800));
         assert!(out.iter().all(|f| *f == [0.0; 2]));
-        // Then it plays in order, without gaps.
-        ramp(&mut producer, 800 + CUSHION - 1, 1);
-        sound.fill(&mut out);
-        assert_eq!((out[0], out[799]), ([0.0; 2], [799.0; 2]));
-        sound.fill(&mut out);
-        assert_eq!(out[0], [800.0; 2]);
-        // A backlog beyond the allowed lag is skipped, so the sound stays close to the picture.
-        let next = 800 + CUSHION;
-        ramp(&mut producer, next, MAX_LAG + 4000);
-        sound.fill(&mut out);
-        let newest = next + MAX_LAG + 4000 - 1;
-        assert_eq!(out[0][0], (newest + 1 - (800 + CUSHION + MAX_LAG)) as f32);
-        // After a seek it waits for the cushion again.
+        // On time: the block is the sound up to the picture's position. Each frame value is its file position.
+        ramp(&mut sound, 0, 2000);
+        sound.fill(&mut out, Some(800));
+        assert_eq!((out[0][0], out[799][0]), (0.0, 799.0));
+        // Behind (a stall, or a faster speed): older sound is skipped.
+        sound.fill(&mut out, Some(1900));
+        assert_eq!((out[0][0], out[799][0]), (1100.0, 1899.0));
+        // Early (sound already queued past the picture, or the file paused): silence until its time.
+        ramp(&mut sound, 2000, 1000);
+        sound.fill(&mut out, Some(2500));
+        assert_eq!((out[0][0], out[199][0], out[200][0], out[799][0]), (0.0, 0.0, 1900.0, 2499.0));
+        sound.fill(&mut out, Some(2500));
+        assert!(out.iter().all(|f| *f == [0.0; 2]));
+        // After a seek the old sound is gone.
         sound.flush();
-        ramp(&mut producer, 0, 100);
-        sound.fill(&mut out);
+        sound.fill(&mut out, Some(3300));
         assert!(out.iter().all(|f| *f == [0.0; 2]));
     }
 }

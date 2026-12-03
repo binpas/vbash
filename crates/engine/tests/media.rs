@@ -130,6 +130,35 @@ fn frame_at(path: &std::path::Path, seconds: f32) -> Vec<u8> {
 
 fn difference(a: &[u8], b: &[u8]) -> u32 { a.iter().zip(b).map(|(x, y)| u32::from(x.abs_diff(*y))).sum() }
 
+/// An audio file has no picture: after Record from start it must play on all the same.
+#[test]
+#[ignore = "needs GStreamer with avenc_aac"]
+fn an_audio_file_plays_on_after_record_from_start() {
+    let tone = build_dir().join("test-tone.m4a");
+    if !tone.exists() {
+        let status = Command::new("gst-launch-1.0").args(["-q", "audiotestsrc", "num-buffers=400", "freq=100", "!",
+            "audioconvert", "!", "avenc_aac", "!", "mp4mux", "!", "filesink"])
+            .arg(format!("location={}", tone.display())).status().expect("gst-launch-1.0");
+        assert!(status.success());
+    }
+    let engine = Engine::spawn(Format { width: 64, height: 36, fps: 30 }).unwrap();
+    engine.send(EngineMsg::SetAudioDevice("no such device".into()));
+    let mut patch = media_patch(tone.to_str().unwrap());
+    patch.apply(Edit::Add { kind: Registry::builtins().get("audio").unwrap(), position: None }).unwrap();
+    let (media, audio) = (patch.modules[0].id, patch.modules.last().unwrap().id);
+    patch.apply(Edit::Connect { from: (media, 1), to: (audio, 0) }).unwrap();
+    engine.send(EngineMsg::Load(Arc::new(patch)));
+    wait_for_control(&engine, (audio, 0), 0.2, "the Audio module heard nothing from the file");
+    let path = std::env::temp_dir().join(format!("vbash-audio-restart-{}.mp4", std::process::id()));
+    engine.send(EngineMsg::StartRecordingFromStart(path.clone()));
+    // Past the level's release, so only sound after the rewind counts.
+    let settle = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < settle { engine.frames().recv_blocking().unwrap(); }
+    wait_for_control(&engine, (audio, 0), 0.2, "the file stayed silent after Record from start");
+    engine.send(EngineMsg::StopRecording);
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 #[ignore = "needs GStreamer with x264enc, and ffmpeg"]
 fn recording_from_start_begins_on_the_medias_first_frame() {
@@ -169,6 +198,70 @@ fn recording_from_start_begins_on_the_medias_first_frame() {
     let first = frame_at(&path, 0.0);
     let (start, next) = (difference(&first, &frame_at(&clip, 0.0)), difference(&first, &frame_at(&clip, 1.0 / 30.0)));
     assert!(start * 4 < next, "the recording opens {start} away from the movie's first frame and {next} from its second");
+}
+
+/// When each flash and each beep starts in `path`, in seconds: frames whose mean brightness rises past mid-grey,
+/// and where silence ends.
+fn flashes_and_beeps(path: &std::path::Path) -> (Vec<f64>, Vec<f64>) {
+    let output = Command::new("ffmpeg").arg("-i").arg(path)
+        .args(["-vf", "showinfo", "-af", "silencedetect=noise=-30dB:d=0.05", "-f", "null", "-"]).output().expect("ffmpeg");
+    let log = String::from_utf8_lossy(&output.stderr);
+    let field = |line: &str, key: &str| line.split(key).nth(1)
+        .and_then(|rest| rest.split(|c: char| !(c.is_ascii_digit() || c == '.')).next()).and_then(|v| v.parse::<f64>().ok());
+    let (mut flashes, mut beeps, mut bright) = (Vec::new(), Vec::new(), false);
+    for line in log.lines() {
+        if let (Some(time), Some(luma)) = (field(line, "pts_time:"), field(line, "mean:[")) {
+            if luma > 120.0 && !bright { flashes.push(time); }
+            bright = luma > 120.0;
+        }
+        if let Some(time) = field(line, "silence_end: ") { beeps.push(time); }
+    }
+    (flashes, beeps)
+}
+
+/// Record from start keeps the sound with the picture: a clip that flashes white and beeps together once a second,
+/// recorded through the Output audio input, beeps within 15 ms of each flash.
+#[test]
+#[ignore = "needs ffmpeg, GStreamer with x264enc and an AAC encoder, and PULSE_SINK on a null sink"]
+fn recorded_sound_keeps_time_with_the_picture() {
+    let clip = build_dir().join("test-sync.mp4");
+    if !clip.exists() {
+        let status = Command::new("ffmpeg").args(["-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=320x180:r=30:d=8,format=yuv420p,geq=lum='if(lt(mod(T,1),0.1),235,16)':cb=128:cr=128",
+            "-f", "lavfi", "-i", "aevalsrc='if(lt(mod(t,1),0.1),sin(2*PI*1000*t),0)':s=48000:d=8",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"]).arg(&clip).status().expect("ffmpeg");
+        assert!(status.success());
+    }
+    let path = build_dir().join("test-sync-recording.mp4");
+    let _ = std::fs::remove_file(&path);
+    let engine = Engine::spawn(Format { width: 320, height: 180, fps: 30 }).unwrap();
+    engine.send(EngineMsg::SetAudioDevice(OUTPUT.into()));
+    engine.send(EngineMsg::Load(Arc::new(media_patch(clip.to_str().unwrap()))));
+    std::thread::sleep(Duration::from_millis(2500));
+    engine.send(EngineMsg::StartRecordingFromStart(path.clone()));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (mut started, mut result) = (None::<Instant>, None);
+    while result.is_none() {
+        assert!(Instant::now() < deadline, "the recording did not stop");
+        if started.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
+            engine.send(EngineMsg::StopRecording);
+            started = None;
+        }
+        for event in engine.frames().recv_blocking().unwrap().events {
+            match event {
+                EngineEvent::Recording { .. } => started = Some(Instant::now()),
+                EngineEvent::RecordingStopped { error, .. } => result = Some(error),
+                _ => (),
+            }
+        }
+    }
+    assert_eq!(result, Some(None));
+    let (flashes, beeps) = flashes_and_beeps(&path);
+    // The recording opens on a flash and its beep, which has no silence before it: compare the later ones.
+    let offsets: Vec<f64> = flashes.iter().skip(1)
+        .filter_map(|flash| beeps.iter().map(|beep| beep - flash).min_by(|a, b| a.abs().total_cmp(&b.abs()))).collect();
+    assert!(offsets.len() >= 3, "flashes {flashes:?}, beeps {beeps:?}");
+    assert!(offsets.iter().all(|offset| offset.abs() < 0.015), "beep minus flash, in s: {offsets:?}");
 }
 
 fn ramps_patch(registry: &Registry) -> Patch {

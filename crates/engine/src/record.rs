@@ -30,17 +30,20 @@ fn encoder() -> Option<&'static str> {
 
 pub const NO_AAC: &str = "no sound: no AAC encoder found; install gst-plugins-bad (fdkaacenc) or gst-libav";
 
-/// AAC encoders in order of preference, with their settings.
-const AAC_ENCODERS: [(&str, &str); 5] = [
-    ("fdkaacenc", "fdkaacenc bitrate=192000"),
-    ("avenc_aac", "avenc_aac bitrate=192000"),
-    ("faac", "faac bitrate=192000"),
-    ("voaacenc", "voaacenc bitrate=192000"),
-    ("mfaacenc", "mfaacenc"),
+/// AAC encoders in order of preference, with their settings and their priming: the frames of lead-in they put
+/// before the sound, which MP4 files from them keep, so the sound would trail the picture. 1024 is AAC-LC's
+/// standard; FDK primes 2048 (both measured against a flash-and-beep clip).
+const AAC_ENCODERS: [(&str, &str, u64); 5] = [
+    ("fdkaacenc", "fdkaacenc bitrate=192000", 2048),
+    ("avenc_aac", "avenc_aac bitrate=192000", 1024),
+    ("faac", "faac bitrate=192000", 1024),
+    ("voaacenc", "voaacenc bitrate=192000", 1024),
+    ("mfaacenc", "mfaacenc", 1024),
 ];
 
-fn aac_encoder() -> Option<&'static str> {
-    AAC_ENCODERS.iter().find(|(name, _)| gst::ElementFactory::find(name).is_some()).map(|(_, launch)| *launch)
+/// The first AAC encoder available: its launch text and priming.
+fn aac_encoder() -> Option<(&'static str, u64)> {
+    AAC_ENCODERS.iter().find(|(name, ..)| gst::ElementFactory::find(name).is_some()).map(|&(_, launch, priming)| (launch, priming))
 }
 
 /// The sound track: interleaved stereo f32 at the input's rate, stamped by sample count.
@@ -48,10 +51,15 @@ struct AudioTrack {
     source: gst_app::AppSrc,
     rate: u32,
     frames: u64,
+    /// Frames still to drop from the start, as many as the encoder's priming adds, so sound keeps time with the picture.
+    skip: u64,
 }
 
 impl AudioTrack {
     fn push(&mut self, stereo: &[f32]) {
+        let dropped = (self.skip as usize).min(stereo.len() / 2);
+        self.skip -= dropped as u64;
+        let stereo = &stereo[dropped * 2..];
         let count = (stereo.len() / 2) as u64;
         if count == 0 { return; }
         let at = |frames: u64| gst::ClockTime::from_nseconds(frames * 1_000_000_000 / u64::from(self.rate));
@@ -99,7 +107,7 @@ impl Recorder {
             "appsrc name=video is-live=true format=time caps=video/x-raw,format=BGRA,width={},height={},framerate={}/1 \
              ! videoconvert ! {encoder} ! h264parse ! queue ! mp4mux name=mux latency=500000000 ! filesink location=\"{location}\"",
             format.width, format.height, format.fps);
-        if let Some((rate, aac)) = aac {
+        if let Some((rate, (aac, _))) = aac {
             description += &format!(" appsrc name=audio is-live=true format=time \
                 caps=audio/x-raw,format=F32LE,layout=interleaved,rate={rate},channels=2,channel-mask=(bitmask)0x3 \
                 ! audioconvert ! audioresample ! {aac} ! queue ! mux.");
@@ -108,7 +116,7 @@ impl Recorder {
             .downcast::<gst::Pipeline>().map_err(|_| "The recording pipeline is not a pipeline")?;
         let appsrc = |name| pipeline.by_name(name).and_then(|e| e.downcast::<gst_app::AppSrc>().ok());
         let video = appsrc("video").ok_or("The recording has no video appsrc")?;
-        let audio = aac.and_then(|(rate, _)| appsrc("audio").map(|source| AudioTrack { source, rate, frames: 0 }));
+        let audio = aac.and_then(|(rate, (_, priming))| appsrc("audio").map(|source| AudioTrack { source, rate, frames: 0, skip: priming }));
         pipeline.set_state(gst::State::Playing).map_err(|e| format!("Cannot start recording: {e}"))?;
         let recorder = Self { path: path.to_owned(), format, pipeline, video, audio, started: Instant::now(), last_video: None };
         Ok((recorder, note))

@@ -11,10 +11,11 @@ EXE is vbash already placed in its package: the Windows folder, `AppDir/usr/bin/
 
     windows  EXE's folder: the DLLs and gst-plugin-scanner.exe; lib/gstreamer-1.0: the plugins
     linux    usr/lib: the libraries; usr/lib/gstreamer-1.0: the plugins; usr/libexec/gstreamer-1.0: the scanner
-    macos    Contents/Frameworks/{lib, lib/gstreamer-1.0, libexec/gstreamer-1.0}; the marker and licenses in
-             Contents/Resources, as everything in Contents/Frameworks must be signed code
+    macos    Contents/Frameworks: the libraries; Contents/PlugIns/gstreamer-1.0: the plugins; Contents/MacOS: the
+             scanner; Contents/Resources: the marker and licenses. codesign only accepts code in its own places
+             and data in Resources.
 
-The license texts of everything bundled go to licenses/ beside the libraries' prefix (macOS: Contents/Resources).
+The license texts of everything bundled go to licenses/ beside the libraries (macOS: Contents/Resources).
 """
 
 import argparse
@@ -216,16 +217,16 @@ def thin(path: Path) -> None:
 
 
 def bundle_macos(exe: Path, gst: Path) -> list[Path]:
-    prefix = exe.parent.parent / "Frameworks"
-    lib, plugins_dir = prefix / "lib", prefix / "lib" / "gstreamer-1.0"
-    rpaths = {exe: "@executable_path/../Frameworks/lib"}
+    contents = exe.parent.parent
+    lib, plugins_dir = contents / "Frameworks", contents / "PlugIns" / "gstreamer-1.0"
+    rpaths = {exe: "@executable_path/../Frameworks"}
     for plugin in PLUGINS + [CAMERA["macos"]]:
         target = plugins_dir / plugin_file("macos", plugin)
         copy(gst / "lib" / "gstreamer-1.0" / target.name, target)
-        rpaths[target] = "@loader_path/.."
-    scanner = prefix / "libexec" / "gstreamer-1.0" / "gst-plugin-scanner"
+        rpaths[target] = "@loader_path/../../Frameworks"
+    scanner = exe.parent / "gst-plugin-scanner"
     copy(gst / "libexec" / "gstreamer-1.0" / scanner.name, scanner)
-    rpaths[scanner] = "@loader_path/../../lib"
+    rpaths[scanner] = "@loader_path/../Frameworks"
     pending, renames = list(rpaths), {}
     while pending:
         file = pending.pop()
@@ -258,10 +259,9 @@ def bundle_macos(exe: Path, gst: Path) -> list[Path]:
         # itself: signing an app's main executable signs the app, which needs all of this signed first.
         if file != exe:
             subprocess.run(["codesign", "--force", "--sign", "-", str(file)], check=True)
-    # Data files in Contents/Frameworks would count as unsigned code: licenses go to Contents/Resources.
     licenses = gst / "share" / "licenses"
     if licenses.is_dir():
-        shutil.copytree(licenses, exe.parent.parent / "Resources" / "licenses" / "gstreamer", dirs_exist_ok=True)
+        shutil.copytree(licenses, contents / "Resources" / "licenses" / "gstreamer", dirs_exist_ok=True)
     return list(rpaths)
 
 
@@ -293,7 +293,7 @@ def main() -> None:
         marker = plugins / MARKER
     else:
         files = bundle_macos(args.exe, args.gst)
-        plugins = args.exe.parent.parent / "Frameworks" / "lib" / "gstreamer-1.0"
+        plugins = args.exe.parent.parent / "PlugIns" / "gstreamer-1.0"
         marker = args.exe.parent.parent / "Resources" / MARKER
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("GStreamer bundled for vbash by packaging/gst_bundle.py. Plugins:\n"

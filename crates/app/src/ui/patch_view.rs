@@ -41,7 +41,7 @@ const PREVIEW: [f32; 2] = [160.0, 90.0];
 const RGB_CABLES: [u32; 3] = [0xff4fd8, 0x39d98a, 0x1ec8ff];
 const RGB_JACK: u32 = 0x1ec8ff;
 const MONO: u32 = 0xb38cff;
-const CONTROL: u32 = 0xffd23f;
+pub(super) const CONTROL: u32 = 0xffd23f;
 const AUDIO: u32 = 0xff7a45;
 
 fn columns(def: &ModuleDef) -> usize { def.params.len().clamp(2, 4) }
@@ -339,11 +339,23 @@ impl PatchView {
             target: session.learn == Some((id, slot as u16)),
             binding: binding_label(&session.patch, id, slot as u16),
         };
+        // Where a control signal on a param's CV jack pushes it, as a knob position, by the engine's rule: the knob
+        // plus amount × signal × range. Video on the jack varies across the picture, so it shows none.
+        let pushed = |param: usize| -> Option<f64> {
+            let k = def.cv_params().position(|(i, _)| i == param)?;
+            let source = session.patch.source((id, (def.inputs.len() + k) as u8))?;
+            if session.patch.output_kind(source)? != PortKind::Control { return None; }
+            let signal = images.control(source)?;
+            let p = &def.params[param];
+            let amount = def.amount_slot(param).map_or(0.0, |slot| module.values[slot]);
+            let value = (module.values[param] + amount * signal * (p.max - p.min)).clamp(p.min, p.max);
+            Some(f64::from(def.slot_spec(param).to_unit(value)))
+        };
         let dials = def.params.iter().enumerate().map(|(slot, param)| {
             let value = module.values[slot];
             match &knobs[slot] {
                 Some(knob) => knob.render(format!("knob-{}-{slot}", id.0), param.label.clone(), param.label.clone(),
-                    f64::from(def.slot_spec(slot).to_unit(value)), learn(slot), window, cx).into_any_element(),
+                    f64::from(def.slot_spec(slot).to_unit(value)), pushed(slot), learn(slot), window, cx).into_any_element(),
                 None => {
                     let current = param.choices.get(value.round() as usize).cloned().unwrap_or_default();
                     let options = param.choices.iter().map(|c| SharedString::from(c.clone())).collect();
@@ -368,7 +380,7 @@ impl PatchView {
                 Some((slot, knob)) => div().flex().flex_col().items_center()
                     .child(jack)
                     .child(knob.render(format!("knob-{}-{slot}", id.0), "amt", format!("{name} CV amount"),
-                        f64::from(def.slot_spec(slot).to_unit(module.values[slot])), learn(slot), window, cx))
+                        f64::from(def.slot_spec(slot).to_unit(module.values[slot])), None, learn(slot), window, cx))
                     .into_any_element(),
                 None => jack,
             }

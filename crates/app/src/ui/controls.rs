@@ -7,7 +7,7 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    anchored, canvas, deferred, div, fill, point, prelude::*, px, AnyElement, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
+    anchored, canvas, deferred, div, fill, point, prelude::*, px, rgb, AnyElement, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
     FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollEvent, SharedString,
     Subscription, Window,
 };
@@ -182,16 +182,21 @@ impl Knob {
     }
 
     /// `id` names the dial for tests; `label` sits above it and the value text below; `tip` names it in its tooltip.
+    /// `pushed` is the knob position a control signal on the param's CV jack moves it to: the stretch from `value`
+    /// to it is shaded in the control colour.
+    #[allow(clippy::too_many_arguments)]
     pub fn render<V: Owner>(&self, id: impl Into<SharedString>, label: impl Into<SharedString>, tip: impl Into<SharedString>,
-        value: f64, learn: KnobLearn, window: &Window, cx: &mut Context<V>) -> impl IntoElement
+        value: f64, pushed: Option<f64>, learn: KnobLearn, window: &Window, cx: &mut Context<V>) -> impl IntoElement
     {
         let theme = cx.theme();
         let range = self.range;
         let fraction = range.fraction(value);
+        let pushed = pushed.map(|position| range.fraction(position));
         // Tints of the text colour read on both the page and card backgrounds.
         let colors = DialColors {
             track: theme.foreground.opacity(0.18),
             value: theme.primary,
+            pushed: Hsla::from(rgb(super::patch_view::CONTROL)).opacity(0.85),
             pointer: palette::orange(theme),
             body: theme.foreground.opacity(0.08),
         };
@@ -205,7 +210,7 @@ impl Knob {
         });
         let mut dial = div().id(id.into()).test_support().track_focus(&self.focus).size(px(self.diameter)).flex_none()
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(canvas(|_, _, _| (), move |bounds, (), window, _| paint_dial(bounds, fraction, colors, window)).size_full());
+            .child(canvas(|_, _, _| (), move |bounds, (), window, _| paint_dial(bounds, fraction, pushed, colors, window)).size_full());
         if let Some(pick) = learn.pick {
             dial = dial.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut V, _: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -261,7 +266,7 @@ impl Knob {
 }
 
 #[derive(Clone, Copy)]
-struct DialColors { track: Hsla, value: Hsla, pointer: Hsla, body: Hsla }
+struct DialColors { track: Hsla, value: Hsla, pushed: Hsla, pointer: Hsla, body: Hsla }
 
 /// The point at `degrees` (clockwise from +x, y down) on a circle.
 fn polar(center: Point<Pixels>, radius: f32, degrees: f32) -> Point<Pixels> {
@@ -277,13 +282,19 @@ fn paint_arc(center: Point<Pixels>, radius: f32, from: f32, to: f32, width: f32,
     if let Ok(path) = path.build() { window.paint_path(path, color); }
 }
 
-fn paint_dial(bounds: Bounds<Pixels>, fraction: f32, colors: DialColors, window: &mut Window) {
+/// The dial: the track, the value's arc from the start, the stretch a control signal pushes the value to (either
+/// way), the body and the pointer at the value.
+fn paint_dial(bounds: Bounds<Pixels>, fraction: f32, pushed: Option<f32>, colors: DialColors, window: &mut Window) {
     let center = bounds.center();
     let outer = f32::from(bounds.size.width.min(bounds.size.height)) / 2.0 - 3.0;
     let width = if outer > 16.0 { 4.0 } else { 3.0 };
-    let end = KNOB_START + KNOB_SWEEP * fraction;
+    let at = |fraction: f32| KNOB_START + KNOB_SWEEP * fraction;
+    let end = at(fraction);
     paint_arc(center, outer, KNOB_START, KNOB_START + KNOB_SWEEP, width, colors.track, window);
     paint_arc(center, outer, KNOB_START, end, width, colors.value, window);
+    if let Some(pushed) = pushed {
+        paint_arc(center, outer, at(fraction.min(pushed)), at(fraction.max(pushed)), width, colors.pushed, window);
+    }
     let body = outer - width - 2.0;
     let corner = Bounds { origin: point(center.x - px(body), center.y - px(body)), size: gpui_kit::size(px(2.0 * body), px(2.0 * body)) };
     window.paint_quad(fill(corner, colors.body).corner_radii(px(body)));

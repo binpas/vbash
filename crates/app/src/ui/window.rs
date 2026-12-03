@@ -437,7 +437,7 @@ impl VbashWindow {
         let label = div().id("scenes-help").child(dim("Scenes (?)", cx))
             .tooltip(|window, cx| Tooltip::new(SCENES_HELP).build(window, cx)).into_any_element();
         let morph = self.morph_knob.render("scene-morph", "Morph", "Morph time (how long a scene recall glides)",
-            f64::from(session.patch.morph_seconds),
+            f64::from(session.patch.morph_seconds), None,
             learn, window, cx)
             .into_any_element();
         div().flex().items_center().gap_1().child(label).children(buttons).child(store).child(morph).into_any_element()

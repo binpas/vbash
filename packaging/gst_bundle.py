@@ -254,8 +254,10 @@ def bundle_macos(exe: Path, gst: Path) -> list[Path]:
         if rpath not in existing:
             command += ["-add_rpath", rpath]
         subprocess.run(command + [str(file)], check=True)
-        # install_name_tool breaks signatures, and arm64 runs only signed code: sign each file ad hoc.
-        subprocess.run(["codesign", "--force", "--sign", "-", str(file)], check=True, capture_output=True)
+        # install_name_tool breaks signatures, and arm64 runs only signed code: sign each file ad hoc. Not vbash
+        # itself: signing an app's main executable signs the app, which needs all of this signed first.
+        if file != exe:
+            subprocess.run(["codesign", "--force", "--sign", "-", str(file)], check=True)
     # Data files in Contents/Frameworks would count as unsigned code: licenses go to Contents/Resources.
     licenses = gst / "share" / "licenses"
     if licenses.is_dir():

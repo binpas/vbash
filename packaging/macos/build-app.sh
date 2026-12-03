@@ -24,8 +24,9 @@ for size in 16 32 128 256 512; do
 done
 cp -r examples LICENSE "$app/Contents/Resources/"
 python3 packaging/gst_bundle.py macos "$app/Contents/MacOS/vbash" --gst "$gst"
+# Signs vbash and seals the app, after the bundler signed every library, plugin and the scanner.
 codesign --force --sign - "$app"
-codesign --verify --strict "$app"
+codesign --verify --strict --verbose=2 "$app"
 
 dmg=build/vbash-$version-macos-$(uname -m).dmg
 stage=build/dmg

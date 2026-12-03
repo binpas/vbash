@@ -8299,7 +8299,7 @@ dependencies = [
 
 [[package]]
 name = "vbash"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "dirs 6.0.0",
@@ -8317,7 +8317,7 @@ dependencies = [
 
 [[package]]
 name = "vbash-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -8326,7 +8326,7 @@ dependencies = [
 
 [[package]]
 name = "vbash-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "bytemuck",

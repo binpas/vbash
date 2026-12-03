@@ -11,10 +11,11 @@ use gstreamer as gst;
 // - Windows: the DLLs and the plugin scanner beside vbash.exe, where Windows looks for a program's DLLs; the
 //   plugins in lib/gstreamer-1.0.
 // - Linux (usr/bin in the AppImage): usr/lib, usr/lib/gstreamer-1.0 and usr/libexec/gstreamer-1.0.
-// - macOS (Contents/MacOS in the app): the libraries in Contents/Frameworks, the plugins in Contents/PlugIns, the
-//   scanner beside vbash; data in Contents/Resources, as codesign takes everything elsewhere for code.
+// - macOS (Contents/MacOS in the app): the libraries in Contents/Frameworks, the plugins in Contents/PlugIns (no
+//   subfolders: codesign rejects them), the scanner beside vbash; data in Contents/Resources, as codesign takes
+//   everything elsewhere for code.
 const PLUGINS: &str = if cfg!(windows) { "lib/gstreamer-1.0" }
-    else if cfg!(target_os = "macos") { "../PlugIns/gstreamer-1.0" } else { "../lib/gstreamer-1.0" };
+    else if cfg!(target_os = "macos") { "../PlugIns" } else { "../lib/gstreamer-1.0" };
 const SCANNER: &str = if cfg!(windows) { "gst-plugin-scanner.exe" }
     else if cfg!(target_os = "macos") { "gst-plugin-scanner" } else { "../libexec/gstreamer-1.0/gst-plugin-scanner" };
 /// Written by the bundler, so a system GStreamer in the same layout (`/usr/bin/vbash` next to

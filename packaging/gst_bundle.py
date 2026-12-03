@@ -11,9 +11,9 @@ EXE is vbash already placed in its package: the Windows folder, `AppDir/usr/bin/
 
     windows  EXE's folder: the DLLs and gst-plugin-scanner.exe; lib/gstreamer-1.0: the plugins
     linux    usr/lib: the libraries; usr/lib/gstreamer-1.0: the plugins; usr/libexec/gstreamer-1.0: the scanner
-    macos    Contents/Frameworks: the libraries; Contents/PlugIns/gstreamer-1.0: the plugins; Contents/MacOS: the
-             scanner; Contents/Resources: the marker and licenses. codesign only accepts code in its own places
-             and data in Resources.
+    macos    Contents/Frameworks: the libraries; Contents/PlugIns: the plugins; Contents/MacOS: the scanner;
+             Contents/Resources: the marker and licenses. codesign accepts code files directly in the code
+             folders, but no subfolders there ("bundle format unrecognized"), and data only in Resources.
 
 The license texts of everything bundled go to licenses/ beside the libraries (macOS: Contents/Resources).
 """
@@ -218,12 +218,12 @@ def thin(path: Path) -> None:
 
 def bundle_macos(exe: Path, gst: Path) -> list[Path]:
     contents = exe.parent.parent
-    lib, plugins_dir = contents / "Frameworks", contents / "PlugIns" / "gstreamer-1.0"
+    lib, plugins_dir = contents / "Frameworks", contents / "PlugIns"
     rpaths = {exe: "@executable_path/../Frameworks"}
     for plugin in PLUGINS + [CAMERA["macos"]]:
         target = plugins_dir / plugin_file("macos", plugin)
         copy(gst / "lib" / "gstreamer-1.0" / target.name, target)
-        rpaths[target] = "@loader_path/../../Frameworks"
+        rpaths[target] = "@loader_path/../Frameworks"
     scanner = exe.parent / "gst-plugin-scanner"
     copy(gst / "libexec" / "gstreamer-1.0" / scanner.name, scanner)
     rpaths[scanner] = "@loader_path/../Frameworks"
@@ -293,7 +293,7 @@ def main() -> None:
         marker = plugins / MARKER
     else:
         files = bundle_macos(args.exe, args.gst)
-        plugins = args.exe.parent.parent / "PlugIns" / "gstreamer-1.0"
+        plugins = args.exe.parent.parent / "PlugIns"
         marker = args.exe.parent.parent / "Resources" / MARKER
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text("GStreamer bundled for vbash by packaging/gst_bundle.py. Plugins:\n"

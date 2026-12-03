@@ -4,16 +4,16 @@
 //! the open file, MIDI learn, and the settings file.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use vbash_core::{
     def::{Family, PortKind, SettingKind},
-    patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch, MAX_MORPH, MORPH_SLOT, PATCH, SCENES},
+    patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch, MAX_MORPH, MORPH_SLOT, PATCH, SCENES, UNKNOWN},
 };
 use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MidiEvent, OscMessage};
 
@@ -53,6 +53,16 @@ pub enum Command {
     Scene(usize),
     /// Turns Store on or off: the next scene button stores instead of recalling.
     ToggleSceneStore,
+    /// Goes back one undo step: the patch before the last recorded edit.
+    Undo,
+    /// Applies again the step Undo went back from.
+    Redo,
+    /// Adds a copy of a module: its values and settings, without cables or bindings.
+    Duplicate(ModuleId),
+    /// Sets every knob and CV amount of a module back to its default.
+    ResetModule(ModuleId),
+    /// Empties the recent files.
+    ClearRecent,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -68,6 +78,8 @@ struct Settings {
     patch_dir: Option<PathBuf>,
     /// The folder of the last file a module setting picked (movies, models).
     file_dir: Option<PathBuf>,
+    /// Recent patch files, most recent first.
+    recent: Vec<PathBuf>,
 }
 
 pub const NO_GPU: &str = "No GPU adapter found";
@@ -145,6 +157,9 @@ pub struct Session {
     /// The file name of the example the patch was opened from. Examples open as unsaved copies, so Save asks
     /// where to save instead of writing into the app (signed on macOS, read-only in the AppImage).
     pub example: Option<String>,
+    /// Recent patch files, most recent first: at most [`MAX_RECENT`], each once.
+    pub recent: Vec<PathBuf>,
+    history: History,
 }
 
 /// A scene recall in progress: each knob goes from `from` to `to` over `seconds`.
@@ -152,6 +167,75 @@ struct Morph {
     targets: Vec<(ModuleId, u16, f32, f32)>,
     started: Instant,
     seconds: f32,
+}
+
+/// Undo steps kept.
+const MAX_UNDO: usize = 100;
+
+/// Recent files kept.
+const MAX_RECENT: usize = 10;
+
+/// How far a duplicate lands from its original, right and down.
+const DUPLICATE_OFFSET: u16 = 24;
+
+/// An undo or redo step: the patch it goes back to, and what the step did, for the Edit menu.
+struct Step {
+    label: String,
+    patch: Patch,
+}
+
+/// Edits that make one undo step while they follow each other closely.
+#[derive(Clone, Copy, PartialEq)]
+enum Gesture {
+    /// A knob drag or wheel spin: changes of one slot.
+    Knob(ModuleId, u16),
+    /// One panel drop, which pins every panel's position.
+    Move,
+}
+
+impl Gesture {
+    /// How soon the next edit must follow to join the step.
+    fn window(self) -> Duration {
+        match self {
+            Gesture::Knob(..) => Duration::from_secs(1),
+            Gesture::Move => Duration::from_millis(100),
+        }
+    }
+}
+
+#[derive(Default)]
+struct History {
+    undo: VecDeque<Step>,
+    redo: Vec<Step>,
+    /// The gesture that made the last undo step, and when it last changed the patch.
+    gesture: Option<(Gesture, Instant)>,
+}
+
+/// Whether two patches are the same; module definitions compare by identity.
+fn same(a: &Patch, b: &Patch) -> bool {
+    a.next_id == b.next_id && a.morph_seconds == b.morph_seconds && a.cables == b.cables && a.midi == b.midi
+        && a.osc == b.osc && a.scenes == b.scenes && a.modules.len() == b.modules.len()
+        && a.modules.iter().zip(&b.modules).all(|(m, n)| m.id == n.id && m.kind == n.kind && Arc::ptr_eq(&m.def, &n.def)
+            && m.values == n.values && m.settings == n.settings && m.position == n.position)
+}
+
+/// The label of a move step: the panel that moved, or "Move modules" when a drop pinned several.
+fn move_label(before: &Patch, after: &Patch) -> String {
+    let mut moved = after.modules.iter().filter(|m| before.module(m.id).is_none_or(|b| b.position != m.position));
+    match (moved.next(), moved.next()) {
+        (Some(m), None) => format!("Move {}", m.def.name),
+        _ => "Move modules".into(),
+    }
+}
+
+/// The gesture an edit continues, if any.
+fn gesture(edit: &Edit) -> Option<Gesture> {
+    match *edit {
+        Edit::SetParam { module, slot, .. } => Some(Gesture::Knob(module, slot)),
+        Edit::SetMorph(_) => Some(Gesture::Knob(PATCH, MORPH_SLOT)),
+        Edit::Arrange(..) => Some(Gesture::Move),
+        _ => None,
+    }
 }
 
 impl Session {
@@ -174,7 +258,8 @@ impl Session {
             recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path,
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
             cc_learn: None, scene: None, scene_store: false, morph: None, patch_dir, file_dir: settings.file_dir,
-            examples_dir: find_examples(), example: None };
+            examples_dir: find_examples(), example: None,
+            recent: settings.recent.into_iter().filter(|p| p.exists()).take(MAX_RECENT).collect(), history: History::default() };
         session.send(EngineMsg::SetFormat(format));
         session.send(EngineMsg::SetAudioDevice(session.audio_device.clone()));
         if let Some(path) = settings.last_patch.filter(|p| p.exists()) {
@@ -190,11 +275,17 @@ impl Session {
 
     fn load(&self) { self.send(EngineMsg::Load(Arc::new(self.patch.clone()))); }
 
-    pub fn apply(&mut self, cmd: Command) -> Result<(), String> {
+    pub fn apply(&mut self, cmd: Command) -> Result<(), String> { self.apply_at(cmd, Instant::now()) }
+
+    /// [`Session::apply`] at `now`, which decides whether knob changes join the last undo step.
+    fn apply_at(&mut self, cmd: Command, now: Instant) -> Result<(), String> {
         match cmd {
             Command::Edit(edit) => {
                 let file_dir = self.file_setting_dir(&edit);
-                self.edit(edit)?;
+                let gesture = gesture(&edit);
+                // A knob drag's later changes join its step and need no label.
+                let label = if self.continues(gesture, now) { String::new() } else { self.edit_label(&edit) };
+                self.record(label, gesture, now, |s| s.edit(edit))?;
                 if let Some(dir) = file_dir {
                     self.file_dir = Some(dir);
                     self.save_settings();
@@ -209,10 +300,13 @@ impl Session {
                 self.learn = None;
                 self.scene = None;
                 self.morph = None;
+                self.history = History::default();
                 self.load();
             }
             Command::Open(path) => {
                 self.open(&path)?;
+                self.history = History::default();
+                if self.example.is_none() { self.remember(path); }
                 self.load();
                 self.save_settings();
             }
@@ -223,6 +317,7 @@ impl Session {
             Command::SaveAs(path) => {
                 let path = if path.extension().is_some_and(|e| e == "vbash") { path } else { path.with_extension("vbash") };
                 self.write(&path)?;
+                self.remember(path.clone());
                 self.path = Some(path);
                 self.example = None;
                 self.patch_dir = self.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
@@ -265,7 +360,10 @@ impl Session {
             }
             Command::ToggleRelative => {
                 let binding = self.learn.and_then(|(module, slot)| self.patch.binding(module, slot).copied());
-                if let Some(binding) = binding { self.edit(Edit::Bind(MidiBinding { relative: !binding.relative, ..binding }))?; }
+                if let Some(binding) = binding {
+                    let binding = MidiBinding { relative: !binding.relative, ..binding };
+                    self.record("Change binding".into(), None, now, |s| s.edit(Edit::Bind(binding)))?;
+                }
             }
             Command::LearnTarget(module, slot) => {
                 if self.learning {
@@ -274,7 +372,9 @@ impl Session {
                 }
             }
             Command::ClearBinding => {
-                if let Some((module, slot)) = self.learn { self.edit(Edit::Unbind { module, slot })?; }
+                if let Some((module, slot)) = self.learn {
+                    self.record("Unbind".into(), None, now, |s| s.edit(Edit::Unbind { module, slot }))?;
+                }
             }
             Command::Midi(event) => {
                 self.send(EngineMsg::Midi(event));
@@ -313,19 +413,144 @@ impl Session {
                 let programs = self.registry.family(family);
                 if programs.is_empty() { return Err(format!("No {} programs", family.label())); }
                 let kind = programs[self.random(programs.len())].clone();
-                self.edit(Edit::Add { kind, position })?;
+                let label = format!("Add {}", kind.name);
+                self.record(label, None, now, |s| s.edit(Edit::Add { kind, position }))?;
             }
-            Command::Program { module, action } => self.program(module, action)?,
+            Command::Program { module, action } => self.record("Change program".into(), None, now, |s| s.program(module, action))?,
             Command::Scene(k) if self.scene_store => {
                 self.scene_store = false;
-                self.edit(Edit::StoreScene(k))?;
+                self.record(format!("Store scene {}", k + 1), None, now, |s| s.edit(Edit::StoreScene(k)))?;
                 self.scene = Some(k);
                 self.status = format!("Stored scene {}", k + 1);
             }
-            Command::Scene(k) => self.recall_scene(k, Instant::now())?,
+            Command::Scene(k) => self.recall_scene(k, now)?,
             Command::ToggleSceneStore => self.scene_store = !self.scene_store,
+            Command::Undo => {
+                if let Some(step) = self.history.undo.pop_back() {
+                    let patch = std::mem::replace(&mut self.patch, step.patch);
+                    self.history.redo.push(Step { label: step.label, patch });
+                    self.restored();
+                }
+            }
+            Command::Redo => {
+                if let Some(step) = self.history.redo.pop() {
+                    let patch = std::mem::replace(&mut self.patch, step.patch);
+                    self.history.undo.push_back(Step { label: step.label, patch });
+                    self.restored();
+                }
+            }
+            Command::Duplicate(id) => {
+                let m = self.patch.module(id).ok_or(UNKNOWN)?;
+                let label = format!("Duplicate {}", m.def.name);
+                let (def, values, settings) = (m.def.clone(), m.values.clone(), m.settings.clone());
+                let position = m.position.map(|[x, y]| [x.saturating_add(DUPLICATE_OFFSET), y.saturating_add(DUPLICATE_OFFSET)]);
+                self.record(label, None, now, |s| {
+                    let copy = ModuleId(s.patch.next_id);
+                    s.patch.apply(Edit::Add { kind: def, position })?;
+                    let m = s.patch.modules.iter_mut().find(|m| m.id == copy).expect("the copy was just added");
+                    m.values = values;
+                    m.settings = settings;
+                    s.modified = true;
+                    s.load();
+                    Ok(())
+                })?;
+            }
+            Command::ResetModule(id) => {
+                let label = format!("Reset {}", self.patch.module(id).ok_or(UNKNOWN)?.def.name);
+                self.record(label, None, now, |s| {
+                    let m = s.patch.modules.iter_mut().find(|m| m.id == id).ok_or(UNKNOWN)?;
+                    m.values = m.def.default_values();
+                    s.modified = true;
+                    s.load();
+                    Ok(())
+                })?;
+            }
+            Command::ClearRecent => {
+                self.recent.clear();
+                self.save_settings();
+            }
         }
         Ok(())
+    }
+
+    /// What Undo would undo, as menu text: "Add Ramps" for "Undo Add Ramps"; `None` when there is nothing to undo.
+    pub fn undo_label(&self) -> Option<String> { self.history.undo.back().map(|step| step.label.clone()) }
+
+    /// What Redo would redo, as menu text; `None` when there is nothing to redo.
+    pub fn redo_label(&self) -> Option<String> { self.history.redo.last().map(|step| step.label.clone()) }
+
+    /// Runs a user edit as an undo step labelled `label`. An edit that leaves the patch as it was records nothing;
+    /// one that continues the last step's `gesture` within its window joins that step. A new step clears redo.
+    fn record(&mut self, label: String, gesture: Option<Gesture>, now: Instant,
+        change: impl FnOnce(&mut Session) -> Result<(), String>) -> Result<(), String> {
+        if self.continues(gesture, now) {
+            change(self)?;
+            self.history.gesture = gesture.map(|g| (g, now));
+            if gesture == Some(Gesture::Move) && let Some(step) = self.history.undo.back_mut() {
+                step.label = move_label(&step.patch, &self.patch);
+            }
+            return Ok(());
+        }
+        let before = self.patch.clone();
+        change(self)?;
+        if same(&before, &self.patch) { return Ok(()); }
+        self.history.undo.push_back(Step { label, patch: before });
+        if self.history.undo.len() > MAX_UNDO { self.history.undo.pop_front(); }
+        self.history.redo.clear();
+        self.history.gesture = gesture.map(|g| (g, now));
+        Ok(())
+    }
+
+    /// Whether an edit of `gesture` at `now` joins the last undo step.
+    fn continues(&self, gesture: Option<Gesture>, now: Instant) -> bool {
+        let Some(gesture) = gesture else { return false };
+        !self.history.undo.is_empty() && self.history.gesture
+            .is_some_and(|(last, at)| last == gesture && now.saturating_duration_since(at) <= last.window())
+    }
+
+    /// After Undo or Redo swapped the patch in.
+    fn restored(&mut self) {
+        self.history.gesture = None;
+        self.morph = None;
+        self.modified = true;
+        self.load();
+    }
+
+    /// What an edit does, for its undo step.
+    fn edit_label(&self, edit: &Edit) -> String {
+        let name = |id: ModuleId| self.patch.module(id).map_or_else(|| "module".to_owned(), |m| m.def.name.clone());
+        match edit {
+            Edit::Add { kind, .. } => format!("Add {}", kind.name),
+            Edit::Remove(id) => format!("Delete {}", name(*id)),
+            Edit::Arrange(id, _) => format!("Move {}", name(*id)),
+            Edit::Connect { .. } => "Connect cable".into(),
+            Edit::Disconnect(_) => "Disconnect cable".into(),
+            Edit::SetParam { module, slot, .. } => {
+                match self.patch.module(*module).and_then(|m| m.def.slot_param(usize::from(*slot))) {
+                    Some((param, false)) => format!("Change {}", param.label),
+                    Some((param, true)) => format!("Change {} amount", param.label),
+                    None => "Change value".into(),
+                }
+            }
+            Edit::SetSetting { module, key, .. } => {
+                match self.patch.module(*module).and_then(|m| m.def.settings.iter().find(|s| s.key == *key)) {
+                    Some(setting) => format!("Change {}", setting.label),
+                    None => "Change setting".into(),
+                }
+            }
+            Edit::Bind(_) | Edit::BindOsc(_) => "Bind".into(),
+            Edit::Unbind { .. } => "Unbind".into(),
+            Edit::Swap { .. } => "Change program".into(),
+            Edit::StoreScene(k) => format!("Store scene {}", k + 1),
+            Edit::SetMorph(_) => "Change morph time".into(),
+        }
+    }
+
+    /// Puts `path` first in the recent files.
+    fn remember(&mut self, path: PathBuf) {
+        self.recent.retain(|p| *p != path);
+        self.recent.insert(0, path);
+        self.recent.truncate(MAX_RECENT);
     }
 
     fn edit(&mut self, edit: Edit) -> Result<(), String> {
@@ -527,7 +752,7 @@ impl Session {
         let Some(path) = &self.settings_path else { return };
         let settings = Settings { width: Some(self.format.width), height: Some(self.format.height), fps: Some(self.format.fps),
             last_patch: self.path.clone(), audio_device: Some(self.audio_device.clone()), osc_port: Some(self.osc_port),
-            patch_dir: self.patch_dir.clone(), file_dir: self.file_dir.clone() };
+            patch_dir: self.patch_dir.clone(), file_dir: self.file_dir.clone(), recent: self.recent.clone() };
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
         if let Ok(text) = serde_json::to_string_pretty(&settings) { let _ = std::fs::write(path, text); }
     }
@@ -784,5 +1009,195 @@ mod tests {
         s.apply(Command::SaveAs(patches.join("mine.vbash"))).unwrap();
         assert_eq!((s.example.as_deref(), s.title().as_str()), (None, "vbash — mine.vbash"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn set(module: u32, slot: u16, value: f32) -> Command {
+        Command::Edit(Edit::SetParam { module: ModuleId(module), slot, value })
+    }
+
+    fn add(s: &mut Session, kind: &str, position: Option<[u16; 2]>) {
+        let def = s.registry.get(kind).unwrap();
+        s.apply(Command::Edit(Edit::Add { kind: def, position })).unwrap();
+    }
+
+    fn bind(module: u32, slot: u16) -> Command {
+        Command::Edit(Edit::Bind(MidiBinding { channel: 0, cc: 21, module: ModuleId(module), slot, relative: false }))
+    }
+
+    #[test]
+    fn a_knob_drag_undoes_in_one_step() {
+        let mut s = session_with("ramps");
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // Twenty changes 0.1 s apart: the drag lasts two seconds, but no change is a second after the last.
+        for k in 0..20u16 { s.apply_at(set(1, 0, f32::from(k + 1) * 0.01), at(u64::from(k) * 100)).unwrap(); }
+        assert_eq!(s.undo_label().as_deref(), Some("Change Rotate"));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!((s.patch.modules[0].values[0], s.undo_label().as_deref()), (0.0, Some("Add Ramps")));
+        // A pause over a second, or another knob in between, starts a new step.
+        s.apply_at(set(1, 0, 0.1), at(5000)).unwrap();
+        s.apply_at(set(1, 0, 0.2), at(6100)).unwrap();
+        s.apply_at(set(1, 1, 2.0), at(6200)).unwrap();
+        s.apply_at(set(1, 0, 0.3), at(6300)).unwrap();
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.patch.modules[0].values[0], 0.2);
+        s.apply(Command::Undo).unwrap();
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.patch.modules[0].values[..2], [0.1, 1.0]);
+    }
+
+    #[test]
+    fn undo_and_redo_walk_the_edits() {
+        let mut s = session_with("ramps");
+        s.path = Some(PathBuf::from("/patches/set.vbash"));
+        add(&mut s, "oscillator", None);
+        s.apply(Command::Edit(Edit::Connect { from: (ModuleId(1), 0), to: (ModuleId(2), 0) })).unwrap();
+        s.modified = false;
+        s.apply(Command::Undo).unwrap();
+        s.apply(Command::Undo).unwrap();
+        assert_eq!((s.patch.modules.len(), s.patch.cables.len()), (1, 0));
+        s.apply(Command::Redo).unwrap();
+        assert_eq!((s.patch.modules.len(), s.patch.cables.len()), (2, 0));
+        assert_eq!((s.undo_label().as_deref(), s.redo_label().as_deref()), (Some("Add Oscillator"), Some("Connect cable")));
+        assert_eq!((s.modified, s.path.as_deref()), (true, Some(Path::new("/patches/set.vbash"))));
+        // A new edit drops what Redo would have done; Undo and Redo with nothing left do nothing.
+        s.apply(Command::Edit(Edit::Arrange(ModuleId(2), [8, 8]))).unwrap();
+        assert_eq!(s.redo_label(), None);
+        s.apply(Command::Redo).unwrap();
+        assert_eq!(s.patch.cables.len(), 0);
+        for _ in 0..3 { s.apply(Command::Undo).unwrap(); }
+        assert_eq!((s.patch.modules.len(), s.undo_label()), (0, None));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.redo_label().as_deref(), Some("Add Ramps"));
+        s.apply(Command::New).unwrap();
+        assert_eq!((s.undo_label(), s.redo_label()), (None, None));
+        // At most 100 steps.
+        add(&mut s, "ramps", None);
+        let start = Instant::now();
+        for k in 0..120u16 {
+            s.apply_at(Command::Edit(Edit::Arrange(ModuleId(1), [k, 0])), start + Duration::from_secs(u64::from(k))).unwrap();
+        }
+        let mut steps = 0;
+        while s.undo_label().is_some() { s.apply(Command::Undo).unwrap(); steps += 1; }
+        assert_eq!((steps, s.patch.modules[0].position), (100, Some([19, 0])));
+    }
+
+    #[test]
+    fn a_drop_that_pins_every_panel_is_one_step() {
+        let mut s = session_with("ramps");
+        add(&mut s, "oscillator", None);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let arrange = |s: &mut Session, id, position, ms| s.apply_at(Command::Edit(Edit::Arrange(ModuleId(id), position)), at(ms)).unwrap();
+        arrange(&mut s, 1, [0, 0], 0);
+        arrange(&mut s, 2, [200, 0], 1);
+        assert_eq!(s.undo_label().as_deref(), Some("Move modules"));
+        arrange(&mut s, 1, [0, 0], 5000);
+        arrange(&mut s, 2, [300, 0], 5001);
+        assert_eq!(s.undo_label().as_deref(), Some("Move Oscillator"));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.patch.modules[1].position, Some([200, 0]));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!((s.patch.modules[0].position, s.patch.modules[1].position), (None, None));
+    }
+
+    #[test]
+    fn steps_say_what_they_undo() {
+        let mut s = session_with("ramps");
+        add(&mut s, "media", None);
+        add(&mut s, "oscillator", None);
+        let label = |s: &mut Session, cmd: Command| { s.apply(cmd).unwrap(); s.undo_label().unwrap() };
+        let amount = s.patch.modules[0].def.amount_slot(0).unwrap() as u16;
+        assert_eq!(label(&mut s, set(1, 0, 0.1)), "Change Rotate");
+        assert_eq!(label(&mut s, set(1, amount, 0.5)), "Change Rotate amount");
+        let path = Command::Edit(Edit::SetSetting { module: ModuleId(2), key: "path".into(), value: "/clips/a.mp4".into() });
+        assert_eq!(label(&mut s, path), "Change File");
+        assert_eq!(label(&mut s, Command::Edit(Edit::Arrange(ModuleId(1), [0, 0]))), "Move Ramps");
+        assert_eq!(label(&mut s, Command::Edit(Edit::Connect { from: (ModuleId(1), 0), to: (ModuleId(3), 0) })), "Connect cable");
+        assert_eq!(label(&mut s, Command::Edit(Edit::Disconnect((ModuleId(3), 0)))), "Disconnect cable");
+        assert_eq!(label(&mut s, bind(1, 0)), "Bind");
+        // Performance moves the patch without a step.
+        assert_eq!(label(&mut s, Command::Midi(MidiEvent::cc(0, 21, 127))), "Bind");
+        assert_eq!(s.patch.modules[0].values[0], 0.5);
+        assert_eq!(label(&mut s, Command::Edit(Edit::Unbind { module: ModuleId(1), slot: 0 })), "Unbind");
+        s.apply(Command::ToggleSceneStore).unwrap();
+        assert_eq!(label(&mut s, Command::Scene(2)), "Store scene 3");
+        assert_eq!(label(&mut s, Command::Scene(2)), "Store scene 3");
+        assert_eq!(label(&mut s, Command::LearnMode(true)), "Store scene 3");
+        assert_eq!(label(&mut s, Command::Edit(Edit::SetMorph(2.0))), "Change morph time");
+        assert_eq!(label(&mut s, Command::Edit(Edit::Remove(ModuleId(3)))), "Delete Oscillator");
+        let added = label(&mut s, Command::AddProgram { family: Family::Gen, position: None });
+        let program = s.patch.modules.last().unwrap();
+        assert_eq!(added, format!("Add {}", program.def.name));
+        let id = program.id;
+        assert_eq!(label(&mut s, Command::Program { module: id, action: 1 }), "Change program");
+    }
+
+    #[test]
+    fn duplicate_copies_values_and_settings_without_cables() {
+        let mut s = session_with("ramps");
+        add(&mut s, "oscillator", Some([40, 16]));
+        add(&mut s, "media", None);
+        s.apply(set(2, 0, 9.0)).unwrap();
+        s.apply(Command::Edit(Edit::Connect { from: (ModuleId(1), 0), to: (ModuleId(2), 0) })).unwrap();
+        s.apply(bind(2, 0)).unwrap();
+        s.apply(Command::Edit(Edit::SetSetting { module: ModuleId(3), key: "path".into(), value: "/clips/a.mp4".into() })).unwrap();
+        s.apply(Command::Duplicate(ModuleId(2))).unwrap();
+        assert_eq!(s.undo_label().as_deref(), Some("Duplicate Oscillator"));
+        s.apply(Command::Duplicate(ModuleId(3))).unwrap();
+        let (osc, copy) = (s.patch.module(ModuleId(2)).unwrap(), s.patch.module(ModuleId(4)).unwrap());
+        assert_eq!((copy.kind.as_str(), copy.values[0], &copy.values, copy.position), ("oscillator", 9.0, &osc.values, Some([64, 40])));
+        let media = s.patch.module(ModuleId(5)).unwrap();
+        assert_eq!((media.setting("path"), media.position), ("/clips/a.mp4", None));
+        assert_eq!((s.patch.cables.len(), s.patch.midi.len()), (1, 1));
+        assert_eq!(s.undo_label().as_deref(), Some("Duplicate Media"));
+        s.apply(Command::Undo).unwrap();
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.patch.modules.len(), 3);
+        assert_eq!(s.apply(Command::Duplicate(ModuleId(9))).unwrap_err(), UNKNOWN);
+    }
+
+    #[test]
+    fn reset_restores_defaults_and_keeps_bindings() {
+        let mut s = session_with("ramps");
+        let def = s.patch.modules[0].def.clone();
+        let amount = def.amount_slot(0).unwrap();
+        s.apply(set(1, 0, 0.3)).unwrap();
+        s.apply(set(1, amount as u16, 0.5)).unwrap();
+        s.apply(bind(1, 0)).unwrap();
+        s.apply(Command::ResetModule(ModuleId(1))).unwrap();
+        assert_eq!((&s.patch.modules[0].values, s.patch.midi.len()), (&def.default_values(), 1));
+        assert_eq!(s.undo_label().as_deref(), Some("Reset Ramps"));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!((s.patch.modules[0].values[0], s.patch.modules[0].values[amount]), (0.3, 0.5));
+        assert_eq!(s.apply(Command::ResetModule(ModuleId(9))).unwrap_err(), UNKNOWN);
+    }
+
+    #[test]
+    fn recent_files_keep_the_last_ten_across_launches() {
+        let dir = std::env::temp_dir().join(format!("vbash-recent-{}", std::process::id()));
+        let (examples, patches) = (dir.join("examples"), dir.join("patches"));
+        std::fs::create_dir_all(&examples).unwrap();
+        std::fs::create_dir_all(&patches).unwrap();
+        let (settings, modules) = (dir.join("settings.json"), std::env::temp_dir().join("vbash-no-user-modules"));
+        let mut s = Session::new(Some(settings.clone()), modules.clone(), None);
+        s.examples_dir = Some(std::fs::canonicalize(&examples).unwrap());
+        let file = |k: usize| patches.join(format!("p{k}.vbash"));
+        let files = |order: &[usize]| order.iter().map(|&k| file(k)).collect::<Vec<_>>();
+        for k in 0..12 { s.apply(Command::SaveAs(file(k))).unwrap(); }
+        assert_eq!(s.recent, files(&[11, 10, 9, 8, 7, 6, 5, 4, 3, 2]));
+        // Opening moves a file to the front, once; examples stay out.
+        s.apply(Command::Open(file(5))).unwrap();
+        std::fs::write(examples.join("hello.vbash"), Patch::default().to_json()).unwrap();
+        s.apply(Command::Open(examples.join("hello.vbash"))).unwrap();
+        assert_eq!(s.recent, files(&[5, 11, 10, 9, 8, 7, 6, 4, 3, 2]));
+        // The next launch drops files that are gone.
+        std::fs::remove_file(file(10)).unwrap();
+        let mut next = Session::new(Some(settings.clone()), modules.clone(), None);
+        assert_eq!(next.recent, files(&[5, 11, 9, 8, 7, 6, 4, 3, 2]));
+        next.apply(Command::ClearRecent).unwrap();
+        let last = Session::new(Some(settings), modules, None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(next.recent.is_empty() && last.recent.is_empty());
     }
 }

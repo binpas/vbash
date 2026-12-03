@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Builds vbash on every push, each with GStreamer bundled and checked where no GStreamer is installed:
-# a Windows zip and installer, a Linux AppImage (after the test suite), and a macOS disk image.
+# a Windows zip and installer, a Linux AppImage, and a macOS disk image; the test suite runs alongside on Linux.
 # Pushing a tag vX.Y.Z (matching crates/app/Cargo.toml) also publishes them as a GitHub release.
 name: Build
 
@@ -16,6 +16,7 @@ env:
 jobs:
   windows:
     runs-on: windows-latest
+    timeout-minutes: 60
     env:
       GSTREAMER: C:\gstreamer
     defaults:
@@ -78,6 +79,7 @@ jobs:
           & $iscc /Q "/DVersion=$env:VBASH_VERSION" "/DSource=$PWD\build\vbash-windows-x64" "/DOutput=$PWD\build" packaging\windows\vbash.iss
           if ($LASTEXITCODE) { throw 'ISCC failed' }
       - name: Smoke-test without an installed GStreamer
+        timeout-minutes: 5
         shell: pwsh
         run: |
           # Off the PATH, as on a machine without GStreamer: the bundle has to carry everything.
@@ -126,26 +128,35 @@ jobs:
             build/vbash-*-windows-x64-setup.exe
           if-no-files-found: error
 
+  # The tests build GPUI with test-support, so in the packaging job they would compile the whole stack a second
+  # time; their own job runs in parallel instead.
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install dependencies
+        run: packaging/linux/install-build-deps.sh
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build/cargo"
+      - name: Test
+        run: make test
+
   linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Version
         run: packaging/version.sh >> "$GITHUB_ENV"
       - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config patchelf zip xvfb mesa-vulkan-drivers \
-            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
-            libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev libfontconfig-dev \
-            libfreetype-dev libasound2-dev libzstd-dev
+        run: packaging/linux/install-build-deps.sh
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> build/cargo"
-      - name: Test
-        run: make test
       - name: Build
         run: make
       - name: Build the AppImage
@@ -155,14 +166,17 @@ jobs:
           APPIMAGETOOL="$RUNNER_TEMP/appimagetool" packaging/linux/build-appimage.sh
           zip -qr "build/vbash-$VBASH_VERSION-examples.zip" examples
       - name: Smoke-test without an installed GStreamer
+        timeout-minutes: 5
         run: |
           # The system's GStreamer goes, so the AppImage has to carry everything.
           sudo apt-get remove -y libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 >/dev/null
           appimage=$(ls build/vbash-*-x86_64.AppImage)
-          export APPIMAGE_EXTRACT_AND_RUN=1
-          "$appimage" --check-media
-          xvfb-run -a -s '-screen 0 1600x1000x24' sh -c "\"$appimage\" & p=\$!; sleep 10;
-            if kill -0 \$p; then echo 'vbash is running after 10 s'; kill \$p; else wait \$p; echo \"vbash exited: \$?\"; exit 1; fi"
+          # Without FUSE the runtime extracts the AppImage and runs vbash as its child, then exits with it.
+          APPIMAGE_EXTRACT_AND_RUN=1 timeout 120 "$appimage" --check-media
+          # The window test runs the extracted AppRun itself, so the PID below is vbash and killing it ends it.
+          (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$appimage" --appimage-extract >/dev/null)
+          timeout -k 10 60 xvfb-run -a -s '-screen 0 1600x1000x24' sh -c "\"$RUNNER_TEMP/squashfs-root/AppRun\" & p=\$!; sleep 10;
+            if kill -0 \$p; then echo 'vbash is running after 10 s'; kill \$p; wait \$p; exit 0; else wait \$p; echo \"vbash exited: \$?\"; exit 1; fi"
       - uses: actions/upload-artifact@v4
         with:
           name: vbash-linux-x86_64
@@ -173,6 +187,7 @@ jobs:
 
   macos:
     runs-on: macos-15
+    timeout-minutes: 60
     env:
       GSTREAMER_FRAMEWORK: /Library/Frameworks/GStreamer.framework/Versions/1.0
     steps:
@@ -202,6 +217,7 @@ jobs:
       - name: Build the app and disk image
         run: packaging/macos/build-app.sh
       - name: Smoke-test without an installed GStreamer
+        timeout-minutes: 5
         run: |
           # The framework moves away, so the app has to carry everything.
           sudo mv /Library/Frameworks/GStreamer.framework "$RUNNER_TEMP/GStreamer.framework"
@@ -218,7 +234,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, macos]
+    needs: [test, windows, linux, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

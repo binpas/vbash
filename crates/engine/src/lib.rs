@@ -6,6 +6,7 @@
 mod blur;
 mod frame;
 pub mod glsl;
+pub mod gst_runtime;
 mod model;
 pub mod gpu;
 pub mod natives;

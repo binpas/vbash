@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- SPDX-License-Identifier: GPL-3.0-only -->
+  <!-- vbash's icon: three patch cables in the jack colours of colour video, over a dark panel. -->
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="#16171c"/>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="none" stroke="#2c2e36" stroke-width="4"/>
+  <g fill="none" stroke-width="16" stroke-linecap="round">
+    <path d="M40 160 C 72 72, 104 72, 128 128 S 184 184, 216 96" stroke="#ff4fd8"/>
+    <path d="M40 128 C 72 40, 104 40, 128 96 S 184 152, 216 64" stroke="#39d98a" opacity="0.9"/>
+    <path d="M40 192 C 72 104, 104 104, 128 160 S 184 216, 216 128" stroke="#1ec8ff" opacity="0.9"/>
+  </g>
+  <g fill="#16171c" stroke-width="6">
+    <circle cx="40" cy="128" r="13" stroke="#39d98a"/>
+    <circle cx="40" cy="160" r="13" stroke="#ff4fd8"/>
+    <circle cx="40" cy="192" r="13" stroke="#1ec8ff"/>
+  </g>
+</svg>

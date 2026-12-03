@@ -23,3 +23,6 @@ dirs = "6"
 
 [dev-dependencies]
 gpui-kit = { version = "=0.11.0", features = ["test-support"] }
+
+[build-dependencies]
+embed-resource = "3"

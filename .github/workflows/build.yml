@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Builds the Windows x64 app on every push. Tests run locally on Linux (`make test`).
+# Builds vbash on every push, each with GStreamer bundled and checked where no GStreamer is installed:
+# a Windows zip and installer, a Linux AppImage (after the test suite), and a macOS disk image.
+# Pushing a tag vX.Y.Z (matching crates/app/Cargo.toml) also publishes them as a GitHub release.
 name: Build
 
 on: [push, pull_request, workflow_dispatch]
@@ -10,17 +12,20 @@ permissions:
 env:
   CARGO_TARGET_DIR: build/cargo
   GSTREAMER_VERSION: "1.28.9"
-  GSTREAMER: C:\gstreamer
 
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      GSTREAMER: C:\gstreamer
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Version
+        run: packaging/version.sh >> "$GITHUB_ENV"
       - name: Cache GStreamer
         id: gstreamer
         uses: actions/cache@v4
@@ -48,19 +53,41 @@ jobs:
           set -euo pipefail
           rustc -vV | grep -E '^host: x86_64-pc-windows-msvc$'
           cargo build --locked --release -p vbash
-      - name: Package
+      - name: Bundle GStreamer and the Visual C++ runtime
         shell: pwsh
         run: |
           $bundle = 'build/vbash-windows-x64'
           New-Item -ItemType Directory -Force $bundle | Out-Null
-          Copy-Item build/cargo/release/vbash.exe $bundle
+          Copy-Item build/cargo/release/vbash.exe, LICENSE $bundle
           Copy-Item -Recurse examples $bundle
-          Compress-Archive -Path "$bundle/*" -DestinationPath build/vbash-windows-x64.zip -Force
-      - name: Smoke-test the app
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\14.*\x64\Microsoft.VC14*.CRT" | Select-Object -Last 1
+          if (!$crt) { throw "No Visual C++ redistributable under $vs" }
+          python packaging/gst_bundle.py windows "$bundle/vbash.exe" --gst $env:GSTREAMER --crt $crt.FullName
+          if ($LASTEXITCODE) { throw 'gst_bundle.py failed' }
+          Compress-Archive -Path "$bundle/*" -DestinationPath "build/vbash-$env:VBASH_VERSION-windows-x64.zip" -Force
+      - name: Build the installer
         shell: pwsh
         run: |
+          $iscc = "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            $setup = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+            Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $setup
+            Start-Process $setup -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS'
+          }
+          & $iscc /Q "/DVersion=$env:VBASH_VERSION" "/DSource=$PWD\build\vbash-windows-x64" "/DOutput=$PWD\build" packaging\windows\vbash.iss
+          if ($LASTEXITCODE) { throw 'ISCC failed' }
+      - name: Smoke-test without an installed GStreamer
+        shell: pwsh
+        run: |
+          # Off the PATH, as on a machine without GStreamer: the bundle has to carry everything.
+          $env:Path = ($env:Path -split ';' | Where-Object { $_ -notlike "$env:GSTREAMER*" }) -join ';'
           $env:APPDATA = Join-Path $env:RUNNER_TEMP 'vbash-config'
           $exe = Resolve-Path build/vbash-windows-x64/vbash.exe
+          $report = Join-Path $env:RUNNER_TEMP 'check-media.txt'
+          $check = Start-Process -FilePath $exe -ArgumentList '--check-media' -Wait -PassThru -RedirectStandardOutput $report
+          Get-Content $report
+          if ($check.ExitCode -ne 0) { throw "vbash --check-media failed: $($check.ExitCode)" }
           $log = Join-Path $env:RUNNER_TEMP 'vbash-stderr.txt'
           $clock = [Diagnostics.Stopwatch]::StartNew()
           $app = Start-Process -FilePath $exe -PassThru -RedirectStandardError $log
@@ -77,8 +104,132 @@ jobs:
             if (!$app.HasExited -and (!$app.CloseMainWindow() -or !$app.WaitForExit(5000))) { $app.Kill() }
             if (Test-Path $log) { Get-Content $log }
           }
+      - name: Install, check and uninstall
+        shell: pwsh
+        run: |
+          $env:Path = ($env:Path -split ';' | Where-Object { $_ -notlike "$env:GSTREAMER*" }) -join ';'
+          $setup = Resolve-Path "build/vbash-$env:VBASH_VERSION-windows-x64-setup.exe"
+          $run = Start-Process $setup -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/CURRENTUSER'
+          if ($run.ExitCode) { throw "The installer failed: $($run.ExitCode)" }
+          $dir = "$env:LOCALAPPDATA\Programs\vbash"
+          $report = Join-Path $env:RUNNER_TEMP 'installed-media.txt'
+          $check = Start-Process "$dir\vbash.exe" -ArgumentList '--check-media' -Wait -PassThru -RedirectStandardOutput $report
+          Get-Content $report | Select-Object -First 1
+          if ($check.ExitCode -ne 0) { throw "The installed vbash --check-media failed: $($check.ExitCode)" }
+          $uninstall = Start-Process "$dir\unins000.exe" -Wait -PassThru -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'
+          if ($uninstall.ExitCode) { throw "The uninstaller failed: $($uninstall.ExitCode)" }
       - uses: actions/upload-artifact@v4
         with:
           name: vbash-windows-x64
-          path: build/vbash-windows-x64.zip
+          path: |
+            build/vbash-*-windows-x64.zip
+            build/vbash-*-windows-x64-setup.exe
           if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Version
+        run: packaging/version.sh >> "$GITHUB_ENV"
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config patchelf zip xvfb mesa-vulkan-drivers \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libwayland-dev libfontconfig-dev \
+            libfreetype-dev libasound2-dev libzstd-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build/cargo"
+      - name: Test
+        run: make test
+      - name: Build
+        run: make
+      - name: Build the AppImage
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          APPIMAGETOOL="$RUNNER_TEMP/appimagetool" packaging/linux/build-appimage.sh
+          zip -qr "build/vbash-$VBASH_VERSION-examples.zip" examples
+      - name: Smoke-test without an installed GStreamer
+        run: |
+          # The system's GStreamer goes, so the AppImage has to carry everything.
+          sudo apt-get remove -y libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 >/dev/null
+          appimage=$(ls build/vbash-*-x86_64.AppImage)
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          "$appimage" --check-media
+          xvfb-run -a -s '-screen 0 1600x1000x24' sh -c "\"$appimage\" & p=\$!; sleep 10;
+            if kill -0 \$p; then echo 'vbash is running after 10 s'; kill \$p; else wait \$p; echo \"vbash exited: \$?\"; exit 1; fi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vbash-linux-x86_64
+          path: |
+            build/vbash-*-x86_64.AppImage
+            build/vbash-*-examples.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    env:
+      GSTREAMER_FRAMEWORK: /Library/Frameworks/GStreamer.framework/Versions/1.0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Version
+        run: packaging/version.sh >> "$GITHUB_ENV"
+      - name: Cache the GStreamer packages
+        uses: actions/cache@v4
+        with:
+          path: ~/gstreamer-pkg
+          key: gstreamer-macos-universal-${{ env.GSTREAMER_VERSION }}
+      - name: Install GStreamer
+        run: |
+          mkdir -p ~/gstreamer-pkg
+          for pkg in "gstreamer-1.0-$GSTREAMER_VERSION-universal.pkg" "gstreamer-1.0-devel-$GSTREAMER_VERSION-universal.pkg"; do
+            [ -f ~/gstreamer-pkg/"$pkg" ] || curl -fsSL -o ~/gstreamer-pkg/"$pkg" "https://gstreamer.freedesktop.org/data/pkg/osx/$GSTREAMER_VERSION/$pkg"
+            sudo installer -pkg ~/gstreamer-pkg/"$pkg" -target /
+          done
+          echo "$GSTREAMER_FRAMEWORK/bin" >> "$GITHUB_PATH"
+          echo "PKG_CONFIG_PATH=$GSTREAMER_FRAMEWORK/lib/pkgconfig" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build/cargo"
+      - name: Build
+        run: cargo build --locked --release -p vbash
+      - name: Build the app and disk image
+        run: packaging/macos/build-app.sh
+      - name: Smoke-test without an installed GStreamer
+        run: |
+          # The framework moves away, so the app has to carry everything.
+          sudo mv /Library/Frameworks/GStreamer.framework "$RUNNER_TEMP/GStreamer.framework"
+          build/vbash.app/Contents/MacOS/vbash --check-media
+          build/vbash.app/Contents/MacOS/vbash 2> "$RUNNER_TEMP/stderr.txt" &
+          pid=$!
+          sleep 10
+          if kill -0 "$pid"; then echo 'vbash is running after 10 s'; kill "$pid"; else cat "$RUNNER_TEMP/stderr.txt"; exit 1; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vbash-macos-arm64
+          path: build/vbash-*-macos-*.dmg
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "vbash ${GITHUB_REF_NAME#v}" --generate-notes

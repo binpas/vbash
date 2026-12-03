@@ -8303,6 +8303,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "dirs 6.0.0",
+ "embed-resource",
  "gpui-kit",
  "image",
  "midir",

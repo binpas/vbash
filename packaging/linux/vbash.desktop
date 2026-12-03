@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=vbash
+GenericName=Video Synthesizer
+Comment=Modular video synthesizer: patch generators, effects and sound into live visuals
+Exec=vbash %f
+Icon=vbash
+Terminal=false
+Categories=AudioVideo;Video;

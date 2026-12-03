@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Installs the vbash Windows toolchain in the VM, matching the GitHub workflow: Visual Studio Build Tools
-# (MSVC, Windows SDK with fxc.exe), Rust stable (MSVC), and GStreamer 1.28.9 MSVC with development files.
+# (MSVC, Windows SDK with fxc.exe), Rust stable (MSVC), GStreamer 1.28.9 MSVC with development files, and
+# Inno Setup 7 for the installer.
 # Safe to run again: finished parts are skipped.
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -45,4 +46,12 @@ if ($machinePath -notlike '*C:\gstreamer\bin*') {
     [Environment]::SetEnvironmentVariable('Path', "$machinePath;C:\gstreamer\bin", 'Machine')
 }
 [Environment]::SetEnvironmentVariable('PKG_CONFIG_PATH', 'C:\gstreamer\lib\pkgconfig', 'Machine')
+
+$iscc = "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
+if (-not (Test-Path $iscc)) {
+    "Installing Inno Setup"
+    $inno = Fetch 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' 'innosetup-7.1.1-x64.exe'
+    Start-Process $inno -Wait -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS'
+    if (-not (Test-Path $iscc)) { throw "Inno Setup did not install $iscc" }
+}
 "Provisioned"

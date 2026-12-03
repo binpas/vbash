@@ -264,6 +264,84 @@ fn recorded_sound_keeps_time_with_the_picture() {
     assert!(offsets.iter().all(|offset| offset.abs() < 0.015), "beep minus flash, in s: {offsets:?}");
 }
 
+/// Waits up to `seconds` for a bundle that `ready` accepts, and returns when it came.
+fn wait_until(engine: &Engine, seconds: u64, what: &str, mut ready: impl FnMut(&vbash_engine::FrameBundle) -> bool) -> Instant {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        assert!(Instant::now() < deadline, "{what} within {seconds} s");
+        let bundle = engine.frames().recv_blocking().unwrap();
+        if ready(&bundle) { return Instant::now(); }
+    }
+}
+
+/// The value of the control output `key` in a bundle.
+fn control(bundle: &vbash_engine::FrameBundle, key: (vbash_core::patch::ModuleId, u8)) -> f32 {
+    bundle.controls.iter().find(|(k, _)| *k == key).map_or(0.0, |(_, v)| *v)
+}
+
+/// The main output's pixels, half a second apart.
+fn two_pictures(engine: &Engine) -> (Vec<u8>, Vec<u8>) {
+    let picture = || {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut last = Vec::new();
+        while Instant::now() < deadline {
+            if let Some((_, image)) = engine.frames().recv_blocking().unwrap().outputs.first() { last = image.as_raw().clone(); }
+        }
+        last
+    };
+    (picture(), picture())
+}
+
+/// A square LFO into Play holds the movie while low and runs it while high; End fires as it loops.
+#[test]
+#[ignore = "needs build/test.mp4 and GStreamer plugins"]
+fn the_play_gate_holds_media_and_end_fires_on_each_loop() {
+    let fixture = build_dir().join("test.mp4");
+    assert!(fixture.exists(), "missing {}", fixture.display());
+    let registry = Registry::builtins();
+    let mut patch = media_patch(fixture.to_str().unwrap());
+    let media = patch.modules[0].id;
+    patch.apply(Edit::Add { kind: registry.get("lfo").unwrap(), position: None }).unwrap();
+    let lfo = patch.modules.last().unwrap().id;
+    // Slowest rate, square shape (slot 1), phase (slot 2) 0.75: the square sits low.
+    for (slot, value) in [(0, 0.01), (1, 3.0), (2, 0.75)] { patch.apply(Edit::SetParam { module: lfo, slot, value }).unwrap(); }
+    patch.apply(Edit::Connect { from: (lfo, 0), to: (media, 0) }).unwrap();
+    let engine = Engine::spawn(Format { width: 64, height: 36, fps: 30 }).unwrap();
+    engine.send(EngineMsg::FullReadback(true));
+    engine.send(EngineMsg::Load(Arc::new(patch)));
+    std::thread::sleep(Duration::from_millis(500));
+    let (a, b) = two_pictures(&engine);
+    assert!(!a.is_empty() && a == b, "the movie moved while Play was low");
+    engine.send(EngineMsg::SetParam { module: lfo, slot: 2, value: 0.25 });
+    let (a, b) = two_pictures(&engine);
+    assert_ne!(a, b, "the movie stood still while Play was high");
+    // The clip is 4 s long.
+    wait_until(&engine, 6, "End fired", |bundle| control(bundle, (media, 2)) == 1.0);
+}
+
+/// The Output's Rec into a Media's Restart starts the clip over when a recording starts, and is low again after.
+#[test]
+#[ignore = "needs build/test.mp4, GStreamer plugins and an H.264 encoder"]
+fn rec_restarts_the_media_patched_to_it() {
+    let fixture = build_dir().join("test.mp4");
+    assert!(fixture.exists(), "missing {}", fixture.display());
+    let mut patch = media_patch(fixture.to_str().unwrap());
+    let (media, output) = (patch.modules[0].id, patch.modules[1].id);
+    patch.apply(Edit::Connect { from: (output, 0), to: (media, 1) }).unwrap();
+    let engine = Engine::spawn(Format { width: 64, height: 36, fps: 30 }).unwrap();
+    engine.send(EngineMsg::Load(Arc::new(patch)));
+    // Two seconds into the 4 s clip; left alone, it would loop within about two more.
+    std::thread::sleep(Duration::from_secs(2));
+    let path = std::env::temp_dir().join(format!("vbash-rec-restart-{}.mp4", std::process::id()));
+    engine.send(EngineMsg::StartRecording(path.clone()));
+    let rec = wait_until(&engine, 3, "Rec went high", |bundle| control(bundle, (output, 0)) == 1.0);
+    let end = wait_until(&engine, 6, "End fired", |bundle| control(bundle, (media, 2)) == 1.0);
+    assert!(end - rec > Duration::from_millis(3300), "the clip looped {:?} after Rec: it did not restart", end - rec);
+    engine.send(EngineMsg::StopRecording);
+    wait_until(&engine, 6, "Rec went low", |bundle| control(bundle, (output, 0)) == 0.0);
+    let _ = std::fs::remove_file(path);
+}
+
 fn ramps_patch(registry: &Registry) -> Patch {
     let mut patch = Patch::default();
     patch.apply(Edit::Add { kind: registry.get("ramps").unwrap(), position: None }).unwrap();

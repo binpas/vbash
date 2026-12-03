@@ -331,8 +331,9 @@ impl PatchView {
             (!def.outputs.is_empty()).then(|| images.get((id, output))).flatten()
         };
         let show_preview = !def.outputs.is_empty() || def.native() == Some(Native::Output);
-        let metered = def.outputs.first().is_some_and(|first| matches!(first.kind, PortKind::Control | PortKind::Audio)
-            && def.outputs.iter().all(|p| p.kind == first.kind));
+        // The Output keeps its picture, though its only output (rec) is a control value.
+        let metered = def.native() != Some(Native::Output) && def.outputs.first().is_some_and(|first|
+            matches!(first.kind, PortKind::Control | PortKind::Audio) && def.outputs.iter().all(|p| p.kind == first.kind));
         let learn = |slot: usize| KnobLearn {
             pick: session.learning.then_some(Command::LearnTarget(id, slot as u16)),
             target: session.learn == Some((id, slot as u16)),

@@ -46,8 +46,10 @@ pub trait ControlModule: Send {
 }
 
 pub trait SourceModule: Send {
-    /// Uploads the newest frame and fits it into `out`.
-    fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], out: &OutputTex) -> Result<(), String>;
+    /// Uploads the newest frame and fits it into `out`. `inputs` are the control input jacks (`None` while
+    /// unpatched); `controls` has a slot per output, and the control outputs' values go there.
+    fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], inputs: &[Option<f32>],
+        out: &OutputTex, controls: &mut [f32]) -> Result<(), String>;
     /// Fills `out` with this frame's sound at [`audio::RATE`]; silence when there is none.
     fn sound(&mut self, out: &mut [[f32; 2]]) { out.fill([0.0; 2]); }
     /// Goes back to the beginning: media rewinds.
@@ -90,10 +92,12 @@ const FIT: [&str; 3] = ["stretch", "contain", "cover"];
 pub fn defs() -> Vec<ModuleDef> {
     let rate = ParamDef { scale: Scale::Log, cv: true, ..param("rate", "Rate", 0.01, 20.0, 1.0) };
     vec![
-        def(Native::Lfo, "lfo", "LFO", Category::Control, "A low-frequency oscillator: one control value per frame, 0 to 1.",
+        def(Native::Lfo, "lfo", "LFO", Category::Control,
+            "A low-frequency oscillator: one control value per frame, 0 to 1. Cycle fires a one-frame trigger as each \
+             cycle begins.",
             Vec::new(),
             vec![rate, choice("shape", "Shape", &["sine", "triangle", "saw", "square", "random"], 0.0), param("phase", "Phase", 0.0, 1.0, 0.0)],
-            vec![port("out", PortKind::Control)], Vec::new()),
+            vec![port("out", PortKind::Control), port("cycle", PortKind::Control)], Vec::new()),
         def(Native::Audio, "audio", "Audio", Category::Control,
             "Follows the sound on its audio jack, or the audio input chosen in the toolbar while that is unpatched: overall \
              level, low, mid and high bands, each auto-ranged to swing 0 to 1 \
@@ -138,9 +142,11 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![setting("device", "Camera", SettingKind::Camera, "")]),
         def(Native::Media, "media", "Media", Category::Source,
             "Plays a movie or an audio file in a loop, or shows a still image. Its sound comes out of the sound jack: \
-             patch it into an Output's audio jack to hear it.",
-            Vec::new(), vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0)],
-            vec![port("out", PortKind::Rgb), port("sound", PortKind::Audio)],
+             patch it into an Output's audio jack to hear it. While Play is patched, the file plays while it is high and \
+             pauses while it is low; a trigger into Restart starts it over. End fires a trigger each time it loops.",
+            vec![port("play", PortKind::Control), port("restart", PortKind::Control)],
+            vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0)],
+            vec![port("out", PortKind::Rgb), port("sound", PortKind::Audio), port("end", PortKind::Control)],
             vec![setting("path", "File", file("Open media", &[]), "")]),
         def(Native::AudioMixer, "audio_mixer", "Audio Mixer", Category::Audio,
             "Mixes four audio inputs. Each gain and the master go from silent at 0 to double at 2; \
@@ -152,12 +158,13 @@ pub fn defs() -> Vec<ModuleDef> {
         def(Native::Output, "output", "Output", Category::Output,
             "An image for a window or a display. The lowest-numbered Output is the main one: the preview and recordings show it, \
              and its audio jack is the patch's sound, which plays, is analysed and is recorded while the toolbar's audio input \
-             is Output. Brightness down to 0 blacks it out.",
+             is Output. Brightness down to 0 blacks it out. Rec is high while recording: patch it into a Media's Restart to \
+             start a clip with the recording.",
             vec![port("in", PortKind::Rgb), port("audio", PortKind::Audio)],
             vec![ParamDef { cv: true, ..param("brightness", "Brightness", 0.0, 1.0, 1.0) },
                 ParamDef { cv: true, ..param("hue", "Hue", -0.5, 0.5, 0.0) },
                 ParamDef { cv: true, ..param("saturation", "Saturation", 0.0, 2.0, 1.0) }],
-            Vec::new(), vec![setting("display", "Display", SettingKind::Display, "")]),
+            vec![port("rec", PortKind::Control)], vec![setting("display", "Display", SettingKind::Display, "")]),
         def(Native::Blur, "blur", "Blur", Category::Processor,
             "A soft blur, or a glow that blooms the bright parts back over the image.",
             vec![port("in", PortKind::Rgb)],

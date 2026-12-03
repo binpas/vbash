@@ -128,7 +128,8 @@ impl Camera {
 }
 
 impl SourceModule for Camera {
-    fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], out: &OutputTex) -> Result<(), String> {
+    fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], _: &[Option<f32>], out: &OutputTex,
+        _: &mut [f32]) -> Result<(), String> {
         let video = self.video.as_mut().map_err(|e| e.clone())?;
         video.poll_bus()?;
         video.pull(gpu);
@@ -147,12 +148,19 @@ enum Content {
     Failed(String),
 }
 
-/// Slots: speed, fit.
+/// Slots: speed, fit. Inputs: play (gate), restart (trigger). Outputs: out, sound, end (trigger).
 pub struct Media {
     content: Content,
     /// The file's sound, while it plays one; GStreamer's sink thread adds to it.
     sound: Option<Arc<Mutex<Sound>>>,
+    /// Whether the restart input was high last frame, so a trigger counts once.
+    restart_held: bool,
 }
+
+/// Media's control jacks: the inputs, and the output that fires on each loop.
+const PLAY: usize = 0;
+const RESTART: usize = 1;
+const END: usize = 2;
 
 const STILLS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// The most sound a file keeps queued, in frames: half a second.
@@ -221,15 +229,25 @@ fn sound_sink(sound: Arc<Mutex<Sound>>) -> Result<gst::Element, String> {
 
 impl Media {
     pub fn new(path: &str) -> Self {
-        if path.is_empty() { return Self { content: Content::Empty, sound: None }; }
-        Self::open(Path::new(path)).unwrap_or_else(|error| Self { content: Content::Failed(error), sound: None })
+        let content = if path.is_empty() { Ok((Content::Empty, None)) } else { Self::open(Path::new(path)) };
+        let (content, sound) = content.unwrap_or_else(|error| (Content::Failed(error), None));
+        Self { content, sound, restart_held: false }
     }
 
-    fn open(path: &Path) -> Result<Self, String> {
+    /// Whether the file is rewinding, or within a tenth of a second of its start: a restart there would only stutter.
+    fn at_start(&self) -> bool {
+        match &self.content {
+            Content::Playing { video, rewinding, .. } => *rewinding
+                || video.pipeline.query_position::<gst::ClockTime>().is_some_and(|p| p < gst::ClockTime::from_mseconds(100)),
+            _ => true,
+        }
+    }
+
+    fn open(path: &Path) -> Result<(Content, Option<Arc<Mutex<Sound>>>), String> {
         let extension = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
         if STILLS.contains(&extension.as_str()) {
             let image = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            return Ok(Self { content: Content::Pending(image.to_rgba8()), sound: None });
+            return Ok((Content::Pending(image.to_rgba8()), None));
         }
         let uri = gst::glib::filename_to_uri(path, None).map_err(|e| e.to_string())?;
         let sink = rgba_sink(true);
@@ -239,10 +257,8 @@ impl Media {
             .property("video-sink", &sink)
             .property("audio-sink", &sound_sink(sound.clone())?)
             .build().map_err(|e| e.to_string())?;
-        Ok(Self {
-            content: Content::Playing { video: Video::start(playbin, sink)?, rate: 1.0, paused: false, rewinding: false },
-            sound: Some(sound),
-        })
+        let content = Content::Playing { video: Video::start(playbin, sink)?, rate: 1.0, paused: false, rewinding: false };
+        Ok((content, Some(sound)))
     }
 }
 
@@ -252,8 +268,15 @@ fn seek(pipeline: &gst::Element, rate: f64, position: gst::ClockTime) -> bool {
 }
 
 impl SourceModule for Media {
-    fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], out: &OutputTex) -> Result<(), String> {
+    fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], inputs: &[Option<f32>],
+        out: &OutputTex, controls: &mut [f32]) -> Result<(), String> {
         let (speed, fit) = (f64::from(values[0]), Fit::from_choice(values[1]));
+        controls.fill(0.0);
+        // A patched Play holds the file while low; Restart starts it over on a rising edge.
+        let play = inputs.get(PLAY).copied().flatten().is_none_or(|gate| gate >= 0.5);
+        let restart = inputs.get(RESTART).copied().flatten().is_some_and(|trigger| trigger >= 0.5);
+        if restart && !self.restart_held && !self.at_start() { self.restart(); }
+        self.restart_held = restart;
         if let Content::Pending(image) = &self.content {
             let still = OutputTex::upload(&gpu.device, [image.width(), image.height()]);
             still.write_rgba(&gpu.queue, image.as_raw(), image.width() * 4);
@@ -276,9 +299,12 @@ impl SourceModule for Media {
                     video.show(gpu, encoder, fit, out);
                     return Ok(());
                 }
-                if video.poll_bus()?.ended { seek(&pipeline, *rate, gst::ClockTime::ZERO); }
+                if video.poll_bus()?.ended {
+                    seek(&pipeline, *rate, gst::ClockTime::ZERO);
+                    if let Some(end) = controls.get_mut(END) { *end = 1.0; }
+                }
                 let playing = pipeline.current_state() == gst::State::Playing;
-                if speed < 0.01 {
+                if speed < 0.01 || !play {
                     if !*paused { let _ = pipeline.set_state(gst::State::Paused); *paused = true; }
                 } else {
                     if *paused { let _ = pipeline.set_state(gst::State::Playing); *paused = false; }

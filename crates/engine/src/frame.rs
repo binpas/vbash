@@ -180,11 +180,13 @@ impl ShaderInst {
 enum Instance {
     Shader(ShaderInst),
     Control { module: Box<dyn ControlModule>, outputs: Vec<f32> },
-    Source { module: Box<dyn SourceModule>, out: OutputTex },
+    /// `controls` holds a value per output; the control outputs' are set each frame.
+    Source { module: Box<dyn SourceModule>, out: OutputTex, controls: Vec<f32> },
     Blur { out: OutputTex, scratch: BlurTextures },
     Text(TextInst),
     Model(ModelInst),
-    Output,
+    /// `recording` is the rec output: 1 while recording.
+    Output { recording: f32 },
     AudioMixer,
 }
 
@@ -210,7 +212,8 @@ impl Slot {
 
     fn control(&self, output: u8) -> Option<f32> {
         match &self.instance {
-            Instance::Control { outputs, .. } => outputs.get(usize::from(output)).copied(),
+            Instance::Control { outputs, .. } | Instance::Source { controls: outputs, .. } => outputs.get(usize::from(output)).copied(),
+            Instance::Output { recording } if output == 0 => Some(*recording),
             _ => None,
         }
     }
@@ -503,7 +506,7 @@ impl Renderer {
                     let (inst, result) = ShaderInst::new(&self.gpu, &m.def, size, &mut encoder);
                     (Instance::Shader(inst), result)
                 }
-                Some(Native::Output) => (Instance::Output, Ok(())),
+                Some(Native::Output) => (Instance::Output { recording: 0.0 }, Ok(())),
                 Some(native @ (Native::Lfo | Native::Audio | Native::Spectrum | Native::Midi | Native::Osc | Native::OscOut)) => {
                     let (module, result) = natives::control(native, &m.settings_with_defaults()).expect("a control native");
                     (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, result)
@@ -512,7 +515,7 @@ impl Renderer {
                     let module = natives::source(native, &m.settings_with_defaults()).expect("a source native");
                     let out = OutputTex::field(&self.gpu.device, size);
                     clear(&mut encoder, &out.view, 0.0);
-                    (Instance::Source { module, out }, Ok(()))
+                    (Instance::Source { module, out, controls: vec![0.0; m.def.outputs.len()] }, Ok(()))
                 }
                 Some(Native::AudioMixer) => (Instance::AudioMixer, Ok(())),
                 Some(Native::Blur) => {
@@ -633,6 +636,13 @@ impl Renderer {
         self.slots.get(&from.0).and_then(|s| s.control(from.1)).unwrap_or(0.0)
     }
 
+    /// A module's input jacks as control values: the value patched into each, `None` where none is.
+    fn control_inputs(&self, id: ModuleId, def: &ModuleDef) -> Vec<Option<f32>> {
+        (0..def.input_jack_count())
+            .map(|j| match self.feeds.get(&(id, j as u8)) { Some(Feed::Control(from)) => Some(self.control(*from)), _ => None })
+            .collect()
+    }
+
     /// A native module's param: its knob, plus its CV jack's control value times the amount.
     fn modulated(&self, id: ModuleId, def: &ModuleDef, values: &[f32], param: usize) -> f32 {
         let p = &def.params[param];
@@ -714,21 +724,23 @@ impl Renderer {
         }
         let audio_error = self.audio.as_ref().and_then(AudioSource::error).map(str::to_owned);
         let frame_time = FrameTime { dt, time, audio, midi: std::mem::take(&mut self.midi), osc: std::mem::take(&mut self.osc) };
+        let recording = if self.recorder.is_some() { 1.0 } else { 0.0 };
+        for slot in self.slots.values_mut() {
+            if let Instance::Output { recording: rec } = &mut slot.instance { *rec = recording; }
+        }
         for k in 0..self.order.len() {
             let id = self.order[k];
             let Some(module) = self.patch.module(id) else { continue };
             let def = module.def.clone();
             let values = module.values.clone();
             let Some(kind) = self.slots.get(&id).map(|s| match s.instance {
-                Instance::Shader(_) => 0, Instance::Control { .. } => 1, Instance::Source { .. } => 2, Instance::Output => 3,
+                Instance::Shader(_) => 0, Instance::Control { .. } => 1, Instance::Source { .. } => 2, Instance::Output { .. } => 3,
                 Instance::Blur { .. } => 4, Instance::Text(_) => 5, Instance::Model(_) => 6, Instance::AudioMixer => 7,
             }) else { continue };
             match kind {
                 0 => self.run_shader(id, &def, &values, time, size, &mut encoder),
                 1 => {
-                    let inputs: Vec<Option<f32>> = (0..def.input_jack_count())
-                        .map(|j| match self.feeds.get(&(id, j as u8)) { Some(Feed::Control(from)) => Some(self.control(*from)), _ => None })
-                        .collect();
+                    let inputs = self.control_inputs(id, &def);
                     let ear = def.inputs.iter().position(|p| p.kind == PortKind::Audio)
                         .and_then(|j| match self.feeds.get(&(id, j as u8)) { Some(Feed::Sound(from)) => Some(*from), _ => None });
                     let heard = ear.map(|from| self.sounds.get(&from).map_or(&[][..], Vec::as_slice));
@@ -743,9 +755,10 @@ impl Renderer {
                     }
                 }
                 2 => {
+                    let inputs = self.control_inputs(id, &def);
                     let slot = self.slots.get_mut(&id).expect("slot exists");
-                    if let Instance::Source { module, out } = &mut slot.instance {
-                        let result = module.prepare(&self.gpu, &mut encoder, &values, out);
+                    if let Instance::Source { module, out, controls } = &mut slot.instance {
+                        let result = module.prepare(&self.gpu, &mut encoder, &values, &inputs, out, controls);
                         if result.is_err() { clear(&mut encoder, &out.view, 0.0); }
                         // Always drawn, so a file's sound keeps pace even while its jack is unpatched.
                         if let Some(j) = def.outputs.iter().position(|p| p.kind == PortKind::Audio) {
@@ -987,9 +1000,10 @@ impl Renderer {
                 main_preview: images.main_preview,
                 previews: images.previews,
                 // Control values, and the loudness of each sound, for meters and lit jacks.
-                controls: self.slots.iter().flat_map(|(id, slot)| {
-                    let outputs: &[f32] = if let Instance::Control { outputs, .. } = &slot.instance { outputs } else { &[] };
-                    outputs.iter().enumerate().map(move |(k, &value)| ((*id, k as u8), value))
+                controls: self.patch.modules.iter().flat_map(|m| {
+                    let slot = self.slots.get(&m.id);
+                    m.def.outputs.iter().enumerate().filter(|(_, port)| port.kind == PortKind::Control)
+                        .filter_map(move |(k, _)| slot.and_then(|s| s.control(k as u8)).map(|value| ((m.id, k as u8), value)))
                 }).chain(self.sounds.iter().map(|(key, sound)| {
                     (*key, sound.iter().fold(0.0f32, |peak, [l, r]| peak.max(l.abs()).max(r.abs())).min(1.0))
                 })).collect(),

@@ -141,6 +141,19 @@ fn preview(image: Option<Arc<gpui_kit::RenderImage>>) -> Div {
         .children(image.map(|image| img(image).size_full().object_fit(ObjectFit::Contain)))
 }
 
+/// Live bars for a module whose outputs are all control values (Audio, Spectrum, LFO…), in the preview's place.
+fn meters(def: &ModuleDef, id: ModuleId, images: &PreviewImages, theme: &Theme) -> Div {
+    let bars = def.outputs.iter().enumerate().map(|(k, port)| {
+        let value = images.control((id, k as u8)).unwrap_or(0.0).clamp(0.0, 1.0);
+        div().flex_1().min_w_0().h_full().flex().flex_col().items_center().gap_0p5()
+            .child(div().w(px(10.)).flex_1().flex().flex_col().justify_end().rounded_sm().bg(theme.foreground.opacity(0.08))
+                .child(div().w_full().h(gpui_kit::relative(value)).rounded_sm().bg(rgb(CONTROL))))
+            .child(div().w_full().text_xs().text_center().truncate().text_color(theme.muted_foreground).child(port.name.clone()))
+    });
+    div().w(px(PREVIEW[0])).h(px(PREVIEW[1])).flex_none().mx_auto().flex().gap_0p5().p_1().rounded_sm().bg(rgb(0x000000))
+        .children(bars)
+}
+
 fn value_text(spec: SlotSpec<'_>, value: f32) -> String {
     if spec.integer { return format!("{value:.0}"); }
     if spec.max - spec.min >= 10.0 { format!("{value:.1}") } else { format!("{value:.2}") }
@@ -315,6 +328,7 @@ impl PatchView {
             (!def.outputs.is_empty()).then(|| images.get((id, output))).flatten()
         };
         let show_preview = !def.outputs.is_empty() || def.native() == Some(Native::Output);
+        let metered = !def.outputs.is_empty() && def.outputs.iter().all(|p| p.kind == PortKind::Control);
         let learn = |slot: usize| KnobLearn {
             pick: session.learning.then_some(Command::LearnTarget(id, slot as u16)),
             target: session.learn == Some((id, slot as u16)),
@@ -339,7 +353,10 @@ impl PatchView {
             }
         }).collect::<Vec<_>>();
         let inputs = def.input_jacks().enumerate().map(|(j, (name, kind))| {
-            let jack = self.jack((id, false, j as u8), name, kind, session.patch.source((id, j as u8)).is_some(), theme, cx);
+            // A control value into a jack lights it, like the output it comes from.
+            let source = session.patch.source((id, j as u8));
+            let glow = source.filter(|s| session.patch.output_kind(*s) == Some(PortKind::Control)).and_then(|s| images.control(s));
+            let jack = self.jack((id, false, j as u8), name, kind, source.is_some(), glow, theme, cx);
             let amount = j.checked_sub(def.inputs.len()).and_then(|k| def.cv_params().nth(k)).and_then(|(param, _)| def.amount_slot(param));
             match amount.and_then(|slot| knobs[slot].as_ref().map(|knob| (slot, knob))) {
                 Some((slot, knob)) => div().flex().flex_col().items_center()
@@ -351,7 +368,8 @@ impl PatchView {
             }
         }).collect::<Vec<_>>();
         let outputs = def.outputs.iter().enumerate()
-            .map(|(k, port)| self.jack((id, true, k as u8), &port.name, port.kind, false, theme, cx)).collect::<Vec<_>>();
+            .map(|(k, port)| self.jack((id, true, k as u8), &port.name, port.kind, false, images.control((id, k as u8)), theme, cx))
+            .collect::<Vec<_>>();
         let jacks = div().flex().flex_col().gap_1().pt_1()
             .when(!inputs.is_empty(), |jacks| jacks.child(div().flex().flex_wrap().gap_1().children(inputs)))
             .when(!outputs.is_empty(), |jacks| jacks.child(div().flex().flex_wrap().gap_1().children(outputs)));
@@ -360,7 +378,7 @@ impl PatchView {
             .or_else(|| session.module_errors.get(&id).cloned());
         let body = div().flex().flex_col().gap_1().px_1().pb_1()
             .child(div().flex().items_center().gap_1().py_1().child(title).children(programs).children(learn_cc).child(remove))
-            .when(show_preview, |body| body.child(preview(image)))
+            .when(show_preview, |body| body.child(if metered { meters(def, id, images, theme) } else { preview(image) }))
             .child(div().mx_auto().grid().grid_cols(columns(def) as u16).gap_x_1().gap_y_2().children(dials))
             .child(jacks)
             .children(self.settings(module, &controls.fields, open, devices, cx))
@@ -448,10 +466,18 @@ impl PatchView {
 
     /// A jack socket with its label. Outputs start cables; inputs take them
     /// and unplug on click.
-    fn jack<V: Owner>(&self, key: JackKey, name: &str, kind: PortKind, patched: bool, theme: &Theme, cx: &mut Context<V>) -> AnyElement {
+    /// `glow`, a control value, lights the socket in its colour.
+    #[allow(clippy::too_many_arguments)]
+    fn jack<V: Owner>(&self, key: JackKey, name: &str, kind: PortKind, patched: bool, glow: Option<f32>, theme: &Theme,
+        cx: &mut Context<V>) -> AnyElement
+    {
         let (id, output, index) = key;
         let jacks = self.jacks.clone();
-        let fill = if patched { theme.foreground.opacity(0.15) } else { gpui_kit::transparent_black() };
+        let fill = match glow {
+            Some(value) => kind_color(kind).opacity(value.clamp(0.0, 1.0)),
+            None if patched => theme.foreground.opacity(0.15),
+            None => gpui_kit::transparent_black(),
+        };
         let socket = div().size(px(JACK)).flex_none().rounded_full().border_2().border_color(kind_color(kind)).bg(fill)
             .child(canvas(move |bounds, _, _| { jacks.borrow_mut().insert(key, bounds.center()); }, |_, _, _, _| {}).size_full());
         let element_id = format!("jack-{}-{}-{index}", id.0, if output { "out" } else { "in" });

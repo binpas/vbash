@@ -904,6 +904,10 @@ impl Renderer {
                 outputs: images.outputs,
                 main_preview: images.main_preview,
                 previews: images.previews,
+                controls: self.slots.iter().flat_map(|(id, slot)| {
+                    let outputs: &[f32] = if let Instance::Control { outputs, .. } = &slot.instance { outputs } else { &[] };
+                    outputs.iter().enumerate().map(move |(k, &value)| ((*id, k as u8), value))
+                }).collect(),
                 stats: Stats { fps: self.frame_times.len() as f32, frame_ms: self.frame_ms, frame: images.frame },
                 events,
             };

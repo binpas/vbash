@@ -72,6 +72,8 @@ pub struct FrameBundle {
     pub main_preview: Option<image::RgbaImage>,
     /// BGRA bytes, 160×90 each.
     pub previews: Vec<(PortKey, image::RgbaImage)>,
+    /// Every control output's value this frame, for the panels' meters and jack lights.
+    pub controls: Vec<(PortKey, f32)>,
     pub stats: Stats,
     pub events: Vec<EngineEvent>,
 }
@@ -146,14 +148,14 @@ impl Engine {
             // A cold plugin registry takes seconds to scan (much longer on Windows), so it happens here,
             // not before the window opens. Media modules and recording need it; the rest runs without.
             if let Err(error) = gstreamer::init() {
-                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(),
+                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(), controls: Vec::new(),
                     stats: Stats::default(), events: vec![EngineEvent::Fatal(format!("GStreamer: {error}"))] });
             }
             let run = std::panic::AssertUnwindSafe(move || frame::Renderer::new(gpu::Gpu::new(device, queue), format).run(rx, frames_tx));
             if let Err(panic) = std::panic::catch_unwind(run) {
                 let reason = panic.downcast_ref::<&str>().map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(),
+                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(), controls: Vec::new(),
                     stats: Stats::default(), events: vec![EngineEvent::Fatal(format!("The engine stopped: {reason}"))] });
             }
         }).map_err(|e| e.to_string())?;

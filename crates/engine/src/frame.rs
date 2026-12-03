@@ -21,7 +21,7 @@ use crate::{
     gpu::{begin_pass, clear, f16_bits, next_serial, render_pipeline, sampler_entry, texture_entry, Fit, Gpu, OutputTex, Target, FIELD},
     natives::{
         self,
-        audio::{AudioInput, AudioSource, Beat, Follower, OutputSound, Speaker, OUTPUT, RATE, SPECTRUM, SYSTEM_OUTPUT, WAVE},
+        audio::{AudioInput, AudioSource, Beat, Follower, OutputSound, SpectrumLevels, Speaker, OUTPUT, RATE, SPECTRUM, SYSTEM_OUTPUT, WAVE},
         midi::MidiEvent, osc::OscMessage, AudioLevels, ControlModule, FrameTime, SourceModule,
     },
     readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
@@ -239,7 +239,7 @@ enum Feed {
 struct AudioFeed {
     follower: Follower<4>,
     beat: Beat,
-    spectrum_peak: f32,
+    spectrum_levels: SpectrumLevels,
     wave: Vec<[f32; 2]>,
     spectrum: Vec<f32>,
     texels: Vec<u16>,
@@ -248,7 +248,7 @@ struct AudioFeed {
 
 impl Default for AudioFeed {
     fn default() -> Self {
-        Self { follower: Follower::default(), beat: Beat::default(), spectrum_peak: 0.0, wave: vec![[0.0; 2]; WAVE],
+        Self { follower: Follower::default(), beat: Beat::default(), spectrum_levels: SpectrumLevels::default(), wave: vec![[0.0; 2]; WAVE],
             spectrum: vec![0.0; SPECTRUM], texels: vec![0; WAVE * 2 * 4], uniforms: [[0.0; 4]; 2] }
     }
 }
@@ -268,16 +268,15 @@ impl AudioFeed {
         self.beat.step(self.follower.raw(1), 0.5, time);
         let beat = if self.beat.on(time) { 1.0 } else { 0.0 };
         self.uniforms = [smooth, [beat, self.beat.count() as f32, self.beat.since(time), 0.0]];
-        // The spectrum row auto-levels like the Audio module's outputs.
-        let loudest = self.spectrum.iter().copied().fold(0.0, f32::max);
-        self.spectrum_peak = loudest.max(self.spectrum_peak * (-dt / 4.0).exp()).max(0.003);
+        // The spectrum row auto-ranges in dB like the Audio module's outputs.
+        self.spectrum_levels.step(&mut self.spectrum, dt);
         let one = f16_bits(1.0);
         let (wave_row, spectrum_row) = self.texels.split_at_mut(WAVE * 4);
         for (texel, [left, right]) in wave_row.chunks_exact_mut(4).zip(&self.wave) {
             texel.copy_from_slice(&[f16_bits(*left), f16_bits(*right), 0, one]);
         }
         for (texel, value) in spectrum_row.chunks_exact_mut(4).zip(&self.spectrum) {
-            texel.copy_from_slice(&[f16_bits((value / self.spectrum_peak).min(1.0)), 0, 0, one]);
+            texel.copy_from_slice(&[f16_bits(*value), 0, 0, one]);
         }
         gpu.audio.write_rgba(&gpu.queue, bytemuck::cast_slice(&self.texels), (WAVE * 8) as u32);
     }

@@ -400,20 +400,42 @@ const BEAT_LENGTH: f64 = 0.1;
 /// Frames a beat's rise may take: the 43 ms analysis window spreads a kick over about three.
 const RISE_FRAMES: usize = 3;
 
-/// Auto-ranging envelope followers. Each channel is measured in dB against a range whose top
-/// follows the loudest recent sound and whose bottom follows the quietest, so it swings 0..1
-/// with the music at any playback volume, like a visualizer.
+/// A dB range whose top follows the loudest recent level and whose bottom follows the quietest: each
+/// jumps out at once and creeps back in at [`ADAPT_DB_PER_S`]. When they are close, the range widens
+/// to [`MIN_RANGE_DB`] around their middle, so steady sound sits near the middle and moves both ways.
+#[derive(Clone, Copy)]
+struct Range {
+    ceiling: f32,
+    floor: f32,
+}
+
+impl Default for Range {
+    fn default() -> Self { Self { ceiling: f32::NEG_INFINITY, floor: f32::NEG_INFINITY } }
+}
+
+impl Range {
+    /// Takes this frame's loud and quiet levels in dB; returns the range as (bottom, top).
+    fn track(&mut self, loud_db: f32, quiet_db: f32, adapt: f32) -> (f32, f32) {
+        let ceiling = if self.ceiling.is_finite() { loud_db.max(self.ceiling - adapt) } else { loud_db };
+        let floor = if self.floor.is_finite() { quiet_db.min(self.floor + adapt) } else { quiet_db };
+        (self.ceiling, self.floor) = (ceiling, floor);
+        let middle = (ceiling + floor) / 2.0;
+        (floor.min(middle - MIN_RANGE_DB / 2.0), ceiling.max(middle + MIN_RANGE_DB / 2.0))
+    }
+}
+
+/// Auto-ranging envelope followers. Each channel is measured in dB against its own [`Range`], so it
+/// swings 0..1 with the music at any playback volume, like a visualizer.
 #[derive(Clone, Copy)]
 pub struct Follower<const N: usize> {
-    ceiling: [f32; N],
-    floor: [f32; N],
+    ranges: [Range; N],
     /// This frame's position in the range, before smoothing.
     raw: [f32; N],
     smooth: [f32; N],
 }
 
 impl<const N: usize> Default for Follower<N> {
-    fn default() -> Self { Self { ceiling: [f32::NEG_INFINITY; N], floor: [f32::NEG_INFINITY; N], raw: [0.0; N], smooth: [0.0; N] } }
+    fn default() -> Self { Self { ranges: [Range::default(); N], raw: [0.0; N], smooth: [0.0; N] } }
 }
 
 impl<const N: usize> Follower<N> {
@@ -426,13 +448,7 @@ impl<const N: usize> Follower<N> {
             let x = if db < GATE_DB {
                 0.0
             } else {
-                // The range spans the loudest and quietest recent sound; when they are close, it widens
-                // around their middle, so steady sound sits near 0.5 and moves both ways.
-                let ceiling = if self.ceiling[k].is_finite() { db.max(self.ceiling[k] - adapt) } else { db };
-                let floor = if self.floor[k].is_finite() { db.min(self.floor[k] + adapt) } else { db };
-                (self.ceiling[k], self.floor[k]) = (ceiling, floor);
-                let middle = (ceiling + floor) / 2.0;
-                let (top, bottom) = (ceiling.max(middle + MIN_RANGE_DB / 2.0), floor.min(middle - MIN_RANGE_DB / 2.0));
+                let (bottom, top) = self.ranges[k].track(db, db, adapt);
                 ((db + gains_db[k] - bottom) / (top - bottom)).clamp(0.0, 1.0)
             };
             self.raw[k] = x;
@@ -443,6 +459,32 @@ impl<const N: usize> Follower<N> {
 
     /// A channel's position in its range this frame, before smoothing.
     pub fn raw(&self, channel: usize) -> f32 { self.raw[channel] }
+}
+
+/// Auto-ranges the shaders' spectrum with one [`Range`] for every bin, so its shape survives: the top
+/// follows the loudest bin, and the bottom lies as far below the average bin as the loudest is above
+/// it, so the average sits mid-range and the peaks reach 1 at any playback volume.
+#[derive(Default)]
+pub struct SpectrumLevels {
+    range: Range,
+}
+
+impl SpectrumLevels {
+    /// Maps one frame's bin amplitudes to 0..1 in place.
+    pub fn step(&mut self, spectrum: &mut [f32], dt: f32) {
+        for value in spectrum.iter_mut() { *value = 20.0 * value.max(1e-9).log10(); }
+        let loudest = spectrum.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let (sum, count) = spectrum.iter().filter(|db| **db >= GATE_DB).fold((0.0, 0u32), |(s, n), db| (s + db, n + 1));
+        if count == 0 {
+            spectrum.fill(0.0);
+            return;
+        }
+        let average = sum / count as f32;
+        let (bottom, top) = self.range.track(loudest, 2.0 * average - loudest, ADAPT_DB_PER_S * dt);
+        for value in spectrum.iter_mut() {
+            *value = if *value < GATE_DB { 0.0 } else { ((*value - bottom) / (top - bottom)).clamp(0.0, 1.0) };
+        }
+    }
 }
 
 /// Beats: the auto-ranged low band jumping up within a few frames.
@@ -670,6 +712,26 @@ mod tests {
 
     /// The loudest of the nine bands.
     fn loudest(levels: &AudioLevels) -> usize { (0..BANDS).max_by(|&a, &b| levels.bands[a].total_cmp(&levels.bands[b])).unwrap() }
+
+    #[test]
+    fn the_shader_spectrum_keeps_its_shape_at_any_volume() {
+        // Bins evenly spread from −50 to −10 dB: the loudest reads 1, the average 0.5, the quietest 0.
+        let ramp = |gain_db: f32| (0..101).map(|k| 10f32.powf((-50.0 + k as f32 * 0.4 + gain_db) / 20.0)).collect::<Vec<_>>();
+        let mut levels = SpectrumLevels::default();
+        let mut row = ramp(0.0);
+        levels.step(&mut row, 1.0 / FPS);
+        let (low, middle, high) = (row[0], row[50], row[100]);
+        assert!(low < 0.01 && (middle - 0.5).abs() < 0.01 && high > 0.99, "{low} {middle} {high}");
+        // 20 dB quieter (still above the −70 dB gate) it dims at first, then fills the range again within seconds.
+        let mut row = ramp(-20.0);
+        levels.step(&mut row, 1.0 / FPS);
+        assert!(row[100] < 0.75, "{}", row[100]);
+        for _ in 0..(6.0 * FPS) as usize {
+            row = ramp(-20.0);
+            levels.step(&mut row, 1.0 / FPS);
+        }
+        assert!(row[0] < 0.01 && (row[50] - 0.5).abs() < 0.01 && row[100] > 0.99, "{} {} {}", row[0], row[50], row[100]);
+    }
 
     #[test]
     fn the_output_input_hears_what_the_engine_sends() {

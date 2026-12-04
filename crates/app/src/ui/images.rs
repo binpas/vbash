@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::{RenderImage, Window};
 use vbash_core::patch::ModuleId;
-use vbash_engine::PortKey;
+use vbash_engine::{MediaState, PortKey};
 
 /// GPUI takes BGRA bytes, which the engine reads back.
 pub(super) fn convert(image: image::RgbaImage) -> Arc<RenderImage> {
@@ -22,15 +22,17 @@ pub(super) struct PreviewImages {
     retired: Vec<Arc<RenderImage>>,
     /// Each control output's latest value.
     controls: HashMap<PortKey, f32>,
+    media: Vec<(ModuleId, MediaState)>,
 }
 
 impl PreviewImages {
     /// Takes a bundle's previews and control values, and retires images of modules that are gone.
     pub fn update(&mut self, previews: Vec<(PortKey, image::RgbaImage)>, main_preview: Option<image::RgbaImage>,
-        controls: Vec<(PortKey, f32)>, live: impl Fn(ModuleId) -> bool)
+        controls: Vec<(PortKey, f32)>, media: Vec<(ModuleId, MediaState)>, live: impl Fn(ModuleId) -> bool)
     {
         self.controls.clear();
         self.controls.extend(controls);
+        self.media = media;
         for (key, image) in previews {
             if let Some(old) = self.ports.insert(key, convert(image)) { self.retired.push(old); }
         }
@@ -45,6 +47,10 @@ impl PreviewImages {
 
     /// A control output's latest value.
     pub fn control(&self, key: PortKey) -> Option<f32> { self.controls.get(&key).copied() }
+
+    pub fn media(&self, id: ModuleId) -> Option<MediaState> {
+        self.media.iter().find_map(|&(module, state)| (module == id).then_some(state))
+    }
 
     pub fn main_preview(&self) -> Option<Arc<RenderImage>> { self.main_preview.clone() }
 

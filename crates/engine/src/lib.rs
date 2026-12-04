@@ -42,9 +42,30 @@ impl Default for Format {
     fn default() -> Self { Self { width: 1920, height: 1080, fps: 60 } }
 }
 
+/// A live command for a Media module; it does not change the saved patch.
+#[derive(Clone, Copy, Debug)]
+pub enum MediaAction {
+    SetPlaying(bool),
+    /// File position in seconds.
+    Seek(f64),
+}
+
+/// The current transport of a timed Media source. Times are in seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct MediaState {
+    pub position: f64,
+    pub duration: Option<f64>,
+    /// The manual play state; the Play gate and Speed can still hold playback.
+    pub playing: bool,
+    pub loop_start: f64,
+    /// None means the end of the file.
+    pub loop_end: Option<f64>,
+}
+
 pub enum EngineMsg {
     Load(Arc<Patch>),
     SetParam { module: ModuleId, slot: u16, value: f32 },
+    Media { module: ModuleId, action: MediaAction },
     SetFormat(Format),
     /// Read every Output module's full-resolution image back every frame.
     FullReadback(bool),
@@ -75,6 +96,8 @@ pub struct FrameBundle {
     pub previews: Vec<(PortKey, image::RgbaImage)>,
     /// Every control output's value this frame, for the panels' meters and jack lights.
     pub controls: Vec<(PortKey, f32)>,
+    /// Current playheads and loop bounds for timed Media sources.
+    pub media: Vec<(ModuleId, MediaState)>,
     pub stats: Stats,
     pub events: Vec<EngineEvent>,
 }
@@ -151,14 +174,16 @@ impl Engine {
             // A cold plugin registry takes seconds to scan (much longer on Windows), so it happens here,
             // not before the window opens. Media modules and recording need it; the rest runs without.
             if let Err(error) = gstreamer::init() {
-                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(), controls: Vec::new(),
+                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(),
+                    controls: Vec::new(), media: Vec::new(),
                     stats: Stats::default(), events: vec![EngineEvent::Fatal(format!("GStreamer: {error}"))] });
             }
             let run = std::panic::AssertUnwindSafe(move || frame::Renderer::new(gpu::Gpu::new(device, queue), format).run(rx, frames_tx));
             if let Err(panic) = std::panic::catch_unwind(run) {
                 let reason = panic.downcast_ref::<&str>().map(|s| s.to_string())
                     .or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
-                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(), controls: Vec::new(),
+                let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(),
+                    controls: Vec::new(), media: Vec::new(),
                     stats: Stats::default(), events: vec![EngineEvent::Fatal(format!("The engine stopped: {reason}"))] });
             }
         }).map_err(|e| e.to_string())?;

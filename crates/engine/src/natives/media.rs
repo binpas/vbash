@@ -12,6 +12,7 @@ use gstreamer_video as gst_video;
 
 use super::{audio::RATE, SourceModule};
 use crate::gpu::{clear, Fit, Gpu, OutputTex};
+use crate::{MediaAction, MediaState};
 
 /// The display names of the video capture devices.
 pub fn list_cameras() -> Vec<String> {
@@ -45,8 +46,8 @@ struct Video {
 }
 
 impl Video {
-    fn start(pipeline: gst::Element, sink: gst_app::AppSink) -> Result<Self, String> {
-        pipeline.set_state(gst::State::Playing).map_err(|e| format!("Cannot start video: {e}"))?;
+    fn start(pipeline: gst::Element, sink: gst_app::AppSink, state: gst::State) -> Result<Self, String> {
+        pipeline.set_state(state).map_err(|e| format!("Cannot start video: {e}"))?;
         Ok(Self { pipeline, sink, frame: None })
     }
 
@@ -55,6 +56,10 @@ impl Video {
         let mut newest = None;
         while let Some(sample) = self.sink.try_pull_sample(gst::ClockTime::ZERO) { newest = Some(sample); }
         if let Some(sample) = newest { self.upload(gpu, &sample); }
+    }
+
+    fn pull_preroll(&mut self, gpu: &Gpu) {
+        if let Some(sample) = self.sink.try_pull_preroll(gst::ClockTime::ZERO) { self.upload(gpu, &sample); }
     }
 
     fn upload(&mut self, gpu: &Gpu, sample: &gst::Sample) {
@@ -76,7 +81,8 @@ impl Video {
         while let Some(message) = bus.pop() {
             match message.view() {
                 gst::MessageView::Eos(_) => news.ended = true,
-                gst::MessageView::AsyncDone(_) => news.prerolled = true,
+                gst::MessageView::AsyncDone(_) if message.src() == Some(self.pipeline.upcast_ref()) => news.prerolled = true,
+                gst::MessageView::DurationChanged(_) => news.duration_changed = true,
                 gst::MessageView::Error(error) => return Err(error.error().to_string()),
                 _ => (),
             }
@@ -98,6 +104,7 @@ struct BusNews {
     ended: bool,
     /// Every sink has data again after a seek, video or not.
     prerolled: bool,
+    duration_changed: bool,
 }
 
 impl Drop for Video {
@@ -123,7 +130,7 @@ impl Camera {
         let pipeline = gst::Pipeline::new();
         pipeline.add_many([&source, &convert, sink.upcast_ref()]).map_err(|e| e.to_string())?;
         gst::Element::link_many([&source, &convert, sink.upcast_ref()]).map_err(|e| e.to_string())?;
-        Video::start(pipeline.upcast(), sink)
+        Video::start(pipeline.upcast(), sink, gst::State::Playing)
     }
 }
 
@@ -143,18 +150,181 @@ enum Content {
     Still(OutputTex),
     /// A decoded still waiting for the GPU.
     Pending(image::RgbaImage),
-    /// A movie or audio file; `rewinding` from a restart until the first frame after the seek shows.
-    Playing { video: Video, rate: f64, paused: bool, rewinding: bool },
+    Stream(Playback),
     Failed(String),
 }
 
 /// Slots: speed, fit. Inputs: play (gate), restart (trigger). Outputs: out, sound, end (trigger).
 pub struct Media {
     content: Content,
-    /// The file's sound, while it plays one; GStreamer's sink thread adds to it.
-    sound: Option<Arc<Mutex<Sound>>>,
     /// Whether the restart input was high last frame, so a trigger counts once.
     restart_held: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LoopRange {
+    start: gst::ClockTime,
+    end: Option<gst::ClockTime>,
+}
+
+impl LoopRange {
+    fn within(self, duration: Option<gst::ClockTime>) -> Self {
+        let end = self.end.map(|end| duration.map_or(end, |duration| end.min(duration)));
+        // Invalid or vanishingly short selections could seek straight back into EOS forever.
+        if end.or(duration).is_some_and(|end| end.saturating_sub(self.start) < gst::ClockTime::from_mseconds(20)) {
+            return Self::default();
+        }
+        Self { start: self.start, end }
+    }
+
+    fn contains(self, position: gst::ClockTime, duration: Option<gst::ClockTime>) -> bool {
+        position >= self.start && self.end.or(duration).is_none_or(|end| position < end)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Seek(gst::ClockTime),
+    Restart,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeekFor { Move, Restart, Wrap }
+
+enum Preroll {
+    Open,
+    Seek { position: gst::ClockTime, why: SeekFor },
+}
+
+struct Playback {
+    video: Video,
+    sound: Arc<Mutex<Sound>>,
+    manual_play: bool,
+    running: bool,
+    waiting: Option<Preroll>,
+    request: Option<Request>,
+    duration: Option<gst::ClockTime>,
+    position: gst::ClockTime,
+    markers: LoopRange,
+    /// The stop last set on the pipeline; a paused seek clears it to allow browsing the full file.
+    stop: Option<gst::ClockTime>,
+    /// Requested playback configuration, including a seek that the file may have refused.
+    configured_loop: LoopRange,
+    rate: f64,
+    ended: bool,
+    wrap_failed: bool,
+}
+
+fn timestamp(seconds: f64) -> Option<gst::ClockTime> {
+    if !seconds.is_finite() { return None; }
+    gst::ClockTime::try_from_seconds_f64(seconds.max(0.0)).ok()
+}
+
+impl Playback {
+    fn range(&self) -> LoopRange { self.markers.within(self.duration) }
+
+    fn state(&self) -> MediaState {
+        let range = self.range();
+        MediaState {
+            position: self.position.seconds_f64(),
+            duration: self.duration.map(gst::ClockTime::seconds_f64),
+            playing: self.manual_play,
+            loop_start: range.start.seconds_f64(),
+            loop_end: range.end.map(gst::ClockTime::seconds_f64),
+        }
+    }
+
+    fn set_running(&mut self, running: bool) {
+        if self.running == running { return; }
+        let state = if running { gst::State::Playing } else { gst::State::Paused };
+        if self.video.pipeline.set_state(state).is_ok() { self.running = running; }
+    }
+
+    fn begin_seek(&mut self, position: gst::ClockTime, stop: Option<gst::ClockTime>, why: SeekFor) -> bool {
+        self.set_running(false);
+        // When leaving a bounded segment, explicitly clear its stop; SeekType::None would retain it.
+        let stop_type = if stop.is_some() || self.stop.is_some() { gst::SeekType::Set } else { gst::SeekType::None };
+        if self.video.pipeline.seek(self.rate, gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            gst::SeekType::Set, position, stop_type, stop).is_err() {
+            return false;
+        }
+        self.stop = stop;
+        self.waiting = Some(Preroll::Seek { position, why });
+        self.ended = false;
+        self.wrap_failed = false;
+        true
+    }
+
+    fn restarting(&self) -> bool {
+        matches!(self.request, Some(Request::Restart))
+            || matches!(self.waiting, Some(Preroll::Seek { why: SeekFor::Restart, .. }))
+    }
+
+    /// A patched Restart can rise just after a Record from start. Don't seek twice at the same point.
+    fn at_start(&self) -> bool {
+        let start = self.range().start;
+        self.restarting() || (self.position >= start && self.position - start < gst::ClockTime::from_mseconds(100))
+    }
+
+    /// Advances the transport, returning true only once a loop has reached its end and wrapped.
+    fn prepare(&mut self, gpu: &Gpu, speed: f64, gate: bool) -> Result<bool, String> {
+        let news = self.video.poll_bus()?;
+        if news.prerolled || news.duration_changed {
+            self.duration = self.video.pipeline.query_duration::<gst::ClockTime>().filter(|d| *d > gst::ClockTime::ZERO);
+        }
+        if self.waiting.is_some() && !news.prerolled { return Ok(false); }
+        let mut wrapped = false;
+        let prerolled = self.waiting.take();
+        if let Some(preroll) = &prerolled {
+            // AsyncDone comes from all sinks; an audio-only file will never have video preroll.
+            self.video.pull_preroll(gpu);
+            if let Preroll::Seek { position, why } = *preroll {
+                self.position = position;
+                wrapped = why == SeekFor::Wrap;
+            }
+        } else if self.running && news.ended {
+            self.position = self.stop.or(self.duration).unwrap_or(self.position);
+        }
+        self.ended |= news.ended;
+
+        let run = self.manual_play && gate && speed >= 0.01;
+        let range = self.range();
+        let rate_changed = run && (self.rate - speed).abs() > 0.01;
+        if rate_changed { self.rate = speed; }
+        let stop = if run { range.end } else { None };
+        let loop_changed = self.configured_loop != range;
+        // If only In changed and the head is still inside, keep the current segment and sound queue.
+        let outside = !range.contains(self.position, self.duration);
+        let reposition = (!self.running || loop_changed) && outside;
+        let reconfigure = rate_changed || reposition || (self.stop != stop && (!self.running || loop_changed));
+        if run { self.configured_loop = range; }
+
+        let seek = match self.request.take() {
+            Some(Request::Restart) => Some((range.start, SeekFor::Restart)),
+            Some(Request::Seek(position)) => {
+                let position = self.duration.map_or(position, |d| position.min(d - gst::ClockTime::from_nseconds(1)));
+                let position = if run && !range.contains(position, self.duration) { range.start } else { position };
+                Some((position, SeekFor::Move))
+            }
+            // A bounded non-segment seek posts EOS at Out, after the sinks finish playing to it.
+            None if run && self.ended && self.stop == stop && !self.wrap_failed => Some((range.start, SeekFor::Wrap)),
+            None if run && reconfigure && !self.wrap_failed => {
+                let position = if self.running {
+                    self.video.pipeline.query_position::<gst::ClockTime>().unwrap_or(self.position)
+                } else { self.position };
+                Some((if range.contains(position, self.duration) { position } else { range.start }, SeekFor::Move))
+            }
+            _ => None,
+        };
+        if let Some((position, why)) = seek {
+            if self.begin_seek(position, stop, why) { return Ok(wrapped); }
+            if self.ended { self.wrap_failed = true; }
+        }
+        // Don't replace a freshly prerolled frame, or the last shown frame on a pause, with a queued sample.
+        if run && self.running && prerolled.is_none() { self.video.pull(gpu); }
+        self.set_running(run && !self.ended);
+        Ok(wrapped)
+    }
 }
 
 /// Media's control jacks: the inputs, and the output that fires on each loop.
@@ -214,46 +384,46 @@ fn sound_sink(sound: Arc<Mutex<Sound>>) -> Result<gst::Element, String> {
     sink.set_caps(Some(&gst::Caps::builder("audio/x-raw").field("format", "F32LE").field("layout", "interleaved")
         .field("channels", 2i32).field("rate", RATE as i32).build()));
     sink.set_sync(true);
-    sink.set_callbacks(gst_app::AppSinkCallbacks::builder().new_sample(move |sink| {
-        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-        let Some(buffer) = sample.buffer() else { return Ok(gst::FlowSuccess::Ok) };
-        let Ok(map) = buffer.map_readable() else { return Ok(gst::FlowSuccess::Ok) };
-        let value = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let frames = map.chunks_exact(8).map(|f| [value(&f[..4]), value(&f[4..])]);
-        let start = sample.segment().and_then(|s| s.downcast_ref::<gst::ClockTime>())
-            .zip(buffer.pts()).and_then(|(segment, pts)| segment.to_stream_time(pts));
-        if let Ok(mut sound) = sound.lock() {
-            sound.frames.extend(frames);
+    // Take the packet before the sink waits on the playback clock. Otherwise the render thread can ask for
+    // the tail of its audio block just as the waiting sink is due to deliver it. Keep the sink clocked so
+    // decoding still runs in real time and loop EOS is not advanced. We don't use its own sample queue.
+    sink.set_max_buffers(1);
+    sink.set_drop(true);
+    sink.set_wait_on_eos(false);
+    let pad = sink.static_pad("sink").ok_or("no sound sink pad")?;
+    pad.add_probe(gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM, move |pad, info| {
+        if info.event().is_some_and(|event| event.type_() == gst::EventType::Segment) {
+            // The ordered segment event cuts off the old queue before any packet from a new seek.
+            if let Ok(mut sound) = sound.lock() { sound.flush(); }
+        } else if let Some(buffer) = info.buffer()
+            && let Some(event) = pad.sticky_event::<gst::event::Segment>(0)
+            && let Some(segment) = event.segment().downcast_ref::<gst::ClockTime>()
+            && let Some(start) = buffer.pts().and_then(|pts| segment.to_stream_time(pts))
+            && let Ok(map) = buffer.map_readable()
+            && let Ok(mut sound) = sound.lock()
+        {
+            let value = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            sound.frames.extend(map.chunks_exact(8).map(|f| [value(&f[..4]), value(&f[4..])]));
             let excess = sound.frames.len().saturating_sub(MAX_QUEUED);
             sound.frames.drain(..excess);
-            if let Some(start) = start { sound.end = Some(frames_at(start) + (map.len() / 8) as i64); }
+            sound.end = Some(frames_at(start) + (map.len() / 8) as i64);
         }
-        Ok(gst::FlowSuccess::Ok)
-    }).build());
+        gst::PadProbeReturn::Ok
+    });
     Ok(bin.upcast())
 }
 
 impl Media {
     pub fn new(path: &str) -> Self {
-        let content = if path.is_empty() { Ok((Content::Empty, None)) } else { Self::open(Path::new(path)) };
-        let (content, sound) = content.unwrap_or_else(|error| (Content::Failed(error), None));
-        Self { content, sound, restart_held: false }
+        let content = if path.is_empty() { Ok(Content::Empty) } else { Self::open(Path::new(path)) };
+        Self { content: content.unwrap_or_else(Content::Failed), restart_held: false }
     }
 
-    /// Whether the file is rewinding, or within a tenth of a second of its start: a restart there would only stutter.
-    fn at_start(&self) -> bool {
-        match &self.content {
-            Content::Playing { video, rewinding, .. } => *rewinding
-                || video.pipeline.query_position::<gst::ClockTime>().is_some_and(|p| p < gst::ClockTime::from_mseconds(100)),
-            _ => true,
-        }
-    }
-
-    fn open(path: &Path) -> Result<(Content, Option<Arc<Mutex<Sound>>>), String> {
+    fn open(path: &Path) -> Result<Content, String> {
         let extension = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
         if STILLS.contains(&extension.as_str()) {
             let image = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            return Ok((Content::Pending(image.to_rgba8()), None));
+            return Ok(Content::Pending(image.to_rgba8()));
         }
         let uri = gst::glib::filename_to_uri(path, None).map_err(|e| e.to_string())?;
         let sink = rgba_sink(true);
@@ -263,14 +433,23 @@ impl Media {
             .property("video-sink", &sink)
             .property("audio-sink", &sound_sink(sound.clone())?)
             .build().map_err(|e| e.to_string())?;
-        let content = Content::Playing { video: Video::start(playbin, sink)?, rate: 1.0, paused: false, rewinding: false };
-        Ok((content, Some(sound)))
+        Ok(Content::Stream(Playback {
+            video: Video::start(playbin, sink, gst::State::Paused)?,
+            sound,
+            manual_play: true,
+            running: false,
+            waiting: Some(Preroll::Open),
+            request: None,
+            duration: None,
+            position: gst::ClockTime::ZERO,
+            markers: LoopRange::default(),
+            stop: None,
+            configured_loop: LoopRange::default(),
+            rate: 1.0,
+            ended: false,
+            wrap_failed: false,
+        }))
     }
-}
-
-fn seek(pipeline: &gst::Element, rate: f64, position: gst::ClockTime) -> bool {
-    pipeline.seek(rate, gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE, gst::SeekType::Set, position,
-        gst::SeekType::None, gst::ClockTime::NONE).is_ok()
 }
 
 impl SourceModule for Media {
@@ -281,7 +460,9 @@ impl SourceModule for Media {
         // A patched Play holds the file while low; Restart starts it over on a rising edge.
         let play = inputs.get(PLAY).copied().flatten().is_none_or(|gate| gate >= 0.5);
         let restart = inputs.get(RESTART).copied().flatten().is_some_and(|trigger| trigger >= 0.5);
-        if restart && !self.restart_held && !self.at_start() { self.restart(); }
+        if let Content::Stream(file) = &mut self.content {
+            if restart && !self.restart_held && !file.at_start() { file.request = Some(Request::Restart); }
+        }
         self.restart_held = restart;
         if let Content::Pending(image) = &self.content {
             let still = OutputTex::upload(&gpu.device, [image.width(), image.height()]);
@@ -292,64 +473,64 @@ impl SourceModule for Media {
             Content::Empty | Content::Pending(_) => clear(encoder, &out.view, 0.0),
             Content::Failed(error) => return Err(error.clone()),
             Content::Still(still) => gpu.blitter.blit(encoder, &still.view, still.size, out.target(), None, fit),
-            Content::Playing { video, rate, paused, rewinding } => {
-                let pipeline = video.pipeline.clone();
-                // A rewind seeks while paused. Once every sink has prerolled (an audio file has no picture to wait
-                // for), show the first frame, if any, and play on from there.
-                if *rewinding {
-                    if video.poll_bus()?.prerolled {
-                        if let Some(sample) = video.sink.try_pull_preroll(gst::ClockTime::ZERO) { video.upload(gpu, &sample); }
-                        *rewinding = false;
-                        if !*paused { let _ = pipeline.set_state(gst::State::Playing); }
-                    }
-                    video.show(gpu, encoder, fit, out);
-                    return Ok(());
+            Content::Stream(file) => match file.prepare(gpu, speed, play) {
+                Ok(wrapped) => {
+                    if wrapped && let Some(end) = controls.get_mut(END) { *end = 1.0; }
+                    file.video.show(gpu, encoder, fit, out);
                 }
-                if video.poll_bus()?.ended {
-                    seek(&pipeline, *rate, gst::ClockTime::ZERO);
-                    if let Some(end) = controls.get_mut(END) { *end = 1.0; }
+                Err(error) => {
+                    self.content = Content::Failed(error.clone());
+                    return Err(error);
                 }
-                let playing = pipeline.current_state() == gst::State::Playing;
-                if speed < 0.01 || !play {
-                    if !*paused { let _ = pipeline.set_state(gst::State::Paused); *paused = true; }
-                } else {
-                    if *paused { let _ = pipeline.set_state(gst::State::Playing); *paused = false; }
-                    if playing && (speed - *rate).abs() > 0.01 {
-                        let position = pipeline.query_position::<gst::ClockTime>().unwrap_or(gst::ClockTime::ZERO);
-                        if seek(&pipeline, speed, position) { *rate = speed; }
-                    }
-                }
-                video.pull(gpu);
-                video.show(gpu, encoder, fit, out);
-            }
+            },
         }
         Ok(())
     }
 
     fn sound(&mut self, out: &mut [[f32; 2]]) {
-        // Where the picture is in the file now.
-        let now = match &self.content {
-            Content::Playing { video, .. } => video.pipeline.query_position::<gst::ClockTime>().map(frames_at),
-            _ => None,
-        };
-        match self.sound.as_ref().and_then(|sound| sound.lock().ok()) {
-            Some(mut sound) => sound.fill(out, now),
-            None => out.fill([0.0; 2]),
+        if let Content::Stream(file) = &mut self.content && file.running && file.waiting.is_none() {
+            // Keep playback's clock sample next to the audio dequeue; the playhead uses that same sample.
+            let now = file.video.pipeline.query_position::<gst::ClockTime>();
+            if let Some(now) = now { file.position = now; }
+            if let Ok(mut sound) = file.sound.lock() {
+                sound.fill(out, now.map(frames_at));
+                return;
+            }
         }
+        out.fill([0.0; 2]);
     }
 
     fn restart(&mut self) {
-        if let Content::Playing { video, rate, paused, rewinding } = &mut self.content {
-            // Old news must not end the rewind early.
-            let _ = video.poll_bus();
-            let _ = video.pipeline.set_state(gst::State::Paused);
-            *rewinding = seek(&video.pipeline, *rate, gst::ClockTime::ZERO);
-            if !*rewinding && !*paused { let _ = video.pipeline.set_state(gst::State::Playing); }
-        }
-        if let Some(mut sound) = self.sound.as_ref().and_then(|sound| sound.lock().ok()) { sound.flush(); }
+        if let Content::Stream(file) = &mut self.content { file.request = Some(Request::Restart); }
     }
 
-    fn restarted(&self) -> bool { !matches!(self.content, Content::Playing { rewinding: true, .. }) }
+    fn restarted(&self) -> bool {
+        !matches!(&self.content, Content::Stream(file) if file.restarting())
+    }
+
+    fn media_action(&mut self, action: MediaAction) {
+        let Content::Stream(file) = &mut self.content else { return };
+        match action {
+            MediaAction::SetPlaying(playing) => file.manual_play = playing,
+            MediaAction::Seek(position) => if let Some(position) = timestamp(position) { file.request = Some(Request::Seek(position)); },
+        }
+    }
+
+    fn set_media_loop(&mut self, start: f64, end: Option<f64>) {
+        let Content::Stream(file) = &mut self.content else { return };
+        let markers = LoopRange { start: timestamp(start).unwrap_or_default(), end: end.and_then(timestamp) };
+        if file.markers != markers {
+            file.markers = markers;
+            file.wrap_failed = false;
+        }
+    }
+
+    fn media_state(&self) -> Option<MediaState> {
+        match &self.content {
+            Content::Stream(file) => Some(file.state()),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

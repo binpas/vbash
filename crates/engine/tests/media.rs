@@ -8,7 +8,7 @@
 use std::{path::PathBuf, process::Command, sync::Arc, time::{Duration, Instant}};
 
 use vbash_core::patch::{Edit, Patch};
-use vbash_engine::{natives::audio::OUTPUT, registry::Registry, Engine, EngineEvent, EngineMsg, Format};
+use vbash_engine::{natives::audio::OUTPUT, registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MediaAction};
 
 fn build_dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build") }
 
@@ -349,6 +349,88 @@ fn the_play_gate_holds_media_and_end_fires_on_each_loop() {
     assert_ne!(a, b, "the movie stood still while Play was high");
     // The clip is 4 s long.
     wait_until(&engine, 6, "End fired", |bundle| control(bundle, (media, 2)) == 1.0);
+}
+
+/// Manual pause and Speed=0 both hold the frame and mute sound. A paused seek can inspect
+/// beyond Out; resuming there starts at In, and End fires only on subsequent actual wraps.
+#[test]
+#[ignore = "needs ffmpeg with libx264 and GStreamer H.264/AAC playback plugins"]
+fn media_transport_pauses_seeks_and_wraps_the_marked_range() {
+    let clip = std::env::temp_dir().join(format!("vbash-transport-{}.mp4", std::process::id()));
+    let generated = Command::new("ffmpeg").args([
+        "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=black:s=64x36:r=30:d=2",
+        "-f", "lavfi", "-i", "color=white:s=64x36:r=30:d=2",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+        "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+    ]).arg(&clip).status().expect("ffmpeg");
+    assert!(generated.success());
+
+    let engine = Engine::spawn(Format { width: 64, height: 36, fps: 30 }).unwrap();
+    engine.send(EngineMsg::FullReadback(true));
+    let mut patch = media_patch(clip.to_str().unwrap());
+    let media = patch.modules[0].id;
+    engine.send(EngineMsg::Load(Arc::new(patch.clone())));
+    let state = |bundle: &FrameBundle| bundle.media.iter().find(|(id, _)| *id == media).map(|(_, state)| *state);
+    let pixel = |bundle: &FrameBundle| bundle.outputs.first().map(|(_, image)| image.get_pixel(32, 18)[0]);
+    let action = |action| engine.send(EngineMsg::Media { module: media, action });
+    let sound = |bundle: &FrameBundle| control(bundle, (media, 1));
+    let end = |bundle: &FrameBundle| control(bundle, (media, 2));
+
+    wait_until(&engine, 3, "the clip plays with sound", |bundle| {
+        state(bundle).is_some_and(|s| s.playing && s.position > 0.3 && s.position < 2.0
+            && s.duration.is_some_and(|d| (d - 4.0).abs() < 0.1))
+            && pixel(bundle).is_some_and(|p| p < 16) && sound(bundle) > 0.02
+    });
+    action(MediaAction::SetPlaying(false));
+    let mut paused = None;
+    wait_until(&engine, 2, "manual pause holds both picture and position", |bundle| {
+        let Some(state) = state(bundle).filter(|s| !s.playing) else { return false };
+        let Some(pixel) = pixel(bundle) else { return false };
+        let (frame, position, old_pixel) = *paused.get_or_insert((bundle.stats.frame, state.position, pixel));
+        assert_eq!((state.position, pixel, sound(bundle), end(bundle)), (position, old_pixel, 0.0, 0.0));
+        bundle.stats.frame >= frame + 6
+    });
+
+    patch.apply(Edit::SetSetting { module: media, key: "loop".into(), value: "0.8,1.4".into() }).unwrap();
+    engine.send(EngineMsg::Load(Arc::new(patch)));
+    action(MediaAction::Seek(2.2));
+    wait_until(&engine, 3, "paused seek shows white from beyond Out", |bundle| {
+        state(bundle).is_some_and(|s| !s.playing && (s.position - 2.2).abs() < 0.03
+            && (s.loop_start - 0.8).abs() < 0.001 && s.loop_end.is_some_and(|t| (t - 1.4).abs() < 0.001))
+            && pixel(bundle).is_some_and(|p| p > 240) && sound(bundle) == 0.0 && end(bundle) == 0.0
+    });
+
+    engine.send(EngineMsg::SetParam { module: media, slot: 0, value: 0.0 });
+    action(MediaAction::SetPlaying(true));
+    let mut held = None;
+    wait_until(&engine, 2, "manual Play respects Speed=0", |bundle| {
+        let Some(state) = state(bundle).filter(|s| s.playing) else { return false };
+        assert!((state.position - 2.2).abs() < 0.03);
+        assert_eq!(sound(bundle), 0.0);
+        bundle.stats.frame >= *held.get_or_insert(bundle.stats.frame) + 4
+    });
+
+    engine.send(EngineMsg::SetParam { module: media, slot: 0, value: 1.0 });
+    let (mut reached_out, mut heard) = (false, false);
+    wait_until(&engine, 3, "playing within the range wraps and pulses End", |bundle| {
+        let Some(state) = state(bundle) else { return false };
+        if end(bundle) == 1.0 {
+            assert!(reached_out && heard, "End fired before playing across the marked range");
+            assert!((state.position - 0.8).abs() < 0.05);
+            return true;
+        }
+        if (0.8..=1.45).contains(&state.position) {
+            reached_out |= state.position >= 1.25;
+            heard |= sound(bundle) > 0.02;
+        }
+        false
+    });
+    wait_until(&engine, 1, "End is a pulse, not a gate", |bundle| end(bundle) == 0.0);
+    wait_until(&engine, 2, "End also fires on the next marked wrap", |bundle| end(bundle) == 1.0);
+    drop(engine);
+    std::fs::remove_file(clip).unwrap();
 }
 
 /// The Output's Rec into a Media's Restart starts the clip over when a recording starts, and is low again after.

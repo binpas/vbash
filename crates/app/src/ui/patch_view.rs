@@ -19,13 +19,14 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{button::{Button, ButtonVariants}, tooltip::Tooltip, ActiveTheme, Selectable, Sizable, Theme};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use vbash_core::{
-    def::{Category, Family, ModuleDef, Native, PortKind, Scale, SettingKind, SlotSpec, PROGRAM_ACTIONS},
+    def::{Category, Family, ModuleDef, Native, PortKind, Scale, SettingDef, SettingKind, SlotSpec, PROGRAM_ACTIONS},
     patch::{Edit, Module, ModuleId, Patch},
 };
 
 use super::{
     controls::{button, dim, sender, Choice, Knob, KnobLearn, Owner, TextField},
     images::PreviewImages,
+    media_transport::{LOOP_KEY, MediaTransport},
     menus::{DeleteModule, DuplicateModule, FindModule, ResetModule, ToggleCollapsed},
     output_window::displays,
     palette,
@@ -186,12 +187,19 @@ struct Controls {
     knobs: Vec<Option<Knob>>,
     /// Text fields for the `Text` and `Lines` settings, by setting key.
     fields: Vec<(String, TextField)>,
+    transport: Option<MediaTransport>,
+}
+
+/// Media's loop is edited by the transport instead of a generic setting row.
+fn panel_settings(def: &ModuleDef) -> impl Iterator<Item = &SettingDef> {
+    let media = def.native() == Some(Native::Media);
+    def.settings.iter().filter(move |setting| !media || setting.key != LOOP_KEY)
 }
 
 /// Text fields for a module's text settings.
 fn fields<V: Owner>(module: &Module, window: &mut Window, cx: &mut Context<V>) -> Vec<(String, TextField)> {
     let id = module.id;
-    module.def.settings.iter().filter_map(|s| {
+    panel_settings(&module.def).filter_map(|s| {
         let lines = match s.kind {
             SettingKind::Text => false,
             SettingKind::Lines => true,
@@ -240,7 +248,10 @@ impl PatchView {
         let mut old = std::mem::take(&mut self.controls);
         self.controls = modules.iter().map(|m| match old.iter().position(|c| c.id == m.id && Arc::ptr_eq(&c.def, &m.def)) {
             Some(k) => old.swap_remove(k),
-            None => Controls { id: m.id, def: m.def.clone(), knobs: knobs(m, cx), fields: fields(m, window, cx) },
+            None => Controls {
+                id: m.id, def: m.def.clone(), knobs: knobs(m, cx), fields: fields(m, window, cx),
+                transport: (m.def.native() == Some(Native::Media)).then(|| MediaTransport::new(m.id, cx)),
+            },
         }).collect();
     }
 
@@ -418,9 +429,19 @@ impl PatchView {
         let body = div().flex().flex_col().gap_1().px_1().pb_1().child(header);
         // Folded, a panel keeps its jacks so its cables still land.
         let body = if collapsed {
+            if let Some(transport) = &controls.transport { transport.cancel_scrub(); }
             body.child(jacks)
         } else {
+            let transport = controls.transport.as_ref().and_then(|transport| {
+                let Some(state) = images.media(id) else {
+                    transport.cancel_scrub();
+                    return None;
+                };
+                let saved_range = module.settings.get(LOOP_KEY).is_some_and(|value| !value.is_empty());
+                Some(transport.render(state, saved_range, window, cx))
+            });
             body.when(show_preview, |body| body.child(if metered { meters(def, id, images, theme) } else { preview(image) }))
+                .children(transport)
                 .child(div().mx_auto().grid().grid_cols(columns(def) as u16).gap_x_1().gap_y_2().children(dials))
                 .child(jacks)
                 .children(self.settings(module, &controls.fields, open, devices, cx))
@@ -450,7 +471,7 @@ impl PatchView {
         cx: &mut Context<V>) -> Option<AnyElement>
     {
         let id = module.id;
-        let rows = module.def.settings.iter().map(|setting| {
+        let rows = panel_settings(&module.def).map(|setting| {
             let key = setting.key.clone();
             let current = module.settings.get(&key).cloned().unwrap_or_default();
             match &setting.kind {

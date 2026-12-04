@@ -12,14 +12,16 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use vbash_core::{
-    def::{Family, PortKind, SettingKind},
+    def::{Family, Native, PortKind, SettingKind},
     patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch, MAX_MORPH, MORPH_SLOT, PATCH, SCENES, UNKNOWN},
 };
-use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MidiEvent, OscMessage};
+use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MediaAction, MidiEvent, OscMessage};
 
 #[derive(Clone, Debug)]
 pub enum Command {
     Edit(Edit),
+    Media { module: ModuleId, action: MediaAction },
+    MediaLoop { module: ModuleId, start: f64, end: Option<f64> },
     New,
     Open(PathBuf),
     Save,
@@ -302,6 +304,21 @@ impl Session {
                 if let Some(dir) = file_dir {
                     self.file_dir = Some(dir);
                     self.save_settings();
+                }
+            }
+            Command::Media { module, action } => self.send(EngineMsg::Media { module, action }),
+            Command::MediaLoop { module, start, end } => {
+                let media = self.patch.module(module).filter(|m| m.def.native() == Some(Native::Media)).ok_or(UNKNOWN)?;
+                if !start.is_finite() || start < 0.0 || end.is_some_and(|end| !end.is_finite() || end <= start) {
+                    return Err("Loop Out must be after Loop In".into());
+                }
+                let value = match end {
+                    Some(end) => format!("{start},{end}"),
+                    None if start > 0.0 => format!("{start},"),
+                    None => String::new(),
+                };
+                if value != media.setting("loop") {
+                    return self.apply_at(Command::Edit(Edit::SetSetting { module, key: "loop".into(), value }), now);
                 }
             }
             Command::New => {
@@ -1128,6 +1145,18 @@ mod tests {
         assert_eq!(s.patch.modules[1].position, Some([200, 0]));
         s.apply(Command::Undo).unwrap();
         assert_eq!((s.patch.modules[0].position, s.patch.modules[1].position), (None, None));
+    }
+
+    #[test]
+    fn media_loop_round_trips_and_undo_restores_the_full_clip() {
+        let mut s = session_with("media");
+        let module = ModuleId(1);
+        s.apply(Command::MediaLoop { module, start: 1.25, end: Some(3.5) }).unwrap();
+        let loaded = Patch::from_json(&s.patch.to_json(), |kind| s.registry.get(kind)).unwrap();
+        let (start, end) = loaded.module(module).unwrap().setting("loop").split_once(',').unwrap();
+        assert_eq!((start.parse::<f64>().unwrap(), end.parse::<f64>().unwrap()), (1.25, 3.5));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.patch.module(module).unwrap().setting("loop"), "");
     }
 
     #[test]

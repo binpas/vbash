@@ -410,6 +410,11 @@ impl Renderer {
                     if let Some(v) = m.values.get_mut(usize::from(slot)) { *v = value; }
                 }
             }
+            EngineMsg::Media { module, action } => {
+                if let Some(Slot { instance: Instance::Source { module, .. }, .. }) = self.slots.get_mut(&module) {
+                    module.media_action(action);
+                }
+            }
             EngineMsg::SetFormat(format) => self.set_format(format),
             EngineMsg::FullReadback(on) => self.full_readback = on,
             EngineMsg::SetAudioDevice(device) => {
@@ -500,9 +505,19 @@ impl Renderer {
         let mut events = Vec::new();
         self.slots.retain(|id, _| patch.module(*id).is_some());
         for m in &patch.modules {
-            let keep = self.slots.get(&m.id)
-                .is_some_and(|s| s.kind == m.kind && s.revision == m.def.revision && s.settings == m.settings);
-            if keep { continue; }
+            if let Some(slot) = self.slots.get_mut(&m.id).filter(|s| s.kind == m.kind && s.revision == m.def.revision) {
+                if slot.settings == m.settings { continue; }
+                // Loop edits update an open player without reopening the file or disturbing live transport.
+                let without_loop = |(key, _): &(&String, &String)| key.as_str() != "loop";
+                if m.def.native() == Some(Native::Media)
+                    && slot.settings.iter().filter(without_loop).eq(m.settings.iter().filter(without_loop))
+                    && let Instance::Source { module, .. } = &mut slot.instance
+                {
+                    natives::configure_media_loop(module.as_mut(), m.setting("loop"));
+                    slot.settings.clone_from(&m.settings);
+                    continue;
+                }
+            }
             let (instance, result) = match m.def.native() {
                 None => {
                     let (inst, result) = ShaderInst::new(&self.gpu, &m.def, size, &mut encoder);
@@ -1010,6 +1025,10 @@ impl Renderer {
                 }).chain(self.sounds.iter().map(|(key, sound)| {
                     (*key, sound.iter().fold(0.0f32, |peak, [l, r]| peak.max(l.abs()).max(r.abs())).min(1.0))
                 })).collect(),
+                media: self.slots.iter().filter_map(|(&id, slot)| match &slot.instance {
+                    Instance::Source { module, .. } => module.media_state().map(|state| (id, state)),
+                    _ => None,
+                }).collect(),
                 stats: Stats { fps: self.frame_times.len() as f32, frame_ms: self.frame_ms, frame: images.frame, input: self.input_level },
                 events,
             };

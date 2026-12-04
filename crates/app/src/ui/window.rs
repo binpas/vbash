@@ -221,9 +221,9 @@ impl VbashWindow {
     }
 
     fn on_bundle(&mut self, bundle: FrameBundle, window: &mut Window, cx: &mut Context<Self>) {
-        let FrameBundle { outputs, main_preview, previews, controls, stats, events } = bundle;
+        let FrameBundle { outputs, main_preview, previews, controls, media, stats, events } = bundle;
         let patch = &self.session.patch;
-        self.images.update(previews, main_preview, controls, |id| patch.module(id).is_some());
+        self.images.update(previews, main_preview, controls, media, |id| patch.module(id).is_some());
         for (module, image) in outputs {
             let Some((_, view)) = self.outputs.iter().find(|o| o.module == module).and_then(|o| o.window.as_ref()) else { continue };
             let image = convert(image);

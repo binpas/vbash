@@ -3,6 +3,7 @@
 mod controls;
 mod images;
 mod library;
+mod media_transport;
 mod menus;
 mod output_window;
 mod palette;

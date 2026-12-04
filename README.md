@@ -57,10 +57,18 @@ vbash never updates without being asked, and holds back while recording or while
    signal pushes it; the knob shades the stretch it's being pushed through.
 5. The **Output** module's image is the main output, shown top right. **Output** in the top bar opens it in a window;
    choose a display in the module to put it fullscreen there (**F** toggles fullscreen, **Escape** leaves it).
-6. **Record** writes `vbash-DATE-TIME.mp4` to your Videos folder. **Record from start** rewinds every media file first.
+6. **Record** writes `vbash-DATE-TIME.mp4` to your Videos folder. **Record from start** rewinds each media file to its
+   loop start first.
 
 Click a module to select it: the inspector on the right shows what it does, what's bound to it, and buttons to duplicate,
 reset, collapse or delete it. Right-click a module for the same actions.
+
+### Media transport
+
+Movies and audio files have **Play/Pause** and a seek bar. Seek to a position and use **In** or **Out** to mark the
+loop; **Reset** restores the full clip. The marks are saved with the patch; the playhead and play/pause state aren't.
+Pause overrides a patched Play gate. When you press Play again, the gate still has to be high. **Restart** jumps to
+the loop start, and **End** pulses on each wrap.
 
 ### Sound
 

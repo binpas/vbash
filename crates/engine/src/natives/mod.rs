@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use vbash_core::def::{Body, Category, ModuleDef, Native, ParamDef, PortDef, PortKind, Scale, SettingDef, SettingKind};
 
 use crate::gpu::{Gpu, OutputTex};
+use crate::{MediaAction, MediaState};
 
 /// The audio analysis of this frame: linear amplitudes, where a full-scale sine is 1.
 #[derive(Clone, Copy, Debug, Default)]
@@ -56,6 +57,9 @@ pub trait SourceModule: Send {
     fn restart(&mut self) {}
     /// Whether the source shows its beginning again since [`SourceModule::restart`].
     fn restarted(&self) -> bool { true }
+    fn media_action(&mut self, _action: MediaAction) {}
+    fn set_media_loop(&mut self, _start: f64, _end: Option<f64>) {}
+    fn media_state(&self) -> Option<MediaState> { None }
 }
 
 fn param(name: &str, label: &str, min: f32, max: f32, default: f32) -> ParamDef {
@@ -141,13 +145,13 @@ pub fn defs() -> Vec<ModuleDef> {
             Vec::new(), vec![choice("fit", "Fit", &FIT, 2.0)], vec![port("out", PortKind::Rgb)],
             vec![setting("device", "Camera", SettingKind::Camera, "")]),
         def(Native::Media, "media", "Media", Category::Source,
-            "Plays a movie or an audio file in a loop, or shows a still image. Its sound comes out of the sound jack: \
-             patch it into an Output's audio jack to hear it. While Play is patched, the file plays while it is high and \
-             pauses while it is low; a trigger into Restart starts it over. End fires a trigger each time it loops.",
+            "Plays a movie or an audio file in a loop, or shows a still image. Patch its Sound jack to an Output's audio \
+             jack to hear it. Manual Play also respects a patched Play gate; Pause overrides it. Restart jumps to Loop \
+             In (the start by default), and End fires a trigger each time the clip loops.",
             vec![port("play", PortKind::Control), port("restart", PortKind::Control)],
             vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0)],
             vec![port("out", PortKind::Rgb), port("sound", PortKind::Audio), port("end", PortKind::Control)],
-            vec![setting("path", "File", file("Open media", &[]), "")]),
+            vec![setting("path", "File", file("Open media", &[]), ""), setting("loop", "Loop Range", SettingKind::Text, "")]),
         def(Native::AudioMixer, "audio_mixer", "Audio Mixer", Category::Audio,
             "Mixes four audio inputs. Each gain and the master go from silent at 0 to double at 2; \
              patch control values into them to duck or swell the sound.",
@@ -228,7 +232,17 @@ pub fn source(native: Native, settings: &BTreeMap<String, String>) -> Option<Box
     let get = |key: &str| settings.get(key).cloned().unwrap_or_default();
     match native {
         Native::Camera => Some(Box::new(media::Camera::new(&get("device")))),
-        Native::Media => Some(Box::new(media::Media::new(&get("path")))),
+        Native::Media => {
+            let mut module = media::Media::new(&get("path"));
+            configure_media_loop(&mut module, settings.get("loop").map_or("", String::as_str));
+            Some(Box::new(module))
+        }
         _ => None,
     }
+}
+
+/// Saved as `start,end` in seconds; an empty end means EOF and an empty setting means the full file.
+pub(crate) fn configure_media_loop(module: &mut dyn SourceModule, setting: &str) {
+    let (start, end) = setting.split_once(',').unwrap_or(("", ""));
+    module.set_media_loop(start.parse().unwrap_or(0.0), end.parse().ok());
 }

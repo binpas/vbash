@@ -69,6 +69,8 @@ pub enum EngineMsg {
     SetFormat(Format),
     /// Read every Output module's full-resolution image back every frame.
     FullReadback(bool),
+    /// Enable module faceplate and main pane previews independently (defaults: off and on).
+    SetPreviews { modules: bool, main: bool },
     /// The audio input: a device name, empty for the default input, or "System output".
     SetAudioDevice(String),
     StartRecording(PathBuf),

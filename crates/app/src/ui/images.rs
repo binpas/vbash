@@ -43,6 +43,11 @@ impl PreviewImages {
         for key in gone { self.retired.extend(self.ports.remove(&key)); }
     }
 
+    pub fn retain_previews(&mut self, modules: bool, main: bool) {
+        if !modules { self.retired.extend(self.ports.drain().map(|(_, image)| image)); }
+        if !main { self.retired.extend(self.main_preview.take()); }
+    }
+
     pub fn get(&self, key: PortKey) -> Option<Arc<RenderImage>> { self.ports.get(&key).cloned() }
 
     /// A control output's latest value.

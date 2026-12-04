@@ -4,7 +4,7 @@
 CARGO ?= cargo
 TARGET_DIR := $(abspath build/cargo)
 
-.PHONY: all test clean
+.PHONY: all check-release test test-media smoke clean
 # Rename over the old binary: copying onto a running vbash fails with "Text file busy".
 # build/vbash stays runnable in place; the tarball holds it and the examples under vbash-linux-x64/.
 all:
@@ -14,8 +14,18 @@ all:
 	tar -czf build/vbash-linux-x64.tar.gz.tmp --transform 's,^,vbash-linux-x64/,' -C build vbash -C "$(CURDIR)" examples
 	mv -f build/vbash-linux-x64.tar.gz.tmp build/vbash-linux-x64.tar.gz
 
+check-release:
+	python3 packaging/check_versions.py
+	python3 -B -m unittest discover -s packaging -p 'test_*.py'
+
 test:
 	$(CARGO) test --locked --release --workspace --target-dir "$(TARGET_DIR)"
+
+test-media:
+	bash scripts/test-media.sh "$(CARGO)" "$(TARGET_DIR)" $(if $(TEST),"$(TEST)")
+
+smoke: all
+	bash scripts/smoke-linux.sh
 
 clean:
 	rm -rf build/cargo build/vbash build/vbash-linux-x64.tar.gz

@@ -7,7 +7,7 @@ use std::{cell::{Cell, RefCell}, rc::Rc};
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    anchored, canvas, deferred, div, fill, point, prelude::*, px, rgb, AnyElement, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
+    anchored, canvas, deferred, div, fill, point, prelude::*, px, rgb, AnyElement, Bounds, ClickEvent, Context, Div, DragMoveEvent, Entity,
     FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollEvent, SharedString,
     Subscription, Window,
 };
@@ -54,7 +54,7 @@ impl Choice {
         Self { id: id.into(), current: current.into(), options }
     }
 
-    /// `open` is the owner's open choice.
+    /// `open` is the owner's open choice. The compact faceplate button keeps room for its value and caret.
     pub fn render<V: ChoiceOwner>(
         self,
         open: &Option<SharedString>,
@@ -71,8 +71,9 @@ impl Choice {
                 cx.notify();
             })
         };
-        let button = Button::new(id.clone()).label(current).dropdown_caret(true).small().selected(open).on_click(toggle);
-        let mut root = div().relative().child(button);
+        let button = Button::new(id.clone()).tooltip(current.clone()).label(current).dropdown_caret(true)
+            .xsmall().w_full().selected(open).on_click(toggle);
+        let mut root = div().relative().w_full().child(button);
         if open {
             let pick = Rc::new(pick);
             let close = cx.listener(|this: &mut V, _: &MouseDownEvent, _, cx| {
@@ -174,14 +175,14 @@ impl Knob {
             wheel: Rc::default(), focus: cx.focus_handle(), diameter: 46.0, width: 84.0 }
     }
 
-    /// A small knob, for CV amounts under a jack.
-    pub fn compact(mut self) -> Self {
-        self.diameter = 26.0;
-        self.width = 48.0;
+    /// Fit the dial and its label to a faceplate cell.
+    pub fn with_size(mut self, diameter: f32, width: f32) -> Self {
+        self.diameter = diameter;
+        self.width = width;
         self
     }
 
-    /// `id` names the dial for tests; `label` sits above it and the value text below; `tip` names it in its tooltip.
+    /// `id` names the dial for tests; `tip` names it in its tooltip.
     /// `pushed` is the knob position a control signal on the param's CV jack moves it to: the stretch from `value`
     /// to it is shaded in the control colour.
     #[allow(clippy::too_many_arguments)]
@@ -256,12 +257,12 @@ impl Knob {
                     this.send(key_command(next), window, cx);
                 }));
         }
-        let theme = cx.theme();
-        div().w(px(self.width)).flex().flex_col().items_center().gap_0p5()
-            .child(div().w_full().text_xs().text_center().truncate().text_color(theme.muted_foreground).child(label.into()))
-            .when_some(learn.binding, |knob, binding| knob.child(div().text_xs().text_color(theme.ring).child(binding)))
-            .child(div().p_0p5().rounded_full().border_1().border_color(ring).child(dial))
-            .child(div().w_full().text_xs().text_center().truncate().text_color(value_color).child((self.format)(value)))
+        let value = div().text_xs().text_color(value_color).child((self.format)(value));
+        let binding = learn.binding.map(|binding| div().w_full().text_xs().text_center().truncate().text_color(theme.ring).child(binding));
+        let dial = div().p(px(2.)).rounded_full().border_1().border_color(ring).child(dial);
+        control_cell(self.width, self.diameter + 6.0, label, dial, cx)
+            .child(div().w_full().h(px(24.)).flex_none().flex().flex_col().items_center().line_height(px(12.))
+                .child(value).children(binding))
     }
 }
 
@@ -309,6 +310,18 @@ pub(super) fn button(id: impl Into<SharedString>, label: impl Into<SharedString>
     Button::new(id.into()).label(label).small()
 }
 
+/// A fixed two-line caption shared by controls and jacks: wrapping never moves the widget.
+pub(super) fn panel_label(label: impl Into<SharedString>, color: Hsla) -> Div {
+    div().w_full().h(px(22.)).flex_none().flex().flex_col().justify_center().overflow_hidden()
+        .child(div().w_full().text_center().text_size(px(10.)).line_height(px(11.)).line_clamp(2).text_color(color).child(label.into()))
+}
+
+pub(super) fn control_cell(width: f32, widget_height: f32, label: impl Into<SharedString>, widget: impl IntoElement, cx: &gpui_kit::App) -> Div {
+    div().w(px(width)).flex_none().flex().flex_col().items_center()
+        .child(panel_label(label, cx.theme().muted_foreground))
+        .child(div().w_full().h(px(widget_height)).flex_none().flex().items_center().justify_center().child(widget))
+}
+
 /// Secondary text.
 pub(super) fn dim(text: impl Into<SharedString>, cx: &gpui_kit::App) -> impl IntoElement {
     div().text_sm().text_color(cx.theme().muted_foreground).child(text.into())
@@ -338,7 +351,8 @@ impl TextField {
         };
         let value = value.to_owned();
         if lines {
-            let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).default_value(value));
+            // Scroll within the editor rather than letting long text push the faceplate's controls out of reach.
+            let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 2).default_value(value));
             let subscription = cx.subscribe_in(&state, window, move |this, state, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { secondary: true, .. }) {
                     if let Some(text) = changed(state.read(cx).value().to_string()) { commit(this, text, window, cx); }

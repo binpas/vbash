@@ -42,7 +42,9 @@ pub(super) fn apply(theme: &mut Theme) {
     theme.selection = tint(0.35);
     theme.list_active = tint(0.18);
     theme.list_active_border = blue;
-    theme.switch = blue;
+    // The toolkit's Switch uses this for the unchecked track; checked uses primary.
+    theme.switch = color(if theme.is_dark() { 0x43484e } else { 0xc9ced3 });
+    theme.switch_thumb = on_blue;
     theme.progress_bar = blue;
     theme.warning = orange;
     theme.chart_1 = blue;

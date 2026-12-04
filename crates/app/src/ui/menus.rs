@@ -10,8 +10,8 @@ use vbash_engine::Format;
 
 gpui_kit::actions!(vbash, [CancelLearn, ToggleFullscreen, LeaveFullscreen, NewPatch, OpenPatch, SavePatch, SavePatchAs, Quit,
     ClearRecent, Undo, Redo, DuplicateModule, ResetModule, DeleteModule, ToggleCollapsed, FindModule, ToggleLibrary,
-    ToggleInspector, ToggleOutput, ToggleRecording, RecordFromStart, ToggleLearn, ToggleSceneStore, ShowShortcuts, About,
-    CheckForUpdates, ToggleUpdateChecks]);
+    ToggleInspector, ToggleMainPreview, ToggleOutput, ToggleRecording, ToggleRecordFromStart, ToggleLearn, ToggleSceneStore,
+    ShowShortcuts, About, CheckForUpdates, ToggleUpdateChecks, ToggleModuleDisplays, CycleCables]);
 
 /// Opens a patch file: a recent one or a bundled example.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -63,6 +63,8 @@ macro_rules! key {
     };
 }
 
+pub(super) const CABLE_SHORTCUT_LABEL: &str = if cfg!(target_os = "macos") { "Cmd+K" } else { "Ctrl+K" };
+
 macro_rules! shortcuts {
     ($($keys:expr, $what:literal => $action:expr;)*) => {
         /// The main window's shortcuts, for the shortcuts dialog: keys and what they do.
@@ -88,12 +90,13 @@ shortcuts! {
     "escape", "Stop MIDI learn, else deselect" => CancelLearn;
     key!("shift-o"), "Output windows on or off" => ToggleOutput;
     key!("r"), "Start or stop recording" => ToggleRecording;
-    key!("shift-r"), "Record from the start of the media" => RecordFromStart;
+    key!("shift-r"), "Toggle the Record from start checkbox" => ToggleRecordFromStart;
     key!("l"), "MIDI learn" => ToggleLearn;
     key!("1"), "Recall scenes 1–8 (1 … 8)" => RecallScene(0);
     key!("shift-1"), "Store scenes 1–8 (1 … 8)" => StoreScene(0);
     key!("b"), "Show or hide the library" => ToggleLibrary;
     key!("i"), "Show or hide the inspector" => ToggleInspector;
+    key!("k"), "Cycle cable visibility: full, 30%, off" => CycleCables;
     key!("/"), "Keyboard shortcuts" => ShowShortcuts;
     key!("q"), "Quit" => Quit;
 }
@@ -128,11 +131,13 @@ pub(super) struct MenuState {
     pub osc_port: u16,
     pub output: bool,
     pub recording: bool,
-    pub has_media: bool,
+    pub record_from_start: bool,
     pub learning: bool,
     pub scene_store: bool,
     pub library: bool,
     pub inspector: bool,
+    pub main_preview: bool,
+    pub module_displays: bool,
     pub check_updates: bool,
 }
 
@@ -174,8 +179,10 @@ pub(super) fn menus(state: &MenuState) -> Vec<Menu> {
     ];
 
     let view = vec![
-        item("Library", ToggleLibrary).checked(state.library),
+        item("Module Library", ToggleLibrary).checked(state.library),
         item("Inspector", ToggleInspector).checked(state.inspector),
+        item("Main Preview", ToggleMainPreview).checked(state.main_preview),
+        item("Module Displays", ToggleModuleDisplays).checked(state.module_displays),
     ];
 
     let scenes = (0..vbash_core::patch::SCENES).map(|k| item(format!("Scene {}", k + 1), RecallScene(k))).collect::<Vec<_>>();
@@ -183,7 +190,7 @@ pub(super) fn menus(state: &MenuState) -> Vec<Menu> {
     let perform = vec![
         item("Output", ToggleOutput).checked(state.output),
         item(if state.recording { "Stop Recording" } else { "Record" }, ToggleRecording).checked(state.recording),
-        item("Record from Start", RecordFromStart).disabled(!state.has_media || state.recording),
+        item("Record from Start", ToggleRecordFromStart).checked(state.record_from_start).disabled(state.recording),
         MenuItem::separator(),
         item("MIDI Learn", ToggleLearn).checked(state.learning),
         MenuItem::separator(),

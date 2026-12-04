@@ -24,7 +24,7 @@ use crate::{
         audio::{AudioInput, AudioSource, Beat, Follower, OutputSound, SpectrumLevels, Speaker, OUTPUT, RATE, SPECTRUM, SYSTEM_OUTPUT, WAVE},
         midi::MidiEvent, osc::OscMessage, AudioLevels, ControlModule, FrameTime, SourceModule,
     },
-    readback::{tile_rect, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
+    readback::{tile_rect, Images, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
     record::Recorder,
     shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, TRIGGER_SLOT, UNIFORM_SLOTS},
     model::{ModelInst, ModelParams},
@@ -318,8 +318,10 @@ pub struct Renderer {
     main: OutputTex,
     /// The other Output modules' images.
     outputs: Vec<(ModuleId, OutputTex)>,
-    atlas: OutputTex,
-    main_preview: OutputTex,
+    atlas: Option<OutputTex>,
+    main_preview: Option<OutputTex>,
+    module_previews: bool,
+    show_main_preview: bool,
     readback: [ReadbackSet; 2],
     full_readback: bool,
     recorder: Option<Recorder>,
@@ -352,14 +354,12 @@ impl Renderer {
     pub fn new(gpu: Gpu, format: Format) -> Self {
         let size = [format.width, format.height];
         let main = main_texture(&gpu.device, size);
-        let atlas = main_texture(&gpu.device, ATLAS);
-        let main_preview = main_texture(&gpu.device, MAIN_PREVIEW);
-        let readback = [ReadbackSet::new(&gpu.device), ReadbackSet::new(&gpu.device)];
+        let readback = [ReadbackSet::new(), ReadbackSet::new()];
         let now = Instant::now();
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, output_sound: OutputSound::default(), speaker: None,
             sounds: HashMap::new(), sound_clock: 0.0, out_sound: Vec::new(), main, outputs: Vec::new(),
-            atlas, main_preview, readback,
+            atlas: None, main_preview: None, module_previews: false, show_main_preview: true, readback,
             full_readback: false, recorder: None, pending_recording: None, record_from: 0, recorded_sound: Vec::new(), midi: Vec::new(),
             osc: Vec::new(),
             events: Arc::default(), frame: 0, start: now,
@@ -417,6 +417,15 @@ impl Renderer {
             }
             EngineMsg::SetFormat(format) => self.set_format(format),
             EngineMsg::FullReadback(on) => self.full_readback = on,
+            EngineMsg::SetPreviews { modules, main } => {
+                self.module_previews = modules;
+                self.show_main_preview = main;
+                if !modules {
+                    self.atlas = None;
+                    self.swatches.clear();
+                }
+                if !main { self.main_preview = None; }
+            }
             EngineMsg::SetAudioDevice(device) => {
                 self.audio_device = device;
                 self.sync_audio();
@@ -814,32 +823,39 @@ impl Renderer {
             }
         }
         self.draw_outputs(&mut encoder);
-        let previews = self.frame % 2 == 0;
-        let tiles = if previews { self.draw_previews(&mut encoder) } else { Vec::new() };
+        let preview_frame = self.frame % 2 == 0;
         let set = (self.frame % 2) as usize;
         let recording = self.recorder.is_some();
-        let copied = !self.readback[set].busy() && (previews || recording || self.full_readback);
-        if copied {
+        let copied = if !self.readback[set].busy() && (preview_frame || recording || self.full_readback) {
+            let tiles = if preview_frame && self.module_previews && !self.order.is_empty() {
+                self.draw_previews(&mut encoder)
+            } else { Vec::new() };
+            let atlas = self.atlas.as_ref().filter(|_| !tiles.is_empty()).map(|atlas| (&atlas.texture, tiles));
+            let preview = if preview_frame && self.show_main_preview {
+                let preview = self.main_preview.get_or_insert_with(|| main_texture(&self.gpu.device, MAIN_PREVIEW));
+                self.gpu.blitter.blit(&mut encoder, &self.main.view, self.main.size, preview.target(), None, Fit::Contain);
+                Some(&preview.texture)
+            } else { None };
             // The main output goes first; recording reads only it back.
             let main = (self.full_readback || recording).then(|| (self.patch.outputs().first().copied().unwrap_or(PATCH), &self.main.texture, size));
             let others = self.outputs.iter().filter(|_| self.full_readback).map(|(id, tex)| (*id, &tex.texture, size));
             let request = Request {
                 frame: self.frame,
                 rendered: now,
-                atlas: previews.then_some((&self.atlas.texture, tiles)),
-                preview: previews.then_some(&self.main_preview.texture),
+                atlas,
+                preview,
                 outputs: main.into_iter().chain(others).collect(),
             };
-            self.readback[set].copy(&self.gpu.device, &mut encoder, request);
-        }
+            self.readback[set].copy(&self.gpu.device, &mut encoder, request)
+        } else { false };
         self.gpu.queue.submit([encoder.finish()]);
         if copied { self.readback[set].map(); }
         let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         if let Ok(mut queue) = self.events.lock() { queue.extend(events); }
         self.frame_times.push(now);
         self.frame_times.retain(|t| now.duration_since(*t) < Duration::from_secs(1));
+        self.collect(frames, now);
         self.frame += 1;
-        self.collect(frames);
     }
 
     fn run_shader(&mut self, id: ModuleId, def: &ModuleDef, values: &[f32], time: f64, size: [u32; 2], encoder: &mut wgpu::CommandEncoder) {
@@ -944,7 +960,7 @@ impl Renderer {
         }
     }
 
-    /// Grades each Output module's input into its image, and the main one into the preview.
+    /// Grades each Output module's input into its full-resolution image.
     fn draw_outputs(&mut self, encoder: &mut wgpu::CommandEncoder) {
         let ids = self.patch.outputs();
         let size = self.size();
@@ -965,13 +981,12 @@ impl Renderer {
                 _ => clear(encoder, &target.view, if mode == 2.0 { constant * grade[0] } else { 0.0 }),
             }
         }
-        self.gpu.blitter.blit(encoder, &self.main.view, self.main.size, self.main_preview.target(), None, Fit::Contain);
     }
 
     /// Draws every module output into the atlas, in plan order.
     fn draw_previews(&mut self, encoder: &mut wgpu::CommandEncoder) -> Vec<PortKey> {
         let mut tiles = Vec::new();
-        let atlas = self.atlas.target();
+        let atlas = self.atlas.get_or_insert_with(|| main_texture(&self.gpu.device, ATLAS)).target();
         for id in &self.order {
             let (Some(module), Some(slot)) = (self.patch.module(*id), self.slots.get(id)) else { continue };
             for k in 0..module.def.outputs.len() as u8 {
@@ -995,12 +1010,13 @@ impl Renderer {
         tiles
     }
 
-    /// Sends the bundles of every finished readback, oldest first.
-    fn collect(&mut self, frames: &async_channel::Sender<FrameBundle>) {
+    /// Sends finished readbacks, oldest first, or a UI update without images.
+    fn collect(&mut self, frames: &async_channel::Sender<FrameBundle>, now: Instant) {
+        let idle = self.readback.iter().all(|set| !set.busy());
         let mut order = [0usize, 1];
         order.sort_by_key(|&s| self.readback[s].copied_frame().unwrap_or(u64::MAX));
         for set in order {
-            let Some(images) = self.readback[set].collect() else { continue };
+            let Some(images) = self.readback[set].collect(self.module_previews, self.show_main_preview) else { continue };
             // The main output comes first; it is the one recorded.
             if let (Some(recorder), Some((_, main)), true) = (&mut self.recorder, images.outputs.first(), images.frame >= self.record_from) {
                 if [main.width(), main.height()] == [recorder.format.width, recorder.format.height] {
@@ -1012,32 +1028,42 @@ impl Renderer {
                 self.push_event(EngineEvent::RecordingStopped { path: recorder.path.clone(), error: Some(error) });
                 recorder.finish();
             }
-            let events = self.events.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
-            let bundle = FrameBundle {
-                outputs: images.outputs,
-                main_preview: images.main_preview,
-                previews: images.previews,
-                // Control values, and the loudness of each sound, for meters and lit jacks.
-                controls: self.patch.modules.iter().flat_map(|m| {
-                    let slot = self.slots.get(&m.id);
-                    m.def.outputs.iter().enumerate().filter(|(_, port)| port.kind == PortKind::Control)
-                        .filter_map(move |(k, _)| slot.and_then(|s| s.control(k as u8)).map(|value| ((m.id, k as u8), value)))
-                }).chain(self.sounds.iter().map(|(key, sound)| {
-                    (*key, sound.iter().fold(0.0f32, |peak, [l, r]| peak.max(l.abs()).max(r.abs())).min(1.0))
-                })).collect(),
-                media: self.slots.iter().filter_map(|(&id, slot)| match &slot.instance {
-                    Instance::Source { module, .. } => module.media_state().map(|state| (id, state)),
-                    _ => None,
-                }).collect(),
-                stats: Stats { fps: self.frame_times.len() as f32, frame_ms: self.frame_ms, frame: images.frame, input: self.input_level },
-                events,
-            };
-            if let Err(error) = frames.try_send(bundle) {
-                let bundle = error.into_inner();
-                if let Ok(mut queue) = self.events.lock() {
-                    let newer = std::mem::replace(&mut *queue, bundle.events);
-                    queue.extend(newer);
-                }
+            self.send_bundle(frames, images);
+        }
+        // With no copies to wait for, keep the UI's usual every-other-frame cadence.
+        if idle && self.frame % 2 == 0 {
+            self.send_bundle(frames, Images {
+                frame: self.frame, rendered: now, outputs: Vec::new(), main_preview: None, previews: Vec::new(),
+            });
+        }
+    }
+
+    fn send_bundle(&self, frames: &async_channel::Sender<FrameBundle>, images: Images) {
+        let events = self.events.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
+        let bundle = FrameBundle {
+            outputs: images.outputs,
+            main_preview: images.main_preview,
+            previews: images.previews,
+            // Control values, and the loudness of each sound, for meters and lit jacks.
+            controls: self.patch.modules.iter().flat_map(|m| {
+                let slot = self.slots.get(&m.id);
+                m.def.outputs.iter().enumerate().filter(|(_, port)| port.kind == PortKind::Control)
+                    .filter_map(move |(k, _)| slot.and_then(|s| s.control(k as u8)).map(|value| ((m.id, k as u8), value)))
+            }).chain(self.sounds.iter().map(|(key, sound)| {
+                (*key, sound.iter().fold(0.0f32, |peak, [l, r]| peak.max(l.abs()).max(r.abs())).min(1.0))
+            })).collect(),
+            media: self.slots.iter().filter_map(|(&id, slot)| match &slot.instance {
+                Instance::Source { module, .. } => module.media_state().map(|state| (id, state)),
+                _ => None,
+            }).collect(),
+            stats: Stats { fps: self.frame_times.len() as f32, frame_ms: self.frame_ms, frame: images.frame, input: self.input_level },
+            events,
+        };
+        if let Err(error) = frames.try_send(bundle) {
+            let bundle = error.into_inner();
+            if let Ok(mut queue) = self.events.lock() {
+                let newer = std::mem::replace(&mut *queue, bundle.events);
+                queue.extend(newer);
             }
         }
     }

@@ -107,8 +107,8 @@ pub fn tile_rect(index: usize) -> [u32; 4] {
 }
 
 pub struct ReadbackSet {
-    atlas: Readback,
-    preview: Readback,
+    atlas: Option<Readback>,
+    preview: Option<Readback>,
     outputs: HashMap<ModuleId, Readback>,
     copied: Option<Copied>,
 }
@@ -125,23 +125,27 @@ pub struct Request<'a> {
 }
 
 impl ReadbackSet {
-    pub fn new(device: &wgpu::Device) -> Self {
-        Self { atlas: Readback::new(device, ATLAS), preview: Readback::new(device, MAIN_PREVIEW), outputs: HashMap::new(), copied: None }
+    pub fn new() -> Self {
+        Self { atlas: None, preview: None, outputs: HashMap::new(), copied: None }
     }
 
     pub fn busy(&self) -> bool { self.copied.is_some() }
 
-    /// Records the copies; call [`ReadbackSet::map`] after the submit.
-    pub fn copy(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, request: Request<'_>) {
+    /// Records the copies and returns whether there is anything to map after submit.
+    pub fn copy(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, request: Request<'_>) -> bool {
         let mut atlas_rows = 0;
         let mut keys = Vec::new();
         if let Some((texture, tiles)) = request.atlas {
             let rows = (tiles.len() as u32).div_ceil(TILES_PER_ROW) * TILE[1];
-            if rows > 0 { self.atlas.copy(encoder, texture, rows); }
+            if rows > 0 {
+                self.atlas.get_or_insert_with(|| Readback::new(device, ATLAS)).copy(encoder, texture, rows);
+            }
             atlas_rows = rows;
             keys = tiles;
         }
-        if let Some(texture) = request.preview { self.preview.copy(encoder, texture, MAIN_PREVIEW[1]); }
+        if let Some(texture) = request.preview {
+            self.preview.get_or_insert_with(|| Readback::new(device, MAIN_PREVIEW)).copy(encoder, texture, MAIN_PREVIEW[1]);
+        }
         // Buffers of outputs no longer read back go, so closing the windows frees them.
         self.outputs.retain(|id, _| request.outputs.iter().any(|(o, _, _)| o == id));
         for &(id, texture, size) in &request.outputs {
@@ -149,28 +153,42 @@ impl ReadbackSet {
             if buffer.size != size { *buffer = Readback::new(device, size); }
             buffer.copy(encoder, texture, size[1]);
         }
+        if atlas_rows == 0 && request.preview.is_none() && request.outputs.is_empty() { return false; }
         self.copied = Some(Copied { frame: request.frame, rendered: request.rendered, keys, atlas_rows, preview: request.preview.is_some(),
             outputs: request.outputs.iter().map(|(id, _, _)| *id).collect(), ticket: Arc::default() });
+        true
     }
 
     /// Starts mapping what [`ReadbackSet::copy`] recorded.
     pub fn map(&self) {
         let Some(copied) = &self.copied else { return };
-        if copied.atlas_rows > 0 { self.atlas.map(&copied.ticket); }
-        if copied.preview { self.preview.map(&copied.ticket); }
+        if copied.atlas_rows > 0 { self.atlas.as_ref().expect("atlas copied").map(&copied.ticket); }
+        if copied.preview { self.preview.as_ref().expect("preview copied").map(&copied.ticket); }
         for id in &copied.outputs { if let Some(buffer) = self.outputs.get(id) { buffer.map(&copied.ticket); } }
     }
 
     pub fn copied_frame(&self) -> Option<u64> { self.copied.as_ref().map(|c| c.frame) }
 
+    /// Releases disabled preview buffers without copying pixels once their maps finish.
+    fn collect_preview(buffer: &mut Option<Readback>, rows: u32, enabled: bool) -> Option<image::RgbaImage> {
+        if !enabled {
+            if let Some(buffer) = buffer.take() && rows > 0 { buffer.buffer.unmap(); }
+            return None;
+        }
+        if rows == 0 { return None; }
+        buffer.as_ref()?.read(rows)
+    }
+
     /// The images, once every buffer mapped.
-    pub fn collect(&mut self) -> Option<Images> {
-        let copied = self.copied.as_ref()?;
-        if copied.ticket.remaining.load(Ordering::Acquire) > 0 { return None; }
-        let copied = self.copied.take()?;
+    pub fn collect(&mut self, modules: bool, main: bool) -> Option<Images> {
+        if self.copied.as_ref().is_some_and(|c| c.ticket.remaining.load(Ordering::Acquire) > 0) { return None; }
+        let copied = self.copied.take();
+        let atlas_rows = copied.as_ref().map_or(0, |c| c.atlas_rows);
+        let preview_rows = if copied.as_ref().is_some_and(|c| c.preview) { MAIN_PREVIEW[1] } else { 0 };
+        let atlas = Self::collect_preview(&mut self.atlas, atlas_rows, modules);
+        let main_preview = Self::collect_preview(&mut self.preview, preview_rows, main);
+        let copied = copied?;
         let failed = copied.ticket.failed.load(Ordering::Acquire);
-        let atlas = (copied.atlas_rows > 0).then(|| self.atlas.read(copied.atlas_rows)).flatten();
-        let main_preview = copied.preview.then(|| self.preview.read(MAIN_PREVIEW[1])).flatten();
         let outputs = copied.outputs.iter().filter_map(|id| {
             let buffer = self.outputs.get(id)?;
             Some((*id, buffer.read(buffer.size[1])?))

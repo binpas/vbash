@@ -5,20 +5,22 @@ use gpui_kit::{
     point, px, size, AnyWindowHandle, App, AppContext, Bounds, Entity, Point, ScrollDelta, TestAppContext, Window, WindowBounds,
     WindowOptions,
 };
-use vbash_core::{def::Family, patch::{Edit, MidiBinding, ModuleId, VIDEO_INTO_CONTROL}};
+use vbash_core::{def::Family, patch::{Edit, MidiBinding, ModuleId, MORPH_SLOT, PATCH, VIDEO_INTO_CONTROL}};
 use vbash_engine::MidiEvent;
 
 use super::{bind_keys, controls::Owner, window::VbashWindow};
 use crate::session::{Command, Session};
 
-fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<VbashWindow>) {
+fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<VbashWindow>) { open_width(cx, 1440.) }
+
+fn open_width(cx: &mut TestAppContext, width: f32) -> (AnyWindowHandle, Entity<VbashWindow>) {
     let modules = std::env::temp_dir().join(format!("vbash-ui-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&modules);
     cx.update(|cx| {
         gpui_kit::init(cx);
         bind_keys(cx);
         // Tall enough to show the whole module library without scrolling.
-        let bounds = Bounds { origin: Point::default(), size: size(px(1440.), px(4000.)) };
+        let bounds = Bounds { origin: Point::default(), size: size(px(width), px(4000.)) };
         let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() };
         let session = Session::new(None, modules, None);
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| VbashWindow::new(session, window, cx))).expect("open test window")
@@ -53,6 +55,76 @@ fn library_drags_add_modules_and_jacks_patch(cx: &mut TestAppContext) {
     assert_eq!(read(cx, &main, |s| s.patch.cables.len()), 1);
     act(cx, handle, |window, cx| window.click("jack-2-in-0", cx));
     assert_eq!(read(cx, &main, |s| s.patch.cables.len()), 0);
+}
+
+#[gpui_kit::test]
+fn module_displays_toggle_without_hiding_dense_controls(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let (model, inputs, outputs, slots) = read(cx, &main, |s| {
+        let def = s.registry.get("model").unwrap();
+        let inputs = def.input_jacks().count();
+        let outputs = def.outputs.len();
+        let slots = (0..def.slot_count()).map(|slot| {
+            let prefix = if def.slot_spec(slot).choices.is_empty() { "knob" } else { "choice" };
+            format!("{prefix}-1-{slot}")
+        }).collect::<Vec<_>>();
+        (def, inputs, outputs, slots)
+    });
+    send(cx, handle, &main, Command::Edit(Edit::Add { kind: model, position: None }));
+    act(cx, handle, |window, cx| {
+        window.click("pane-library-close", cx);
+        window.click("pane-inspector-close", cx);
+        window.click("pane-preview-close", cx);
+        window.render_frame(cx);
+        let panel = window.find("module-panel-1").bounds();
+        let mut ids = slots;
+        ids.extend((0..inputs).map(|k| format!("jack-1-in-{k}")));
+        ids.extend((0..outputs).map(|k| format!("jack-1-out-{k}")));
+        ids.push("setting-1-path-open".into());
+        for on in [false, true, false] {
+            assert_eq!(window.try_find("module-display-1").is_some_and(|element| element.visible()), on);
+            assert_eq!(window.find("module-panel-1").bounds(), panel);
+            for id in &ids {
+                let element = window.find(gpui_kit::SharedString::from(id.clone()));
+                let bounds = element.bounds();
+                assert!(element.visible() && bounds.top() >= panel.top() && bounds.bottom() <= panel.bottom()
+                    && bounds.left() >= panel.left() && bounds.right() <= panel.right(), "{id} clipped: {bounds:?} in {panel:?}");
+            }
+            window.click("module-displays-toggle", cx);
+        }
+    });
+    assert!(!read(cx, &main, |s| s.patch.modules[0].collapsed));
+}
+
+#[gpui_kit::test]
+fn rack_drag_snaps_rows_and_wheel_reveals_later_panels(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let ramps = read(cx, &main, |s| s.registry.get("ramps").unwrap());
+    send(cx, handle, &main, Command::Edit(Edit::Add { kind: ramps.clone(), position: None }));
+    act(cx, handle, |window, cx| {
+        window.render_frame(cx);
+        let before = window.find("module-panel-1").bounds();
+        let pitch = before.size.height + px(8.);
+        let grip = window.find("module-1").bounds().center();
+        window.drag(grip, grip + point(px(0.), pitch), cx);
+        let after = window.find("module-panel-1").bounds();
+        assert_eq!(after.origin, before.origin + point(px(0.), pitch));
+        assert_eq!(after.size, before.size);
+    });
+
+    for _ in 0..14 { send(cx, handle, &main, Command::Edit(Edit::Add { kind: ramps.clone(), position: None })); }
+    act(cx, handle, |window, cx| {
+        window.render_frame(cx);
+        let last = window.find("module-panel-15");
+        assert!(!last.visible());
+        let start = last.bounds();
+        window.scroll("patch-board", ScrollDelta::Pixels(point(px(0.), px(-4000.))), cx);
+        let last = window.find("module-panel-15");
+        assert!(last.visible());
+        let end = last.bounds();
+        assert!(end.origin.x < start.origin.x);
+        assert_eq!(end.origin.y, start.origin.y);
+    });
 }
 
 #[gpui_kit::test]
@@ -199,4 +271,104 @@ fn find_module_adds_the_first_match_on_enter(cx: &mut TestAppContext) {
         window.press("enter", cx);
     });
     assert_eq!(kinds(cx, &main), [(1, "ramps".to_owned())]);
+}
+
+#[gpui_kit::test]
+fn morph_slider_moves_scene_time_and_still_supports_learning(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| window.click("scene-morph-slider", cx));
+    assert!((read(cx, &main, |s| s.patch.morph_seconds) - 5.0).abs() < 0.25);
+    act(cx, handle, |window, cx| window.press(&command("z"), cx));
+    assert_eq!(read(cx, &main, |s| s.patch.morph_seconds), 0.0);
+    act(cx, handle, |window, cx| {
+        window.click("scene-morph-slider", cx);
+        window.click("midi-learn", cx);
+        window.click("scene-morph", cx);
+    });
+    assert_eq!(read(cx, &main, |s| s.learn), Some((PATCH, MORPH_SLOT)));
+    send(cx, handle, &main, Command::Midi(MidiEvent::cc(0, 21, 127)));
+    send(cx, handle, &main, Command::LearnMode(false));
+    send(cx, handle, &main, Command::Midi(MidiEvent::cc(0, 21, 0)));
+    assert_eq!(read(cx, &main, |s| s.patch.morph_seconds), 0.0);
+}
+
+#[gpui_kit::test]
+fn binary_choice_switches_immediately_in_both_directions(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let kind = read(cx, &main, |s| s.registry.get("keyer").unwrap());
+    let slot = kind.params.iter().position(|param| param.name == "invert").unwrap();
+    let switch = gpui_kit::SharedString::from(format!("choice-1-{slot}"));
+    send(cx, handle, &main, Command::Edit(Edit::Add { kind, position: None }));
+    for expected in [1.0, 0.0] {
+        act(cx, handle, |window, cx| window.click(switch.clone(), cx));
+        assert_eq!(read(cx, &main, |s| s.patch.modules[0].values[slot]), expected);
+    }
+}
+
+#[gpui_kit::test]
+fn built_in_faceplates_align_controls_and_keep_patch_points_inside_the_plate(cx: &mut TestAppContext) {
+    let (handle, main) = open_width(cx, 2400.);
+    let defs = read(cx, &main, |s| s.registry.entries.values()
+        .filter(|entry| entry.file.is_none()).filter_map(|entry| entry.def.clone()).collect::<Vec<_>>());
+    act(cx, handle, |window, cx| window.click("module-displays-toggle", cx));
+
+    for def in defs {
+        send(cx, handle, &main, Command::Edit(Edit::Add { kind: def.clone(), position: None }));
+        let module = read(cx, &main, |s| s.patch.modules[0].id);
+        let id = module.0;
+        let panel_id = gpui_kit::SharedString::from(format!("module-panel-{id}"));
+
+        for collapsed in [false, true] {
+            if collapsed { send(cx, handle, &main, Command::Edit(Edit::Collapse(module, true))); }
+            act(cx, handle, |window, cx| {
+                window.render_frame(cx);
+                let panel = window.find(panel_id.clone()).bounds();
+                let inside = |key: &str, element: gpui_kit::test::ElementSnapshot| {
+                    let bounds = element.bounds();
+                    assert!(element.visible() && bounds.top() >= panel.top() && bounds.bottom() <= panel.bottom()
+                        && bounds.left() >= panel.left() && bounds.right() <= panel.right(),
+                        "{}: {key} clipped: {bounds:?} in {panel:?}", def.name);
+                    bounds.center()
+                };
+                let mut cv_y = None;
+                for (direction, count) in [("in", def.input_jacks().count()), ("out", def.outputs.len())] {
+                    let mut previous: Option<Point<gpui_kit::Pixels>> = None;
+                    for j in 0..count {
+                        let key = gpui_kit::SharedString::from(format!("jack-{id}-{direction}-{j}"));
+                        inside(&key, window.find(key.clone()));
+                        let center = inside(&key, window.within(key.clone()).find("socket"));
+                        if !collapsed && direction == "in" && j >= def.inputs.len() {
+                            assert_eq!(center.y, *cv_y.get_or_insert(center.y), "{}: {key} CV socket off row", def.name);
+                        } else {
+                            if let Some(prior) = previous && center.x > prior.x {
+                                assert_eq!(center.y, prior.y, "{}: {key} socket off row", def.name);
+                            }
+                            previous = Some(center);
+                        }
+                    }
+                }
+
+                if !collapsed {
+                    let slot_center = |slot, prefix| {
+                        let key = gpui_kit::SharedString::from(format!("{prefix}-{id}-{slot}"));
+                        inside(&key, window.find(key.clone()))
+                    };
+                    let mut previous: Option<Point<gpui_kit::Pixels>> = None;
+                    for (slot, param) in def.params.iter().enumerate().filter(|(_, p)| !p.cv) {
+                        let center = slot_center(slot, if param.choices.is_empty() { "knob" } else { "choice" });
+                        if let Some(prior) = previous && center.x > prior.x {
+                            assert_eq!(center.y, prior.y, "{}: {} off the control row", def.name, param.label);
+                        }
+                        previous = Some(center);
+                    }
+                    for (cv, (slot, param)) in def.cv_params().enumerate() {
+                        let base = slot_center(slot, "knob");
+                        let amount = slot_center(def.params.len() + cv, "knob");
+                        assert_eq!(base.y, amount.y, "{}: {} base and amount are misaligned", def.name, param.label);
+                    }
+                }
+            });
+        }
+        send(cx, handle, &main, Command::Edit(Edit::Remove(module)));
+    }
 }

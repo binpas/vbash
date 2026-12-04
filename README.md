@@ -32,6 +32,8 @@ nothing else to install.
 vbash renders with Vulkan, Metal or Direct3D 12. `vbash --check-media` reports whether every media plugin it needs is
 present.
 
+The Linux AppImage bundles GLib's SELinux library; you do not need to install SELinux to run vbash.
+
 ### Updates
 
 Once a day, at startup, vbash looks for a newer release; when there is one, the status bar offers it. **Update and
@@ -45,23 +47,37 @@ vbash never updates without being asked, and holds back while recording or while
 ## Getting started
 
 1. **File ▸ Open Example** opens a ready-made patch. `hello` is a good first look; `audio` reacts to music.
-2. Add modules by clicking or dragging them from the library on the left, typing in its search field (**Ctrl+F**, then
-   Enter), or right-clicking the board.
-3. Drag from an output jack to an input jack to patch a cable; click a patched input to unplug it. Jack colours tell the
-   signals apart:
+2. Add modules by clicking or dragging from the docked library, searching (**Ctrl+F**, then Enter), or right-clicking
+   empty rack space. Drag a module by its title; the outline shows where the whole faceplate will land.
+3. Patch from a shaded **OUTPUT** group to a signal input or to a knob's CV socket. Click a patched input to unplug it.
+   Jack colours tell the signals apart:
    - **violet** mono: greyscale video, also used as a control voltage;
    - **cyan** rgb: colour video;
    - **yellow** control: one value per frame (LFOs, audio levels, MIDI, OSC);
    - **orange** audio: sound, which only connects to other audio jacks.
-4. A knob with a CV jack below it can be driven by a cable. Its small **amt** knob sets how far, and which way, the
-   signal pushes it; the knob shades the stretch it's being pushed through.
-5. The **Output** module's image is the main output, shown top right. **Output** in the top bar opens it in a window;
-   choose a display in the module to put it fullscreen there (**F** toggles fullscreen, **Escape** leaves it).
-6. **Record** writes `vbash-DATE-TIME.mp4` to your Videos folder. **Record from start** rewinds each media file to its
-   loop start first.
+   Wire colors are distinct at each module regardless of signal type. **Wires** or **Ctrl+K** cycles full, 30% and hidden;
+   you can still patch while the wires are hidden.
+4. CV sockets sit with the knobs they modulate. The small **amt** knob controls how far, and in which direction, the
+   signal pushes the main knob.
+5. **Main Preview** shows the Output module's image. **Output** in the top bar opens the separate performance windows;
+   choose a display in the module to use it fullscreen (**F** toggles fullscreen, **Escape** leaves it).
+6. **Record** writes `vbash-DATE-TIME.mp4` to your Videos folder. Tick **From start** beside it to restart each Media
+   module at its own loop-in point (or the beginning). Patched Play gates still control playback.
 
 Click a module to select it: the inspector on the right shows what it does, what's bound to it, and buttons to duplicate,
 reset, collapse or delete it. Right-click a module for the same actions.
+
+### Rack workspace
+
+Faceplates snap to fixed-height rows. Taller windows show up to three full rows. Wheel over empty rack space, swipe
+horizontally, or use the bottom scrollbar to reach modules farther right.
+
+The controls fit on the faceplate without scrolling. Switches are dim when off and blue when on. **Displays** in the
+toolbar or **View ▸ Module Displays** turns on faceplate previews and meters, off by default. Turning them off skips
+module thumbnail rendering and GPU readback; it does not change the patch, Main Preview, performance outputs, or recordings.
+
+The Library, Inspector, and Main Preview each have a pop-out and close button. Floating panes can be docked again;
+use **View** to bring back a closed pane. Click a module in the floating library or use its search and press Enter to add it.
 
 ### Media transport
 
@@ -79,6 +95,9 @@ the loop start, and **End** pulses on each wrap.
 - any microphone or line input.
 
 The meter in the status bar shows the input's level while something in the patch listens to it.
+
+On Linux, patch monitoring requests a short playback buffer to reduce speaker lag after seeks and loop wraps.
+Audio-device latency can still vary.
 
 ### MIDI, OSC and scenes
 
@@ -102,7 +121,8 @@ On macOS, use Cmd where this says Ctrl. **Help ▸ Keyboard Shortcuts** lists th
 | Ctrl+F | Find a module to add |
 | Ctrl+D / Delete / Ctrl+M | Duplicate, delete, collapse the selected module |
 | Ctrl+1…8 / Ctrl+Shift+1…8 | Recall, store a scene |
-| Ctrl+R / Ctrl+Shift+R | Record, record from start |
+| Ctrl+R / Ctrl+Shift+R | Start or stop recording, toggle From start |
+| Ctrl+K | Cycle wires: full, 30%, hidden |
 | Ctrl+Shift+O | Output windows on or off |
 | Ctrl+L | MIDI learn |
 | Ctrl+B / Ctrl+I | Show or hide the library, the inspector |
@@ -185,9 +205,11 @@ make test     # every crate's tests; the GPU tests need a Vulkan driver (Mesa's 
 ./build/vbash examples/hello.vbash
 ```
 
-The workspace has three crates: `crates/core` (module definitions, the patch and its file format), `crates/engine` (the
-wgpu renderer, media, audio and recording, on its own thread) and `crates/app` (the GPUI interface). Installers are built
-by [`.github/workflows/build.yml`](.github/workflows/build.yml) with the scripts in [`packaging`](packaging).
+On Linux, `make smoke` captures an isolated Xvfb screenshot (Python Xlib and ImageMagick). `make test-media`
+generates fixtures and routes playback to a temporary PulseAudio/PipeWire null sink.
+
+Installers are built by [`.github/workflows/build.yml`](.github/workflows/build.yml) with the scripts in
+[`packaging`](packaging).
 
 ## License
 

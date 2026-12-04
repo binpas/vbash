@@ -54,6 +54,7 @@ pub fn run(patch: Option<PathBuf>) {
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions { title: Some("vbash".into()), ..Default::default() }),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))),
+            window_min_size: Some(size(px(760.), px(500.))),
             app_id: Some(APP_ID.into()),
             ..Default::default()
         };

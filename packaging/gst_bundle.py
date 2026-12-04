@@ -117,12 +117,12 @@ def bundle_windows(exe: Path, gst: Path, crt: Path | None) -> list[Path]:
     return roots
 
 
-# Linux: ldd lists every library a file loads; the base system's stay out, as in other AppImages.
+# Linux: ldd lists every library a file loads. Exclude base/driver libraries, not optional distro integrations.
 
 SYSTEM = re.compile(r"^(linux-vdso|ld-linux.*|libc|libm|libmvec|libdl|libpthread|librt|libresolv|libutil|libanl|libgcc_s|"
                     r"libstdc\+\+|libGL\w*|libEGL|libOpenGL|libgbm|libdrm\w*|libvulkan|libX[\w-]+|libxcb[\w-]*|"
                     r"libxkbcommon[\w-]*|libwayland-\w+|libasound|libpulse[\w-]*|libjack|libpipewire[\w.-]*|libudev|"
-                    r"libsystemd|libdbus-1|libfontconfig|libfreetype|libexpat|libz|libuuid|libmount|libblkid|libselinux|"
+                    r"libsystemd|libdbus-1|libfontconfig|libfreetype|libexpat|libz|libuuid|libmount|libblkid|"
                     r"libcap)\.so")
 
 

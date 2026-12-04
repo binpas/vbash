@@ -22,6 +22,7 @@ const MIN_LOOP: f64 = 0.020;
 
 pub(super) struct MediaTransport {
     module: ModuleId,
+    id: SharedString,
     play_id: SharedString,
     seek_id: SharedString,
     time_id: SharedString,
@@ -33,9 +34,12 @@ pub(super) struct MediaTransport {
 }
 
 impl MediaTransport {
+    pub const WIDTH: f32 = 160.0;
+
     pub fn new(module: ModuleId, cx: &App) -> Self {
         let id = |control| SharedString::from(format!("media-{control}-{}", module.0));
         Self {
+            id: id("transport"),
             module, play_id: id("play"), seek_id: id("seek"), time_id: id("time"),
             in_id: id("mark-in"), out_id: id("mark-out"), reset_id: id("loop-reset"),
             scrub: Rc::default(), focus: cx.focus_handle(),
@@ -81,7 +85,7 @@ impl MediaTransport {
                     }
                 })))
             .child(self.track(duration, shown, state, cx)).test_support();
-        div().w(px(160.)).mx_auto().flex().flex_col()
+        div().id(self.id.clone()).test_support().w(px(Self::WIDTH)).flex_none().flex().flex_col()
             .child(div().flex().items_center().justify_between().gap_1()
                 .child(button(self.play_id.clone(), if playing { "Pause" } else { "Play" }).xsmall()
                     .on_click(sender(cx, move || transport(MediaAction::SetPlaying(!playing)))))

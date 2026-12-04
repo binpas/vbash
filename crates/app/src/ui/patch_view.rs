@@ -6,25 +6,28 @@
 //! library onto the board, or by their grip to position them.
 
 mod board;
+mod rack;
 
-use std::{cell::{Cell, RefCell}, collections::HashMap, rc::Rc, sync::Arc};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}, rc::Rc, sync::Arc};
 
-use board::{Board, Surface};
+use board::Surface;
+use rack::Rack;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    canvas, div, img, point, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, DispatchPhase, Div, Hsla, MouseButton,
+    canvas, div, hsla, img, point, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, DispatchPhase, Div, Hsla, MouseButton,
     MouseDownEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, SharedString, Stateful, StyleRefinement, Window,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{button::{Button, ButtonVariants}, tooltip::Tooltip, ActiveTheme, Selectable, Sizable, Theme};
+use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, tooltip::Tooltip, ActiveTheme, Selectable, Sizable, Theme};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use vbash_core::{
     def::{Category, Family, ModuleDef, Native, PortKind, Scale, SettingDef, SettingKind, SlotSpec, PROGRAM_ACTIONS},
-    patch::{Edit, Module, ModuleId, Patch},
+    patch::{Cable, Edit, Module, ModuleId, Patch, MAX_CABLES},
 };
+use vbash_engine::registry::Entry;
 
 use super::{
-    controls::{button, dim, sender, Choice, Knob, KnobLearn, Owner, TextField},
+    controls::{button, control_cell, dim, panel_label, sender, Choice, Knob, KnobLearn, Owner, TextField},
     images::PreviewImages,
     media_transport::{LOOP_KEY, MediaTransport},
     menus::{DeleteModule, DuplicateModule, FindModule, ResetModule, ToggleCollapsed},
@@ -34,34 +37,96 @@ use super::{
 use crate::session::{Command, Session};
 
 const JACK: f32 = 22.0;
-/// Width of one knob column plus its gap.
-const COLUMN: f32 = 88.0;
-/// Rack ears and the panel's side padding.
-const PANEL_EDGES: f32 = 40.0;
-/// The narrowest faceplate: room for the preview.
-const MIN_FACE: f32 = 176.0;
-const PREVIEW: [f32; 2] = [160.0, 90.0];
-const RGB_CABLES: [u32; 3] = [0xff4fd8, 0x39d98a, 0x1ec8ff];
+const JACK_WIDTH: f32 = 66.0;
+const JACK_COLUMNS: usize = 7;
+const DIAL_WIDTH: f32 = 76.0;
+const DIAL_DIAMETER: f32 = 30.0;
+const CV_DIAL_WIDTH: f32 = 36.0;
+const FACE_GAP: f32 = 4.0;
+const FACE_PAD: f32 = 6.0;
+const CV_PAD: f32 = 3.0;
+const CV_WIDTH: f32 = 2.0 * CV_DIAL_WIDTH + 2.0 + 2.0 * CV_PAD;
+const SETTINGS_WIDTH: f32 = 140.0;
+/// Two 18 px rack ears, the panel border and the body's side padding.
+const PANEL_EDGES: f32 = 38.0 + 2.0 * FACE_PAD;
+const PREVIEW: [f32; 2] = [112.0, 63.0];
+const WIRE_PALETTE: [u32; 12] = [
+    0xff4ea3, 0x38ddea, 0xffbf3f, 0x887aff, 0x62da6a, 0xff7745,
+    0x529bff, 0xd68ffa, 0xb5d950, 0xf5a7bc, 0x24be99, 0xffe385,
+];
 const RGB_JACK: u32 = 0x1ec8ff;
 const MONO: u32 = 0xb38cff;
 pub(super) const CONTROL: u32 = 0xffd23f;
 const AUDIO: u32 = 0xff7a45;
 
-fn columns(def: &ModuleDef) -> usize { def.params.len().clamp(2, 4) }
-
-fn panel_width(def: &ModuleDef) -> Pixels {
-    px((columns(def) as f32 * COLUMN).max(MIN_FACE) + PANEL_EDGES)
+/// Width of a section with one row of equal cells; zero cells means no section.
+const fn bank_width(count: usize, cell: f32) -> f32 {
+    if count == 0 { 0.0 } else { count as f32 * (cell + FACE_GAP) - FACE_GAP + 2.0 * FACE_PAD }
 }
 
-/// Every program has a, b, c and speed: four knob columns.
-fn program_width() -> Pixels { px((4.0 * COLUMN).max(MIN_FACE) + PANEL_EDGES) }
+fn jack_bank_width(count: usize) -> f32 {
+    if count == 0 { 0.0 } else { bank_width(count.min(JACK_COLUMNS), JACK_WIDTH).max(58.0) }
+}
+
+fn adjacent_width(left: f32, right: f32) -> f32 {
+    left + right + if left > 0.0 && right > 0.0 { FACE_GAP } else { 0.0 }
+}
+
+fn patch_bay_width(inputs: usize, outputs: usize) -> f32 {
+    adjacent_width(jack_bank_width(inputs), jack_bank_width(outputs))
+}
+
+fn dial_bank_width(def: &ModuleDef, cv: usize) -> f32 {
+    // Two rows fit under the header if there's no CV, no settings, and just
+    // one row of signal jacks. Taller combinations put every dial on one row.
+    let rows = if cv == 0 && def.settings.is_empty() && def.inputs.len().max(def.outputs.len()) <= JACK_COLUMNS { 2 } else { 1 };
+    bank_width((def.params.len() - cv).div_ceil(rows), DIAL_WIDTH)
+}
+
+fn settings_width(def: &ModuleDef) -> f32 {
+    if panel_settings(def).next().is_some() { SETTINGS_WIDTH } else { 0.0 }
+}
+
+fn panel_width(def: &ModuleDef) -> Pixels {
+    let cv = def.cv_params().count();
+    let dials = dial_bank_width(def, cv);
+    let settings = settings_width(def);
+    let signal = patch_bay_width(def.inputs.len(), def.outputs.len());
+    let top = if cv == 0 { dials.max(settings) } else { adjacent_width(adjacent_width(dials, settings), signal) };
+    let face = adjacent_width(visual_width(def), top).max(PREVIEW[0] + 2.0 * FACE_PAD)
+        .max(bank_width(cv, CV_WIDTH)).max(signal).max(jack_bank_width(def.inputs.len() + cv));
+    px(face + PANEL_EDGES)
+}
+
+/// Reserve the largest available plate in each family so programs can swap in place.
+pub(super) fn program_widths(entries: &BTreeMap<String, Entry>) -> [Option<Pixels>; Family::ALL.len()] {
+    let mut widths = [None; Family::ALL.len()];
+    for entry in entries.values() {
+        let Some(def) = &entry.def else { continue };
+        let Some(family) = def.family else { continue };
+        let width = panel_width(def);
+        let widest = &mut widths[family as usize];
+        *widest = Some(widest.map_or(width, |previous: Pixels| previous.max(width)));
+    }
+    widths
+}
 
 /// A module being dragged: a new one from the library, a random program of a family, or one on the board.
 #[derive(Clone)]
 pub(super) enum ModuleDrag {
     New(Arc<ModuleDef>),
-    Program(Family),
-    Existing { id: ModuleId, name: SharedString },
+    Program(Family, Pixels),
+    Existing { id: ModuleId, name: SharedString, width: Pixels },
+}
+
+impl ModuleDrag {
+    fn footprint(&self) -> (Option<ModuleId>, Pixels) {
+        match self {
+            Self::New(def) => (None, panel_width(def)),
+            Self::Program(_, width) => (None, *width),
+            Self::Existing { id, width, .. } => (Some(*id), *width),
+        }
+    }
 }
 
 impl Render for ModuleDrag {
@@ -69,7 +134,7 @@ impl Render for ModuleDrag {
         let theme = cx.theme();
         let name = match self {
             Self::New(def) => SharedString::from(def.name.clone()),
-            Self::Program(family) => family.label().into(),
+            Self::Program(family, _) => family.label().into(),
             Self::Existing { name, .. } => name.clone(),
         };
         div().px_3().py_1().rounded_sm().bg(theme.secondary).border_1().border_color(palette::orange(theme))
@@ -105,7 +170,7 @@ fn ear(theme: &Theme) -> Div {
 /// A faceplate between two ears. `border` marks selection or a drop target.
 fn plate(body: impl IntoElement, border: Hsla, theme: &Theme) -> Div {
     div().flex().border_1().border_color(border).rounded_sm().bg(theme.secondary).overflow_hidden()
-        .child(ear(theme)).child(div().flex_1().min_w_0().child(body)).child(ear(theme))
+        .child(ear(theme)).child(div().h_full().flex_1().min_w_0().child(body)).child(ear(theme))
 }
 
 fn kind_color(kind: PortKind) -> Hsla {
@@ -128,15 +193,90 @@ pub(super) fn jack_legend(cx: &App) -> AnyElement {
 /// A jack: its module, whether it is an output, and its index.
 type JackKey = (ModuleId, bool, u8);
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum CableMode {
+    #[default]
+    Full,
+    Dim,
+    Hidden,
+}
+
+impl CableMode {
+    pub(super) fn next(self) -> Self {
+        match self { Self::Full => Self::Dim, Self::Dim => Self::Hidden, Self::Hidden => Self::Full }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self { Self::Full => "Wires: Full", Self::Dim => "Wires: 30%", Self::Hidden => "Wires: Off" }
+    }
+
+    fn opacity(self) -> f32 {
+        match self { Self::Full => 1.0, Self::Dim => 0.3, Self::Hidden => 0.0 }
+    }
+}
+
+/// Greedy edge coloring. Both endpoints share a mask for incoming and outgoing wires, including self-patches.
+fn wire_colors(cables: &[Cable]) -> Vec<(Cable, Hsla)> {
+    const WORDS: usize = MAX_CABLES.div_ceil(u64::BITS as usize);
+    let mut used = HashMap::<ModuleId, [u64; WORDS]>::new();
+    cables.iter().map(|&cable| {
+        let (a, b) = (cable.from.0, cable.to.0);
+        let a_used = *used.entry(a).or_default();
+        let b_used = used.entry(b).or_default();
+        let (word, bit) = a_used.iter().zip(b_used.iter()).enumerate().find_map(|(word, (a, b))| {
+            let free = !(a | b);
+            (free != 0).then(|| (word, free.trailing_zeros() as usize))
+        }).expect("each earlier cable uses at most one color");
+        b_used[word] |= 1 << bit;
+        used.entry(a).or_default()[word] |= 1 << bit;
+        let index = word * u64::BITS as usize + bit;
+        let color = WIRE_PALETTE.get(index).map_or_else(
+            || hsla((index as f32 * 0.618_034).fract(), 0.68, [0.44, 0.59, 0.72][index % 3], 1.0),
+            |&hex| rgb(hex).into(),
+        );
+        (cable, color)
+    }).collect()
+}
+
 /// Device names for the camera settings.
 #[derive(Default)]
 pub(super) struct Devices {
     pub cameras: Vec<String>,
 }
 
-/// A black 160×90 preview with the image fitted inside.
+fn show_monitor(def: &ModuleDef) -> bool {
+    !def.outputs.is_empty() || def.native() == Some(Native::Output)
+}
+
+fn show_meters(def: &ModuleDef) -> bool {
+    // Output keeps its picture even though its only output jack is a gate.
+    def.native() != Some(Native::Output) && def.outputs.first().is_some_and(|first|
+        matches!(first.kind, PortKind::Control | PortKind::Audio) && def.outputs.iter().all(|port| port.kind == first.kind))
+}
+
+/// Reserve the same width whether displays are enabled or not.
+fn visual_width(def: &ModuleDef) -> f32 {
+    if def.native() == Some(Native::Media) { return MediaTransport::WIDTH + 2.0 * FACE_PAD; }
+    if !show_monitor(def) { return 0.0; }
+    let width = if show_meters(def) { PREVIEW[0].max(def.outputs.len() as f32 * 24.0 + 8.0) } else { PREVIEW[0] };
+    width + 2.0 * FACE_PAD
+}
+
+fn face_section(label: &'static str, theme: &Theme) -> Div {
+    div().flex().flex_col().gap(px(FACE_GAP)).p(px(FACE_PAD)).rounded_sm().bg(theme.foreground.opacity(0.04))
+        .child(div().text_size(px(10.)).line_height(px(14.)).font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(theme.foreground).truncate().child(label))
+}
+
+fn jack_bank(count: usize, output: bool, theme: &Theme) -> Div {
+    face_section(if output { "OUTPUT" } else { "INPUT" }, theme)
+        .w(px(jack_bank_width(count))).flex_none()
+        .when(output, |bank| bank.bg(theme.primary.opacity(0.17)))
+}
+
+/// The engine's 160×90 preview fitted into its display window.
 fn preview(image: Option<Arc<gpui_kit::RenderImage>>) -> Div {
-    div().w(px(PREVIEW[0])).h(px(PREVIEW[1])).flex_none().mx_auto().bg(rgb(0x000000))
+    div().w(px(PREVIEW[0])).h(px(PREVIEW[1])).flex_none().rounded_sm().overflow_hidden().bg(rgb(0x000000))
         .children(image.map(|image| img(image).size_full().object_fit(ObjectFit::Contain)))
 }
 
@@ -148,9 +288,9 @@ fn meters(def: &ModuleDef, id: ModuleId, images: &PreviewImages, theme: &Theme) 
         div().flex_1().min_w_0().h_full().flex().flex_col().items_center().gap_0p5()
             .child(div().w(px(10.)).flex_1().flex().flex_col().justify_end().rounded_sm().bg(theme.foreground.opacity(0.08))
                 .child(div().w_full().h(gpui_kit::relative(value)).rounded_sm().bg(kind_color(port.kind))))
-            .child(div().w_full().text_xs().text_center().truncate().text_color(theme.muted_foreground).child(port.name.clone()))
+            .child(div().w_full().text_xs().text_center().truncate().text_color(theme.foreground).child(port.name.clone()))
     });
-    div().w(px(PREVIEW[0])).h(px(PREVIEW[1])).flex_none().mx_auto().flex().gap_0p5().p_1().rounded_sm().bg(rgb(0x000000))
+    div().w_full().h(px(PREVIEW[1])).flex_none().flex().gap_0p5().p_1().rounded_sm().bg(theme.background)
         .children(bars)
 }
 
@@ -170,7 +310,11 @@ fn knobs(module: &Module, cx: &mut App) -> Vec<Option<Knob>> {
         let step = if spec.integer && spec.scale == Scale::Linear { 1.0 / f64::from(spec.max - spec.min) } else { 0.0 };
         let knob = Knob::new(cx, 0.0, 1.0, step, move |unit| value_text(spec, spec.from_unit(unit as f32)),
             move |unit| Command::Edit(Edit::SetParam { module: id, slot: slot as u16, value: spec.from_unit(unit as f32) }));
-        Some(if slot >= def.params.len() { knob.compact() } else { knob })
+        Some(if slot >= def.params.len() || def.params[slot].cv {
+            knob.with_size(22.0, CV_DIAL_WIDTH)
+        } else {
+            knob.with_size(DIAL_DIAMETER, DIAL_WIDTH)
+        })
     }).collect()
 }
 
@@ -184,6 +328,7 @@ pub(super) fn binding_label(patch: &Patch, module: ModuleId, slot: u16) -> Optio
 struct Controls {
     id: ModuleId,
     def: Arc<ModuleDef>,
+    width: Pixels,
     knobs: Vec<Option<Knob>>,
     /// Text fields for the `Text` and `Lines` settings, by setting key.
     fields: Vec<(String, TextField)>,
@@ -216,11 +361,13 @@ fn fields<V: Owner>(module: &Module, window: &mut Window, cx: &mut Context<V>) -
 
 pub(super) struct PatchView {
     controls: Vec<Controls>,
-    surface: Surface,
+    rack: Rack,
     /// Jack centres of the current frame, in window coordinates, recorded at prepaint.
     jacks: Rc<RefCell<HashMap<JackKey, Point<Pixels>>>>,
     /// The output a cable is being dragged from, until the mouse button goes up.
     dragging: Rc<Cell<Option<(ModuleId, u8)>>>,
+    pub(super) cable_mode: CableMode,
+    wires: Rc<Vec<(Cable, Hsla)>>,
     /// The output jack under the pointer, which the panel previews.
     pointed_output: Rc<Cell<Option<(ModuleId, u8)>>>,
     /// The module clicked last: the Edit menu, its shortcuts and the inspector act on it.
@@ -231,7 +378,8 @@ pub(super) struct PatchView {
 
 impl PatchView {
     pub fn new() -> Self {
-        Self { controls: Vec::new(), surface: Surface::default(), jacks: Rc::default(), dragging: Rc::default(),
+        Self { controls: Vec::new(), rack: Rack::default(), jacks: Rc::default(), dragging: Rc::default(),
+            cable_mode: CableMode::default(), wires: Rc::default(),
             pointed_output: Rc::default(), selected: Rc::default(), menu_at: Rc::default() }
     }
 
@@ -249,54 +397,60 @@ impl PatchView {
         self.controls = modules.iter().map(|m| match old.iter().position(|c| c.id == m.id && Arc::ptr_eq(&c.def, &m.def)) {
             Some(k) => old.swap_remove(k),
             None => Controls {
-                id: m.id, def: m.def.clone(), knobs: knobs(m, cx), fields: fields(m, window, cx),
+                id: m.id, def: m.def.clone(), width: panel_width(&m.def), knobs: knobs(m, cx), fields: fields(m, window, cx),
                 transport: (m.def.native() == Some(Native::Media)).then(|| MediaTransport::new(m.id, cx)),
             },
         }).collect();
     }
 
     pub fn render<V: Owner>(&mut self, session: &Session, images: &PreviewImages, open: &Option<SharedString>, devices: &Devices,
-        window: &mut Window, cx: &mut Context<V>) -> AnyElement
+        window: &mut Window, cx: &mut Context<V>, show_displays: bool) -> AnyElement
     {
         self.sync(session, window, cx);
         self.jacks.borrow_mut().clear();
+        let cables = &session.patch.cables;
+        if self.cable_mode.opacity() > 0.0 && self.wires.iter().map(|(cable, _)| cable).ne(cables) {
+            self.wires = Rc::new(wire_colors(cables));
+        }
         let theme = cx.theme().clone();
+        let families = program_widths(&session.registry.entries);
         let panels = session.patch.modules.iter().zip(&self.controls)
-            .map(|(module, controls)| (module.id, module.position,
-                self.module(module, controls, session, images, open, devices, &theme, window, cx)))
+            .map(|(module, controls)| {
+                let width = module.def.family.and_then(|family| families[family as usize])
+                    .map_or(controls.width, |width| width.max(controls.width));
+                (module.id, module.position, width,
+                    self.module(module, controls, width, session, images, open, devices, &theme, window, cx, show_displays))
+            })
             .collect::<Vec<_>>();
-        let empty = panels.is_empty();
-        let surface = self.surface.clone();
-        let content = div().relative().flex_none().px_2().pt_2().pb(px(64.))
-            .child(Board::new(panels, surface.clone()))
-            .when(empty, |content| content.child(div().absolute().top_2().left_2()
-                .child(dim("Drag modules here from the library, or right-click to add one.", cx))))
-            .child(self.cables(session, &theme));
+        let rack = self.rack.clone();
+        let surface = rack.surface.clone();
         let (selected, menu_at) = (self.selected.clone(), self.menu_at.clone());
-        let add_menu = add_menu(session, surface.clone(), menu_at.clone(), cx);
-        div().id("patch-board").test_support()
-            .size_full().min_w_0().overflow_scroll().rounded_md().border_1().border_color(theme.border).bg(theme.foreground.opacity(0.03))
-            .child(content)
+        let add_menu = add_menu(session, families, surface.clone(), menu_at.clone(), cx);
+        rack.render(window, cx, panels, self.cables(&theme),
+            dim("Drag modules here from the library, or right-click to add one.", cx))
             // Before the panels see the press: a press on a panel selects it again, one on the board clears.
             .capture_any_mouse_down(cx.listener(move |_: &mut V, event: &MouseDownEvent, _, cx| {
                 menu_at.set(event.position);
                 if selected.take().is_some() { cx.notify(); }
             }))
-            .drag_over::<ModuleDrag>(highlight)
             .on_drop(cx.listener(move |this: &mut V, drag: &ModuleDrag, window, cx| {
                 let mouse = window.mouse_position();
+                let (_, width) = drag.footprint();
                 match drag {
                     ModuleDrag::New(def) => {
-                        let position = Some(surface.new_position(mouse, panel_width(def)));
+                        let position = surface.new_position(mouse, width);
+                        if let Some(at) = position { rack.reveal(at, width); }
                         this.send(Command::Edit(Edit::Add { kind: def.clone(), position }), window, cx);
                     }
-                    ModuleDrag::Program(family) => {
-                        let position = Some(surface.new_position(mouse, program_width()));
+                    ModuleDrag::Program(family, _) => {
+                        let position = surface.new_position(mouse, width);
+                        if let Some(at) = position { rack.reveal(at, width); }
                         this.send(Command::AddProgram { family: *family, position }, window, cx);
                     }
                     ModuleDrag::Existing { id, .. } => {
-                        for (id, position) in surface.move_panel(*id, mouse).unwrap_or_default() {
-                            this.send(Command::Edit(Edit::Arrange(id, position)), window, cx);
+                        for (module, position) in surface.move_panel(*id, mouse).unwrap_or_default() {
+                            if module == *id { rack.reveal(position, width); }
+                            this.send(Command::Edit(Edit::Arrange(module, position)), window, cx);
                         }
                     }
                 }
@@ -307,13 +461,13 @@ impl PatchView {
 
     /// One module panel.
     #[allow(clippy::too_many_arguments)]
-    fn module<V: Owner>(&self, module: &Module, controls: &Controls, session: &Session, images: &PreviewImages,
-        open: &Option<SharedString>, devices: &Devices, theme: &Theme, window: &Window, cx: &mut Context<V>) -> AnyElement
+    fn module<V: Owner>(&self, module: &Module, controls: &Controls, width: Pixels, session: &Session, images: &PreviewImages,
+        open: &Option<SharedString>, devices: &Devices, theme: &Theme, window: &Window, cx: &mut Context<V>, show_displays: bool) -> AnyElement
     {
         let (id, def, knobs) = (module.id, &module.def, &controls.knobs);
         let collapsed = module.collapsed;
         let color = palette::category(def.category);
-        let surface = self.surface.clone();
+        let surface = self.rack.surface.clone();
         let grip = div().flex().gap(px(2.)).children((0..2).map(|_| div().flex().flex_col().gap(px(2.))
             .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(theme.foreground.opacity(0.35))))));
         let title = div().id(SharedString::from(format!("module-{}", id.0))).test_support()
@@ -322,10 +476,10 @@ impl PatchView {
             .child(div().min_w_0().truncate().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(color)
                 .child(def.family.map_or_else(|| def.name.clone(), |f| format!("{} · {}", f.label(), def.name))))
             .on_mouse_down(MouseButton::Left, move |event, _, _| surface.grab(id, event.position))
-            .on_drag(ModuleDrag::Existing { id, name: def.name.clone().into() }, |drag, _, _, cx| cx.new(|_| drag.clone()));
+            .on_drag(ModuleDrag::Existing { id, name: def.name.clone().into(), width }, |drag, _, _, cx| cx.new(|_| drag.clone()));
         let collapse = Button::new(SharedString::from(format!("module-collapse-{}", id.0))).ghost().xsmall()
             .icon(if collapsed { IconName::ChevronDown } else { IconName::ChevronUp })
-            .tooltip(if collapsed { "Expand" } else { "Collapse to the jacks" })
+            .tooltip(if collapsed { "Expand" } else { "Collapse to patch points" })
             .on_click(sender(cx, move || Command::Edit(Edit::Collapse(id, !collapsed))));
         let remove = Button::new(SharedString::from(format!("module-remove-{}", id.0))).ghost().xsmall()
             .icon(IconName::Close).tooltip("Remove")
@@ -352,85 +506,85 @@ impl PatchView {
                 .selected(session.cc_learn == Some(id)).tooltip("Move a control: its CC and channel set this module's")
                 .on_click(sender(cx, move || Command::LearnCc(id)))
         });
-        // The main Output shows the graded main image; the others show what feeds them.
-        let image = if def.native() == Some(Native::Output) {
-            if session.patch.outputs().first() == Some(&id) { images.main_preview() }
-            else { session.patch.source((id, 0)).and_then(|source| images.get(source)) }
-        } else {
-            let output = self.pointed_output.get().filter(|(m, _)| *m == id).map_or(0, |(_, k)| k);
-            (!def.outputs.is_empty()).then(|| images.get((id, output))).flatten()
-        };
-        let show_preview = !def.outputs.is_empty() || def.native() == Some(Native::Output);
-        // The Output keeps its picture, though its only output (rec) is a control value.
-        let metered = def.native() != Some(Native::Output) && def.outputs.first().is_some_and(|first|
-            matches!(first.kind, PortKind::Control | PortKind::Audio) && def.outputs.iter().all(|p| p.kind == first.kind));
         let learn = |slot: usize| KnobLearn {
             pick: session.learning.then_some(Command::LearnTarget(id, slot as u16)),
             target: session.learn == Some((id, slot as u16)),
             binding: binding_label(&session.patch, id, slot as u16),
         };
-        // Where a control signal on a param's CV jack pushes it, as a knob position, by the engine's rule: the knob
-        // plus amount × signal × range. Video on the jack varies across the picture, so it shows none.
-        let pushed = |param: usize| -> Option<f64> {
-            let k = def.cv_params().position(|(i, _)| i == param)?;
-            let source = session.patch.source((id, (def.inputs.len() + k) as u8))?;
-            if session.patch.output_kind(source)? != PortKind::Control { return None; }
-            let signal = images.control(source)?;
-            let p = &def.params[param];
-            let amount = def.amount_slot(param).map_or(0.0, |slot| module.values[slot]);
-            let value = (module.values[param] + amount * signal * (p.max - p.min)).clamp(p.min, p.max);
-            Some(f64::from(def.slot_spec(param).to_unit(value)))
-        };
-        let dials = def.params.iter().enumerate().filter(|_| !collapsed).map(|(slot, param)| {
+        let dial = |slot: usize, compact: bool, pushed, cx: &mut Context<V>| {
+            let param = &def.params[slot];
             let value = module.values[slot];
             match &knobs[slot] {
-                Some(knob) => knob.render(format!("knob-{}-{slot}", id.0), param.label.clone(), param.label.clone(),
-                    f64::from(def.slot_spec(slot).to_unit(value)), pushed(slot), learn(slot), window, cx).into_any_element(),
+                Some(knob) => {
+                    let label = if compact { "Base".into() } else { SharedString::from(param.label.clone()) };
+                    knob.render(format!("knob-{}-{slot}", id.0), label, param.label.clone(),
+                        f64::from(def.slot_spec(slot).to_unit(value)), pushed, learn(slot), window, cx).into_any_element()
+                }
                 None => {
-                    let current = param.choices.get(value.round() as usize).cloned().unwrap_or_default();
-                    let options = param.choices.iter().map(|c| SharedString::from(c.clone())).collect();
-                    let choice = Choice::new(format!("choice-{}-{slot}", id.0), current, options)
-                        .render(open, cx, move |this: &mut V, k, window, cx| {
-                            this.send(Command::Edit(Edit::SetParam { module: id, slot: slot as u16, value: k as f32 }), window, cx);
-                        });
-                    div().w(px(84.)).flex().flex_col().items_center().gap_0p5()
-                        .child(div().text_xs().text_color(theme.muted_foreground).child(param.label.clone()))
-                        .child(choice).into_any_element()
+                    let key = SharedString::from(format!("choice-{}-{slot}", id.0));
+                    let pick = move |this: &mut V, k: usize, window: &mut Window, cx: &mut Context<V>| {
+                        this.send(Command::Edit(Edit::SetParam { module: id, slot: slot as u16, value: k as f32 }), window, cx);
+                    };
+                    let choice = match param.choices.as_slice() {
+                        [a, b] if a.eq_ignore_ascii_case("off") && b.eq_ignore_ascii_case("on") => Some(1),
+                        [a, b] if a.eq_ignore_ascii_case("on") && b.eq_ignore_ascii_case("off") => Some(0),
+                        _ => None,
+                    };
+                    let control = if let Some(on) = choice {
+                        let checked = value.round() as usize == on;
+                        div().id(key).test_support()
+                            .child(Switch::new("toggle").xsmall().checked(checked)
+                                .accessibility_label(param.label.clone())
+                                .tooltip(format!("{}: {}", param.label, if checked { "On" } else { "Off" }))
+                                .on_change(cx.listener(move |this: &mut V, checked: &bool, window, cx| {
+                                    pick(this, if *checked { on } else { 1 - on }, window, cx);
+                                }))).into_any_element()
+                    } else {
+                        let current = param.choices.get(value.round() as usize).cloned().unwrap_or_default();
+                        let options = param.choices.iter().map(|c| SharedString::from(c.clone())).collect();
+                        Choice::new(key, current, options).render(open, cx, pick)
+                    };
+                    control_cell(DIAL_WIDTH, DIAL_DIAMETER + 6.0, param.label.clone(), control, cx).into_any_element()
                 }
             }
-        }).collect::<Vec<_>>();
-        let inputs = def.input_jacks().enumerate().map(|(j, (name, kind))| {
-            // A control value or sound into a jack lights it, like the output it comes from.
-            let source = session.patch.source((id, j as u8));
-            let glow = source.filter(|s| matches!(session.patch.output_kind(*s), Some(PortKind::Control | PortKind::Audio)))
+        };
+        // A control value or sound into a jack lights it, like the output it comes from.
+        let incoming = |j: u8| {
+            let source = session.patch.source((id, j));
+            let kind = source.and_then(|s| session.patch.output_kind(s));
+            let glow = source.filter(|_| matches!(kind, Some(PortKind::Control | PortKind::Audio)))
                 .and_then(|s| images.control(s));
-            let jack = self.jack((id, false, j as u8), name, kind, source.is_some(), glow, theme, cx);
-            let amount = j.checked_sub(def.inputs.len()).and_then(|k| def.cv_params().nth(k)).and_then(|(param, _)| def.amount_slot(param));
-            match amount.filter(|_| !collapsed).and_then(|slot| knobs[slot].as_ref().map(|knob| (slot, knob))) {
-                Some((slot, knob)) => div().flex().flex_col().items_center()
-                    .child(jack)
-                    .child(knob.render(format!("knob-{}-{slot}", id.0), "amt", format!("{name} CV amount"),
-                        f64::from(def.slot_spec(slot).to_unit(module.values[slot])), None, learn(slot), window, cx))
-                    .into_any_element(),
-                None => jack,
-            }
-        }).collect::<Vec<_>>();
-        let outputs = def.outputs.iter().enumerate()
-            .map(|(k, port)| self.jack((id, true, k as u8), &port.name, port.kind, false, images.control((id, k as u8)), theme, cx))
-            .collect::<Vec<_>>();
-        let jacks = div().flex().flex_col().gap_1().pt_1()
-            .when(!inputs.is_empty(), |jacks| jacks.child(div().flex().flex_wrap().gap_1().children(inputs)))
-            .when(!outputs.is_empty(), |jacks| jacks.child(div().flex().flex_wrap().gap_1().children(outputs)));
+            (source.is_some(), kind, glow)
+        };
+        let cv_count = def.cv_params().count();
+        let inputs = if collapsed { def.inputs.len() + cv_count } else { def.inputs.len() };
+        let have_jacks = inputs > 0 || !def.outputs.is_empty();
+        let jacks = div().flex_none().flex().self_start().items_start().gap(px(FACE_GAP))
+            .when(collapsed, |bay| bay.w_full().flex_wrap())
+            .when(inputs > 0, |bay| bay.child(jack_bank(inputs, false, theme)
+                .child(div().flex().flex_wrap().gap(px(FACE_GAP)).children(def.input_jacks().take(inputs).enumerate().map(|(j, (name, kind))| {
+                    let (patched, _, glow) = incoming(j as u8);
+                    self.jack((id, false, j as u8), name, None, kind, patched, glow, theme, cx)
+                })))))
+            .when(!def.outputs.is_empty(), |bay| bay.child(jack_bank(def.outputs.len(), true, theme)
+                .child(div().flex().flex_wrap().gap(px(FACE_GAP)).children(def.outputs.iter().enumerate().map(|(j, port)|
+                    self.jack((id, true, j as u8), &port.name, None, port.kind, false, images.control((id, j as u8)), theme, cx))))));
         // A failed reload of the module's file shows here while the last good version runs.
         let error = session.registry.entries.get(&module.kind).and_then(|e| e.error.clone())
             .or_else(|| session.module_errors.get(&id).cloned());
-        let header = div().flex().items_center().gap_1().py_1()
+        let header = div().flex_none().flex().items_center().gap_1().py_1()
             .child(title).children(programs).children(learn_cc).child(collapse).child(remove);
-        let body = div().flex().flex_col().gap_1().px_1().pb_1().child(header);
-        // Folded, a panel keeps its jacks so its cables still land.
+        let body = div().flex().flex_col().gap(px(FACE_GAP)).px(px(FACE_PAD)).pb(px(FACE_PAD)).child(header);
+        let error = error.map(|error| {
+            let error = SharedString::from(error);
+            div().id("module-error").min_w_0().text_xs().line_height(px(13.)).text_color(theme.danger).truncate()
+                .child(error.clone()).tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx))
+        });
+        let content_id = SharedString::from(format!("module-content-{}", id.0));
+        // Folded panels keep every socket, in jack order, so their cables still land.
         let body = if collapsed {
             if let Some(transport) = &controls.transport { transport.cancel_scrub(); }
-            body.child(jacks)
+            body.when(have_jacks, |body| body.child(jacks)).children(error.map(|error| div().id(content_id).child(error)))
         } else {
             let transport = controls.transport.as_ref().and_then(|transport| {
                 let Some(state) = images.media(id) else {
@@ -440,17 +594,75 @@ impl PatchView {
                 let saved_range = module.settings.get(LOOP_KEY).is_some_and(|value| !value.is_empty());
                 Some(transport.render(state, saved_range, window, cx))
             });
-            body.when(show_preview, |body| body.child(if metered { meters(def, id, images, theme) } else { preview(image) }))
-                .children(transport)
-                .child(div().mx_auto().grid().grid_cols(columns(def) as u16).gap_x_1().gap_y_2().children(dials))
-                .child(jacks)
-                .children(self.settings(module, &controls.fields, open, devices, cx))
-        }.children(error.map(|error| div().text_xs().text_color(theme.danger).child(error)));
+            let display = (show_displays && show_monitor(def)).then(|| {
+                let display = if show_meters(def) {
+                    meters(def, id, images, theme)
+                } else {
+                    let image = if def.native() == Some(Native::Output) {
+                        // The main Output shows the graded image; the others show what feeds them.
+                        if session.patch.outputs().first() == Some(&id) { images.main_preview() }
+                        else { session.patch.source((id, 0)).and_then(|source| images.get(source)) }
+                    } else {
+                        let output = self.pointed_output.get().filter(|(m, _)| *m == id).map_or(0, |(_, k)| k);
+                        images.get((id, output))
+                    };
+                    preview(image)
+                };
+                display.id(SharedString::from(format!("module-display-{}", id.0))).test_support()
+            });
+            let visual = (display.is_some() || transport.is_some()).then(|| {
+                div().w(px(visual_width(def))).flex_none().flex().flex_col().items_center().gap(px(FACE_GAP))
+                    .p(px(FACE_PAD)).rounded_sm().bg(theme.foreground.opacity(0.04))
+                    .children(display).children(transport)
+            });
+            let dial_width = dial_bank_width(def, cv_count);
+            let setting_width = settings_width(def);
+            let dials = (dial_width > 0.0).then(|| face_section("CONTROLS", theme).w(px(dial_width)).flex_none()
+                .child(div().flex().flex_wrap().items_start().gap(px(FACE_GAP)).children(
+                    def.params.iter().enumerate().filter(|(_, param)| !param.cv).map(|(slot, _)| dial(slot, false, None, cx)))));
+            let settings = self.settings(module, &controls.fields, open, devices, cx)
+                .map(|settings| face_section("SETTINGS", theme).w(px(setting_width)).flex_none().child(settings));
+            let content = div().id(content_id).flex().flex_col().gap(px(FACE_GAP));
+            let top = div().flex().items_start().gap(px(FACE_GAP));
+            let content = if cv_count == 0 {
+                let details = (dials.is_some() || settings.is_some()).then(|| {
+                    div().flex_none().flex().flex_col().gap(px(FACE_GAP)).children(dials).children(settings)
+                });
+                content.when(visual.is_some() || details.is_some(), |content| content.child(top.children(visual).children(details)))
+                    .when(have_jacks, |content| content.child(jacks))
+            } else {
+                let top = top.children(visual).children(dials).children(settings).when(have_jacks, |top| top.child(jacks));
+                let cards = def.input_jacks().enumerate().skip(def.inputs.len()).zip(def.cv_params()).enumerate()
+                    .map(|(cv, ((j, (name, kind)), (slot, param)))| {
+                        let (patched, source_kind, glow) = incoming(j as u8);
+                        let amount = def.params.len() + cv;
+                        // A scalar CV moves the dial; a video signal varies across the image.
+                        let pushed = glow.filter(|_| source_kind == Some(PortKind::Control)).map(|signal| {
+                            let value = (module.values[slot] + module.values[amount] * signal * (param.max - param.min))
+                                .clamp(param.min, param.max);
+                            f64::from(def.slot_spec(slot).to_unit(value))
+                        });
+                        let base = dial(slot, true, pushed, cx);
+                        let jack = self.jack((id, false, j as u8), name, Some(&param.label), kind, patched, glow, theme, cx);
+                        let amount_dial = knobs[amount].as_ref().expect("CV amounts are dials")
+                            .render(format!("knob-{}-{amount}", id.0), "Amt", format!("{name} CV amount"),
+                                f64::from(def.slot_spec(amount).to_unit(module.values[amount])), None, learn(amount), window, cx);
+                        div().w(px(CV_WIDTH)).flex_none().flex().flex_col().items_center().gap(px(FACE_GAP))
+                            .p(px(CV_PAD)).rounded_sm().bg(theme.foreground.opacity(0.06))
+                            .child(div().flex().items_start().gap(px(2.)).child(base).child(amount_dial))
+                            .child(jack)
+                    });
+                let modulation = face_section("CV INPUT", theme).w(px(bank_width(cv_count, CV_WIDTH))).self_start()
+                    .child(div().flex().gap(px(FACE_GAP)).children(cards));
+                content.child(top).child(modulation)
+            };
+            body.child(content.children(error))
+        };
         let focused = session.learn.is_some_and(|(m, _)| m == id);
         let border = if focused { theme.ring } else if self.selected.get() == Some(id) { theme.primary } else { theme.border };
-        let stripe = div().h(px(3.)).bg(color);
+        let stripe = div().h(px(3.)).flex_none().bg(color);
         let selected = self.selected.clone();
-        plate(div().flex().flex_col().child(stripe).child(body), border, theme).w(panel_width(def))
+        plate(div().h_full().flex().flex_col().child(stripe).child(body), border, theme).w(width).h(board::PANEL_HEIGHT)
             .id(SharedString::from(format!("module-panel-{}", id.0))).test_support()
             // After the board's capture cleared the selection.
             .capture_any_mouse_down(cx.listener(move |_: &mut V, _: &MouseDownEvent, _, cx| {
@@ -488,12 +700,12 @@ impl PatchView {
                 SettingKind::File { title, extensions } => {
                     let name = std::path::Path::new(&current).file_name().map_or("No file".into(), |n| n.to_string_lossy().into_owned());
                     let (title, extensions) = (title.clone(), extensions.clone());
-                    div().flex().items_center().gap_2()
-                        .child(button(format!("setting-{}-{key}-open", id.0), "Open…")
+                    div().flex().items_center().gap(px(FACE_GAP))
+                        .child(button(format!("setting-{}-{key}-open", id.0), "Open…").primary().outline().flex_none()
                             .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| {
                                 this.pick_file(id, key.clone(), title.clone(), extensions.clone(), window, cx);
                             })))
-                        .child(div().text_xs().truncate().child(name))
+                        .child(div().min_w_0().text_xs().truncate().child(name))
                         .into_any_element()
                 }
                 SettingKind::Text | SettingKind::Lines => match fields.iter().find(|(k, _)| *k == key) {
@@ -536,8 +748,8 @@ impl PatchView {
     /// and unplug on click.
     /// `glow`, a control value, lights the socket in its colour.
     #[allow(clippy::too_many_arguments)]
-    fn jack<V: Owner>(&self, key: JackKey, name: &str, kind: PortKind, patched: bool, glow: Option<f32>, theme: &Theme,
-        cx: &mut Context<V>) -> AnyElement
+    fn jack<V: Owner>(&self, key: JackKey, name: &str, caption: Option<&str>, kind: PortKind, patched: bool, glow: Option<f32>,
+        theme: &Theme, cx: &mut Context<V>) -> AnyElement
     {
         let (id, output, index) = key;
         let jacks = self.jacks.clone();
@@ -546,18 +758,19 @@ impl PatchView {
             None if patched => theme.foreground.opacity(0.15),
             None => gpui_kit::transparent_black(),
         };
-        let socket = div().size(px(JACK)).flex_none().rounded_full().border_2().border_color(kind_color(kind)).bg(fill)
+        let socket = div().id("socket").test_support().size(px(JACK)).flex_none().rounded_full().border_2().border_color(kind_color(kind)).bg(fill)
             .child(canvas(move |bounds, _, _| { jacks.borrow_mut().insert(key, bounds.center()); }, |_, _, _, _| {}).size_full());
         let element_id = format!("jack-{}-{}-{index}", id.0, if output { "out" } else { "in" });
-        let jack = div().id(SharedString::from(element_id)).test_support().w(px(48.)).flex().flex_col().items_center().gap_0p5()
-            .rounded_sm().border_1().border_color(gpui_kit::transparent_black())
-            .child(socket)
-            .child(div().w_full().text_xs().text_center().truncate().text_color(theme.muted_foreground).child(name.to_owned()));
-        // Labels truncate, so the tooltip names the jack in full: (i) input, (o) output.
+        let width = if caption.is_some() { CV_WIDTH - 2.0 * CV_PAD } else { JACK_WIDTH };
+        let text = caption.unwrap_or(name);
+        let label = panel_label(text.replace('_', " "), if output { theme.foreground } else { theme.muted_foreground });
+        let jack = div().id(SharedString::from(element_id)).test_support().w(px(width)).flex_none()
+            .flex().flex_col().items_center().gap(px(2.)).rounded_sm().border_1().border_color(gpui_kit::transparent_black())
+            .child(socket).child(label);
         let tip = SharedString::from(match (output, patched) {
-            (true, _) => format!("{name} (o)"),
-            (false, true) => format!("{name} (i): click to unplug"),
-            (false, false) => format!("{name} (i)"),
+            (true, _) => format!("{text} (output)"),
+            (false, true) => format!("{text} (input): click to unplug"),
+            (false, false) => format!("{text} (input)"),
         });
         let jack = jack.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
         if output {
@@ -585,22 +798,21 @@ impl PatchView {
 
     /// The cable overlay: one cable into each patched input. It has no
     /// listeners, so the jacks under it take the mouse.
-    fn cables(&self, session: &Session, theme: &Theme) -> impl IntoElement {
-        let patch = &session.patch;
-        let wires = patch.cables.iter().enumerate().map(|(k, c)| {
-            let color: Hsla = match patch.output_kind(c.from) {
-                Some(PortKind::Rgb) => rgb(RGB_CABLES[k % RGB_CABLES.len()]).into(),
-                Some(kind) => kind_color(kind),
-                None => theme.foreground,
-            };
-            ((c.from.0, true, c.from.1), (c.to.0, false, c.to.1), color)
-        }).collect::<Vec<(JackKey, JackKey, Hsla)>>();
+    fn cables(&self, theme: &Theme) -> impl IntoElement {
+        let opacity = self.cable_mode.opacity();
+        let wires = (opacity > 0.0).then(|| self.wires.clone());
         let (jacks, dragging) = (self.jacks.clone(), self.dragging.clone());
         let ring = theme.ring;
         canvas(|_, _, _| {}, move |_, _, window, cx| {
             let ends = jacks.borrow();
-            for (from, to, color) in &wires {
-                if let (Some(&a), Some(&b)) = (ends.get(from), ends.get(to)) { paint_cable(a, b, color.opacity(0.9), window); }
+            if let Some(wires) = &wires {
+                for (wire, color) in wires.iter() {
+                    let from = (wire.from.0, true, wire.from.1);
+                    let to = (wire.to.0, false, wire.to.1);
+                    if let (Some(&a), Some(&b)) = (ends.get(&from), ends.get(&to)) {
+                        paint_cable(a, b, color.opacity(opacity), window);
+                    }
+                }
             }
             if let Some(&a) = dragging.get().filter(|_| cx.has_active_drag()).and_then(|(id, out)| ends.get(&(id, true, out))) {
                 paint_cable(a, window.mouse_position(), ring, window);
@@ -623,7 +835,7 @@ fn paint_cable(a: Point<Pixels>, b: Point<Pixels>, color: Hsla, window: &mut Win
 }
 
 /// The board's right-click menu: every module by category, added where the menu opened.
-fn add_menu<V: Owner>(session: &Session, surface: Surface, at: Rc<Cell<Point<Pixels>>>, cx: &Context<V>)
+fn add_menu<V: Owner>(session: &Session, families: [Option<Pixels>; Family::ALL.len()], surface: Surface, at: Rc<Cell<Point<Pixels>>>, cx: &Context<V>)
     -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static
 {
     let view = cx.entity().downgrade();
@@ -634,7 +846,6 @@ fn add_menu<V: Owner>(session: &Session, surface: Surface, at: Rc<Cell<Point<Pix
             .collect::<Vec<_>>();
         (category.label(), defs)
     }).filter(|(_, defs)| !defs.is_empty()).collect();
-    let families: Vec<Family> = Family::ALL.into_iter().filter(|&f| !session.registry.family(f).is_empty()).collect();
     move |menu, window, cx| {
         let mut menu = menu.menu("Find Module…", Box::new(FindModule)).separator();
         for (label, defs) in &groups {
@@ -643,7 +854,7 @@ fn add_menu<V: Owner>(session: &Session, surface: Surface, at: Rc<Cell<Point<Pix
                 for def in &defs {
                     let (def, view, surface, at) = (def.clone(), view.clone(), surface.clone(), at.clone());
                     menu = menu.item(PopupMenuItem::new(def.name.clone()).on_click(move |_, window, cx| {
-                        let position = Some(surface.new_position(at.get(), panel_width(&def)));
+                        let position = surface.new_position(at.get(), panel_width(&def));
                         let cmd = Command::Edit(Edit::Add { kind: def.clone(), position });
                         let _ = view.update(cx, |this, cx| this.send(cmd, window, cx));
                     }));
@@ -651,13 +862,13 @@ fn add_menu<V: Owner>(session: &Session, surface: Surface, at: Rc<Cell<Point<Pix
                 menu
             });
         }
-        if !families.is_empty() {
-            let (families, view, surface, at) = (families.clone(), view.clone(), surface.clone(), at.clone());
+        if families.iter().any(Option::is_some) {
+            let (view, surface, at) = (view.clone(), surface.clone(), at.clone());
             menu = menu.submenu("Programs", window, cx, move |mut menu, _, _| {
-                for &family in &families {
+                for (family, width) in Family::ALL.into_iter().zip(families).filter_map(|(family, width)| Some((family, width?))) {
                     let (view, surface, at) = (view.clone(), surface.clone(), at.clone());
                     menu = menu.item(PopupMenuItem::new(family.label()).on_click(move |_, window, cx| {
-                        let position = Some(surface.new_position(at.get(), program_width()));
+                        let position = surface.new_position(at.get(), width);
                         let _ = view.update(cx, |this, cx| this.send(Command::AddProgram { family, position }, window, cx));
                     }));
                 }
@@ -711,4 +922,36 @@ pub(super) fn family_info(family: Family, programs: &[Arc<ModuleDef>], cx: &App)
         .child(family.description())
         .child(dim(format!("Programs: {names}"), cx))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cable_colors_stay_distinct_at_both_ends_even_after_palette_wrap() {
+        let center = ModuleId(1);
+        let mut cables = Vec::from([Cable { from: (center, 0), to: (center, 0) }]);
+        for k in 1..MAX_CABLES {
+            let other = ModuleId(2 + (k / 8) as u32);
+            let slot = (k % 8) as u8;
+            let (from, to) = if k % 2 == 0 { ((center, 1), (other, slot)) } else { ((other, 0), (center, (k / 2 + 1) as u8)) };
+            cables.push(Cable { from, to });
+        }
+        let colored = wire_colors(&cables);
+        for (k, (_, color)) in colored.iter().enumerate() {
+            assert!(colored[..k].iter().all(|(_, prior)| prior != color), "repeated color on cable {k}");
+        }
+
+        // Two disjoint wires can share a color. A bridge has to avoid both colors at its target
+        // even though only the first color was used at its source.
+        let first = Cable { from: (ModuleId(1), 0), to: (ModuleId(2), 0) };
+        let second = Cable { from: (ModuleId(3), 0), to: (ModuleId(4), 0) };
+        let third = Cable { from: (ModuleId(5), 0), to: (ModuleId(3), 0) };
+        let bridge = Cable { from: (ModuleId(2), 0), to: (ModuleId(3), 1) };
+        let colored = wire_colors(&[first, second, third, bridge]);
+        assert_eq!(colored[0].1, colored[1].1);
+        assert_ne!(colored[3].1, colored[1].1);
+        assert_ne!(colored[3].1, colored[2].1);
+    }
 }

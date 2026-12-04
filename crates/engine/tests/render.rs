@@ -86,6 +86,68 @@ fn ramps_h_is_a_horizontal_ramp() {
 }
 
 #[test]
+fn previews_are_independent_of_each_other_and_full_output() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let ramps = add(&mut patch, &registry, "ramps");
+    let lfo = add(&mut patch, &registry, "lfo");
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (ramps, "h"), (output, "in"));
+    load(&engine, &patch);
+
+    let frames = engine.frames();
+    let check = |modules: bool, main: bool, full: bool| {
+        while frames.try_recv().is_ok() {}
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut first = None;
+        loop {
+            assert!(Instant::now() < deadline, "no settled frame with modules={modules}, main={main}, full={full}");
+            let bundle = match frames.try_recv() {
+                Ok(bundle) => bundle,
+                Err(async_channel::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                Err(error) => panic!("engine stopped: {error}"),
+            };
+            let frame = bundle.stats.frame;
+            // Skip queued/in-flight bundles and frames that would not draw previews anyway.
+            if frame < *first.get_or_insert(frame) + 4 { continue; }
+            if !modules && !main && !full { assert_eq!(frame % 2, 0, "UI-only cadence"); }
+            if frame % 2 != 0 { continue; }
+            assert_eq!(!bundle.previews.is_empty(), modules);
+            assert_eq!(bundle.main_preview.is_some(), main);
+            assert_eq!(!bundle.outputs.is_empty(), full);
+            assert!(bundle.stats.fps > 0.0);
+            assert!(bundle.controls.iter().any(|(key, _)| *key == (lfo, 0)));
+            if modules {
+                assert!(bundle.previews.iter().any(|(key, _)| *key == (ramps, 0)));
+                assert!(bundle.previews.iter().any(|(key, _)| *key == (lfo, 0)));
+            }
+            if full {
+                assert_eq!(bundle.outputs[0].0, output);
+                assert!((127..=132).contains(&pixel(&bundle, W / 2, H / 2)[0]));
+            }
+            break;
+        }
+    };
+    check(false, true, true);
+    engine.send(EngineMsg::SetPreviews { modules: true, main: true });
+    check(true, true, true);
+    engine.send(EngineMsg::SetPreviews { modules: false, main: true });
+    check(false, true, true);
+    engine.send(EngineMsg::SetPreviews { modules: true, main: false });
+    check(true, false, true);
+    engine.send(EngineMsg::SetPreviews { modules: false, main: false });
+    check(false, false, true);
+    engine.send(EngineMsg::FullReadback(false));
+    check(false, false, false);
+    engine.send(EngineMsg::SetPreviews { modules: false, main: true });
+    check(false, true, false);
+}
+
+#[test]
 fn each_output_shows_its_own_input() {
     let registry = Registry::builtins();
     let engine = engine();
@@ -417,6 +479,7 @@ fn every_program_runs_fed_by_ramps() {
 fn bundled_isf_shaders_run_and_draw() {
     let registry = Registry::builtins();
     let engine = engine();
+    engine.send(EngineMsg::SetPreviews { modules: true, main: false });
     let mut patch = Patch::default();
     let ramps = add(&mut patch, &registry, "ramps");
     let defs: Vec<_> = registry.entries.values().filter_map(|e| e.def.clone()).filter(|d| d.id.starts_with("isf_")).collect();

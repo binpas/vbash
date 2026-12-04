@@ -143,6 +143,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> build/cargo"
+      - name: Check release versions
+        run: make check-release
       - name: Test
         run: make test
 
@@ -177,6 +179,8 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN=1 timeout 120 "$appimage" --check-media
           # The window test runs the extracted AppRun itself, so the PID below is vbash and killing it ends it.
           (cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$appimage" --appimage-extract >/dev/null)
+          # Ubuntu can satisfy GLib's SELinux link from the host; Arch and CachyOS normally cannot.
+          test -f "$RUNNER_TEMP/squashfs-root/usr/lib/libselinux.so.1"
           timeout -k 10 60 xvfb-run -a -s '-screen 0 1600x1000x24' sh -c "\"$RUNNER_TEMP/squashfs-root/AppRun\" & p=\$!; sleep 10;
             if kill -0 \$p; then echo 'vbash is running after 10 s'; kill \$p; wait \$p; exit 0; else wait \$p; echo \"vbash exited: \$?\"; exit 1; fi"
       - uses: actions/upload-artifact@v4
@@ -254,14 +258,19 @@ jobs:
             echo "::error::Add the update signing key as the repository secret VBASH_UPDATE_KEY"
             exit 1
           fi
+          if [[ "$VBASH_UPDATE_KEY" != 'untrusted comment: '*$'\n'?* ]]; then
+            echo "::error::VBASH_UPDATE_KEY must contain the full two-line minisign secret key file"
+            exit 1
+          fi
           sudo apt-get update -q && sudo apt-get install -y --no-install-recommends minisign
           version=${GITHUB_REF_NAME#v}
           base="https://github.com/$GITHUB_REPOSITORY/releases"
-          python3 packaging/update_manifest.py "$version" dist "$base/download/$GITHUB_REF_NAME" "$base/tag/$GITHUB_REF_NAME" > dist/update.json
-          key="$RUNNER_TEMP/update.key"
+          python3 packaging/update_manifest.py --require-all "$version" dist "$base/download/$GITHUB_REF_NAME" "$base/tag/$GITHUB_REF_NAME" > dist/update.json
+          umask 077
+          key=$(mktemp "$RUNNER_TEMP/update-key.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
           printf '%s\n' "$VBASH_UPDATE_KEY" > "$key"
           minisign -S -s "$key" -m dist/update.json -t "vbash $version"
-          rm "$key"
           # Fails if the secret doesn't match the public key the app checks with.
           minisign -V -p packaging/update.pub -m dist/update.json
           cat dist/update.json

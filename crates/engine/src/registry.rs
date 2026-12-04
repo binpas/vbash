@@ -185,6 +185,29 @@ mod tests {
     }
 
     #[test]
+    fn builtins_register_every_first_party_shader() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("modules");
+        let mut registered = BUILTIN.iter().filter_map(|(file, _)| file.ends_with(".wgsl").then_some(Path::new(file)))
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in dir.read_dir().unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "wgsl") {
+                    let rel = path.strip_prefix(&root).unwrap();
+                    assert!(registered.remove(rel), "{} is not registered", rel.display());
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    assert_eq!(source.lines().next(), Some("// SPDX-License-Identifier: GPL-3.0-only"), "{}", rel.display());
+                }
+            }
+        }
+        assert!(registered.is_empty(), "registered shaders not found: {registered:?}");
+    }
+
+    #[test]
     fn all_builtins_validate() {
         for (file, source) in BUILTIN {
             compile(file, source).unwrap_or_else(|e| panic!("{e}"));

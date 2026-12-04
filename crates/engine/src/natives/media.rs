@@ -501,7 +501,10 @@ impl SourceModule for Media {
     }
 
     fn restart(&mut self) {
-        if let Content::Stream(file) = &mut self.content { file.request = Some(Request::Restart); }
+        if let Content::Stream(file) = &mut self.content {
+            file.manual_play = true;
+            file.request = Some(Request::Restart);
+        }
     }
 
     fn restarted(&self) -> bool {

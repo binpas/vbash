@@ -1,189 +1,237 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Measure the faceplates, reserve hand-placed panels, then pack the remaining panels into gaps.
+//! Place fixed-height faceplates in rack rows, keeping patch coordinates in pixels.
 
 use std::{cell::RefCell, rc::Rc};
 
-use gpui_kit::{point, px, size, AnyElement, App, AvailableSpace, Bounds, Element, ElementId,
-    GlobalElementId, InspectorElementId, LayoutId, Pixels, Point, Size, Style, Window};
-
+use gpui_kit::{point, px, size, Bounds, Pixels, Point};
 use vbash_core::patch::ModuleId;
 
-/// A hand-placed panel origin on the board.
+const FACE_HEIGHT: i32 = 336;
+pub(super) const PANEL_HEIGHT: Pixels = px(FACE_HEIGHT as f32);
+const PITCH: i32 = FACE_HEIGHT + GAP;
+const GAP: i32 = 8;
+const INSET: Pixels = px(8.);
+const MAX_ROWS: usize = 3;
+
+/// A hand-placed panel origin on the board, in the existing patch file format.
 pub(super) type PanelPosition = [u16; 2];
 
-const GAP: Pixels = px(8.);
-const EMPTY_HEIGHT: Pixels = px(72.);
-
-fn position(p: Point<Pixels>) -> PanelPosition {
-    [f32::from(p.x).ceil() as u16, f32::from(p.y).ceil() as u16]
+#[derive(Clone, Copy)]
+pub(super) struct Placement {
+    pub id: ModuleId,
+    x: i32,
+    row: usize,
+    width: i32,
 }
 
-fn offset([x, y]: PanelPosition) -> Point<Pixels> { point(px(f32::from(x)), px(f32::from(y))) }
+impl Placement {
+    pub fn origin(self) -> Point<Pixels> { inset() + point(px(self.x as f32), px((self.row as i32 * PITCH) as f32)) }
+    fn right(self) -> i32 { self.x + self.width }
 
-fn overlaps(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
-    a.left() < b.right() + GAP && b.left() < a.right() + GAP &&
-        a.top() < b.bottom() + GAP && b.top() < a.bottom() + GAP
-}
+    fn position(self) -> Option<PanelPosition> { Some([self.x.try_into().ok()?, (self.row as i32 * PITCH) as u16]) }
 
-/// Place at the requested x, clearing any overlapping plate by moving down.
-fn clear_below(mut panel: Bounds<Pixels>, occupied: impl Iterator<Item = Bounds<Pixels>> + Clone) -> Bounds<Pixels> {
-    while let Some(y) = occupied.clone().filter(|&b| overlaps(panel, b)).map(|b| b.bottom() + GAP).max() {
-        panel.origin.y = y;
+    pub fn bounds(self, origin: Point<Pixels>) -> Bounds<Pixels> {
+        Bounds { origin: origin + self.origin(), size: size(px(self.width as f32), PANEL_HEIGHT) }
     }
-    panel
 }
 
-fn pack(width: Pixels, panel: Size<Pixels>, occupied: &[Bounds<Pixels>]) -> Bounds<Pixels> {
-    let mut candidate = Bounds { origin: Point::default(), size: panel };
-    loop {
-        if let Some(x) = occupied.iter().filter(|&&b| overlaps(candidate, b)).map(|b| b.right() + GAP).max() {
-            if x + panel.width <= width {
-                candidate.origin.x = x;
-            } else {
-                let y = occupied.iter().map(|b| b.bottom() + GAP).filter(|&y| y > candidate.origin.y).min()
-                    .expect("the colliding rectangle has a lower edge");
-                candidate.origin = point(px(0.), y);
-            }
-        } else {
-            return candidate;
+fn inset() -> Point<Pixels> { point(INSET, INSET) }
+fn width(value: Pixels) -> i32 { f32::from(value).ceil() as i32 }
+
+fn collisions<'a>(panels: &'a [Placement], candidate: Placement) -> impl Iterator<Item = Placement> + 'a {
+    panels.iter().copied().filter(move |p| p.id != candidate.id && p.row == candidate.row
+        && p.x < candidate.right() + GAP && candidate.x < p.right() + GAP)
+}
+
+fn first_right(panels: &[Placement], mut candidate: Placement) -> Placement {
+    while let Some(right) = collisions(panels, candidate).map(Placement::right).max() { candidate.x = right + GAP; }
+    candidate
+}
+
+fn first_left(panels: &[Placement], mut candidate: Placement) -> Placement {
+    while let Some(left) = collisions(panels, candidate).map(|p| p.x).min() { candidate.x = left - GAP - candidate.width; }
+    candidate
+}
+
+/// Prefer the cursor's row, then visible slots in adjacent rows, then grow right.
+fn destination(panels: &[Placement], candidate: Placement, rows: usize, left: i32, right: i32) -> Placement {
+    let desired = candidate.x;
+    let x = desired.clamp(left, (right - candidate.width).max(left));
+    let mut best = None;
+    for row in 0..rows {
+        let anchor = Placement { x, row, ..candidate };
+        for place in [first_left(panels, anchor), first_right(panels, anchor)] {
+            if place.x < left || place.right() > right { continue; }
+            let distance = (row.abs_diff(candidate.row), place.x.abs_diff(desired));
+            if best.is_none_or(|(prior, _)| distance < prior) { best = Some((distance, place)); }
         }
     }
-}
-
-#[derive(Default)]
-struct Geometry {
-    bounds: Bounds<Pixels>,
-    panels: Vec<(ModuleId, Bounds<Pixels>)>, // board coordinates, not screen coordinates
-    grab: Point<Pixels>,
-}
-
-#[derive(Clone, Default)]
-pub(super) struct Surface(Rc<RefCell<Geometry>>);
-impl Surface {
-    pub(super) fn grab(&self, id: ModuleId, mouse: Point<Pixels>) {
-        let mut geometry = self.0.borrow_mut();
-        if let Some((_, bounds)) = geometry.panels.iter().find(|(panel, _)| *panel == id) {
-            geometry.grab = mouse - geometry.bounds.origin - bounds.origin;
-        }
-    }
-
-    pub(super) fn new_position(&self, mouse: Point<Pixels>, width: Pixels) -> PanelPosition {
-        let geometry = self.0.borrow();
-        // Keep the new panel's title at the pointer and the panel inside the board.
-        let p = mouse - geometry.bounds.origin - point(px(24.), px(16.));
-        position(point(p.x.min((geometry.bounds.size.width - width).max(px(0.)).floor()), p.y))
-    }
-
-    pub(super) fn move_panel(&self, id: ModuleId, mouse: Point<Pixels>) -> Option<Vec<(ModuleId, PanelPosition)>> {
-        let geometry = self.0.borrow();
-        let (_, current) = geometry.panels.iter().find(|(panel, _)| *panel == id)?;
-        let p = mouse - geometry.bounds.origin - geometry.grab;
-        let max_x = (geometry.bounds.size.width - current.size.width).max(px(0.));
-        let proposed = Bounds { origin: offset(position(point(p.x.min(max_x.floor()), p.y))), size: current.size };
-        let others = geometry.panels.iter().filter(|(panel, _)| *panel != id).map(|(_, bounds)| *bounds);
-        let destination = clear_below(proposed, others);
-        Some(geometry.panels.iter().map(|(panel, bounds)| {
-            (*panel, position(if *panel == id { destination.origin } else { bounds.origin }))
-        }).collect())
-    }
-}
-
-pub(super) struct Board {
-    panels: Vec<(ModuleId, Option<PanelPosition>, AnyElement)>,
-    surface: Surface,
-}
-
-impl Board {
-    pub(super) fn new(panels: Vec<(ModuleId, Option<PanelPosition>, AnyElement)>, surface: Surface) -> Self {
-        Self { panels, surface }
-    }
+    best.map_or_else(|| first_right(panels, Placement { x, ..candidate }), |(_, place)| place)
 }
 
 pub(super) struct Layout {
-    measured: Vec<(Option<PanelPosition>, Size<Pixels>)>,
-    placed: Vec<Bounds<Pixels>>,
-    // Per-panel indices in `placed`, which holds fixed entries first for collision checks.
-    order: Vec<usize>,
-    width: Option<Pixels>,
-    height: Pixels,
+    pub panels: Vec<Placement>,
+    pub rows: usize,
 }
 
 impl Layout {
-    fn new(measured: Vec<(Option<PanelPosition>, Size<Pixels>)>) -> Self {
-        let n = measured.len();
-        Self { measured, placed: Vec::with_capacity(n), order: vec![0; n], width: None, height: EMPTY_HEIGHT }
-    }
-
-    fn min_width(&self) -> Pixels {
-        self.measured.iter().map(|(at, size)| at.map_or(px(0.), |at| offset(at).x) + size.width).max().unwrap_or(px(0.))
-    }
-
-    fn arrange(&mut self, width: Pixels) -> Pixels {
-        if self.width == Some(width) { return self.height; }
-        self.width = Some(width);
-        self.placed.clear();
-        for fixed in [true, false] {
-            for (index, &(at, size)) in self.measured.iter().enumerate().filter(|(_, (at, _))| at.is_some() == fixed) {
-                let bounds = if let Some(at) = at {
-                    clear_below(Bounds { origin: offset(at), size }, self.placed.iter().copied())
-                } else {
-                    pack(width, size, &self.placed)
-                };
-                self.order[index] = self.placed.len();
-                self.placed.push(bounds);
-            }
+    pub fn new(rows: usize, modules: impl Iterator<Item = (ModuleId, Option<PanelPosition>, Pixels)> + Clone) -> Self {
+        let mut panels = Vec::with_capacity(modules.size_hint().0);
+        // Hand-placed panels claim space first. Old freeform y positions snap to the closest visible row.
+        for (id, at, w) in modules.clone() {
+            let Some([x, y]) = at else { continue; };
+            let row = ((i32::from(y) + PITCH / 2) / PITCH) as usize;
+            panels.push(first_right(&panels, Placement { id, x: x.into(), row: row.min(rows - 1), width: width(w) }));
         }
-        self.height = self.placed.iter().map(|b| b.bottom()).max().unwrap_or(EMPTY_HEIGHT);
-        self.height
+        for (id, at, w) in modules {
+            if at.is_some() { continue; }
+            let next = (0..rows).map(|row| first_right(&panels, Placement { id, x: 0, row, width: width(w) }))
+                .min_by_key(|p| (p.x, p.row)).unwrap();
+            panels.push(next);
+        }
+        Self { panels, rows }
     }
 
-    fn in_panel_order(&self) -> impl Iterator<Item = Bounds<Pixels>> + '_ { self.order.iter().map(|&index| self.placed[index]) }
+    pub fn rail_y(row: usize) -> Pixels { px((row as i32 * PITCH) as f32) }
+
+    pub fn width(&self) -> Pixels { px(self.panels.iter().map(|p| p.right()).max().unwrap_or_default() as f32) + INSET * 2. }
+
+    pub fn height(&self) -> Pixels { Self::rail_y(self.rows - 1) + PANEL_HEIGHT + INSET * 2. }
 }
 
-impl Element for Board {
-    type RequestLayoutState = Rc<RefCell<Layout>>;
-    type PrepaintState = ();
+struct Geometry {
+    viewport: Bounds<Pixels>,
+    origin: Point<Pixels>,
+    layout: Layout,
+    grab_x: Pixels,
+}
 
-    fn id(&self) -> Option<ElementId> { None }
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+#[derive(Clone)]
+pub(super) struct Surface(Rc<RefCell<Geometry>>);
 
-    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App)
-        -> (LayoutId, Self::RequestLayoutState)
-    {
-        let measured = self.panels.iter_mut().map(|(_, at, element)| {
-            let size = element.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
-            (*at, size.map(|p| p.ceil()))
-        }).collect();
-        let layout = Rc::new(RefCell::new(Layout::new(measured)));
-        let min_width = layout.borrow().min_width();
-        let mut style = Style::default();
-        style.min_size.width = min_width.into();
-        let measure = layout.clone();
-        let id = window.request_measured_layout(style, move |known, space, _, _| {
-            let available = match space.width { AvailableSpace::Definite(w) => w, _ => min_width };
-            let width = known.width.unwrap_or(available).max(min_width);
-            size(width, measure.borrow_mut().arrange(width))
-        });
-        (id, layout)
+impl Default for Surface {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(Geometry { viewport: Bounds::default(), origin: Point::default(),
+            layout: Layout { rows: 2, panels: Vec::new() }, grab_x: px(0.) })))
+    }
+}
+
+impl Surface {
+    pub fn rows(&self, initial_height: Pixels) -> usize {
+        let height = self.0.borrow().viewport.size.height;
+        row_count(if height > px(0.) { height } else { initial_height })
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>,
-        layout: &mut Self::RequestLayoutState, window: &mut Window, cx: &mut App)
-    {
-        let mut layout = layout.borrow_mut();
-        layout.arrange(bounds.size.width);
-        let mut geometry = self.surface.0.borrow_mut();
-        geometry.bounds = bounds;
-        geometry.panels.clear();
-        for ((id, _, element), placement) in self.panels.iter_mut().zip(layout.in_panel_order()) {
-            element.prepaint_at(bounds.origin + placement.origin, window, cx);
-            geometry.panels.push((*id, placement));
+    pub fn viewport(&self, bounds: Bounds<Pixels>) -> bool {
+        let mut g = self.0.borrow_mut();
+        g.viewport = bounds;
+        g.layout.rows != row_count(bounds.size.height)
+    }
+
+    pub fn install(&self, origin: Point<Pixels>, layout: Layout) {
+        let mut g = self.0.borrow_mut();
+        g.origin = origin;
+        g.layout = layout;
+    }
+
+    pub fn grab(&self, id: ModuleId, mouse: Point<Pixels>) {
+        let mut g = self.0.borrow_mut();
+        if let Some(p) = g.layout.panels.iter().copied().find(|p| p.id == id) {
+            g.grab_x = mouse.x - g.origin.x - p.origin().x;
         }
     }
 
-    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState, _: &mut (), window: &mut Window, cx: &mut App)
-    {
-        for (_, _, element) in &mut self.panels { element.paint(window, cx); }
+    pub fn new_position(&self, mouse: Point<Pixels>, w: Pixels) -> Option<PanelPosition> {
+        let g = self.0.borrow();
+        propose(&g, mouse, None, w)?.position()
+    }
+
+    pub fn move_panel(&self, id: ModuleId, mouse: Point<Pixels>) -> Option<Vec<(ModuleId, PanelPosition)>> {
+        let g = self.0.borrow();
+        let current = *g.layout.panels.iter().find(|p| p.id == id)?;
+        let destination = propose(&g, mouse, Some(id), px(current.width as f32))?;
+        if current.x == destination.x && current.row == destination.row { return None; }
+        g.layout.panels.iter().map(|p| {
+            let place = if p.id == id { destination } else { *p };
+            Some((p.id, place.position()?))
+        }).collect()
+    }
+
+    /// When a crowded drop grows the rack, bring its new faceplate into view.
+    pub fn reveal_delta(&self, position: PanelPosition, w: Pixels) -> Pixels {
+        let g = self.0.borrow();
+        let left = g.origin.x + px(f32::from(position[0]));
+        let right = left + w + INSET * 2.;
+        if left < g.viewport.left() || w + INSET * 2. >= g.viewport.size.width {
+            g.viewport.left() - left
+        } else {
+            (g.viewport.right() - right).min(px(0.))
+        }
+    }
+
+    pub fn outline(&self, mouse: Point<Pixels>, id: Option<ModuleId>, w: Pixels) -> Option<Bounds<Pixels>> {
+        let g = self.0.borrow();
+        if !g.viewport.contains(&mouse) { return None; }
+        let place = propose(&g, mouse, id, w)?;
+        place.position()?;
+        Some(place.bounds(g.origin))
+    }
+}
+
+fn row_count(height: Pixels) -> usize {
+    // A pitch includes the scrollbar clearance after the final row.
+    ((width(height) - 2 * GAP).max(0) as usize / PITCH as usize).clamp(1, MAX_ROWS)
+}
+
+fn propose(g: &Geometry, mouse: Point<Pixels>, id: Option<ModuleId>, w: Pixels) -> Option<Placement> {
+    let (id, w, grab) = match id {
+        Some(id) => (id, g.layout.panels.iter().find(|p| p.id == id)?.width, g.grab_x),
+        None => (ModuleId(0), width(w), px(24.)),
+    };
+    let origin = g.origin + inset();
+    let x = width(mouse.x - origin.x - grab).max(0);
+    let row = (width(mouse.y - origin.y).max(0) / PITCH) as usize;
+    let left = width(g.viewport.left() - origin.x).max(0);
+    let right = width(g.viewport.right() - origin.x - INSET);
+    Some(destination(&g.layout.panels, Placement { id, x, row: row.min(g.layout.rows - 1), width: w }, g.layout.rows, left, right))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_and_packed_panels_fit_rows_without_overlap() {
+        let layout = Layout::new(2, [
+            (ModuleId(1), Some([12, 1800]), px(200.)),
+            (ModuleId(2), Some([12, 720]), px(210.)),
+            (ModuleId(3), None, px(220.)),
+        ].into_iter());
+        let at = |index: usize| layout.panels[index].position().unwrap();
+        assert_eq!([at(0), at(1), at(2)], [[12, PITCH as u16], [220, PITCH as u16], [0, 0]]);
+        for p in &layout.panels { assert_eq!(collisions(&layout.panels, *p).count(), 0); }
+    }
+
+    #[test]
+    fn rows_fit_with_scrollbar_clearance() {
+        assert_eq!(row_count(px(600.)), 1);
+        assert_eq!(row_count(px(730.)), 2);
+        assert_eq!(row_count(px(1100.)), 3);
+    }
+
+    #[test]
+    fn outline_and_drop_match_after_scrolling() {
+        let surface = Surface::default();
+        surface.viewport(Bounds { origin: point(px(100.), px(50.)), size: size(px(400.), px(780.)) });
+        let origin = point(px(-100.), px(50.));
+        surface.install(origin, Layout::new(2, [(ModuleId(1), Some([250, 0]), px(280.))].into_iter()));
+        let mouse = point(px(220.), px(75.));
+        let w = px(260.);
+        let outline = surface.outline(mouse, None, w).unwrap();
+        let [x, y] = surface.new_position(mouse, w).unwrap();
+        assert_eq!(y, PITCH as u16, "the occupied row cannot fit a second plate in the viewport");
+        assert_eq!(outline.origin, origin + inset() + point(px(x as f32), px(y as f32)));
+        assert_eq!(outline.size, size(w, PANEL_HEIGHT));
+        assert!(surface.outline(point(px(99.), px(75.)), None, w).is_none());
     }
 }

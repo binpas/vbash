@@ -8,7 +8,7 @@
 //! Each stream lives on its own thread: starting a PulseAudio stream blocks
 //! for about two seconds, which must not stall the picture.
 
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use realfft::{RealFftPlanner, RealToComplex};
@@ -27,8 +27,9 @@ const NO_MONITOR: &str = "Cannot listen to the system output here; choose an inp
 pub const OUTPUT: &str = "Output";
 /// The rate of the patch's sound: Media modules, the Audio Mixer and the Output's audio jack.
 pub const RATE: u32 = 48000;
-/// How much patch sound the speakers buffer before they start: enough to ride out a late frame.
-const SPEAKER_PRIME: usize = RATE as usize / 20;
+/// Queue enough to bridge a render frame, but don't accumulate old patch audio.
+const SPEAKER_PRIME: usize = RATE as usize * 30 / 1000;
+const SPEAKER_MAX_QUEUED: usize = RATE as usize / 20;
 
 fn device_name(device: &cpal::Device) -> String {
     device.description().map(|d| d.name().to_owned()).unwrap_or_default()
@@ -72,6 +73,7 @@ impl Drop for OutputListener {
 /// The patch's sound on the default output device, while the audio input is [`OUTPUT`].
 pub struct Speaker {
     frames: rtrb::Producer<[f32; 2]>,
+    ready: Arc<AtomicBool>,
     _stop: mpsc::Sender<()>,
 }
 
@@ -79,24 +81,28 @@ impl Speaker {
     /// Starts the default output device on its own thread; until it runs, or if it fails, the sound is dropped.
     pub fn start() -> Self {
         let (producer, consumer) = rtrb::RingBuffer::new(RATE as usize / 4);
+        let ready = Arc::new(AtomicBool::new(false));
+        let callback_ready = ready.clone();
         let (stop, stopped) = mpsc::channel::<()>();
-        let _ = std::thread::Builder::new().name("vbash-speaker".into()).spawn(move || match play(consumer) {
+        let _ = std::thread::Builder::new().name("vbash-speaker".into()).spawn(move || match play(consumer, callback_ready) {
             // Keep the stream until the speaker drops its end of `stop`.
             Ok(stream) => { let _ = stopped.recv(); drop(stream); }
             Err(error) => eprintln!("vbash: audio output: {error}"),
         });
-        Self { frames: producer, _stop: stop }
+        Self { frames: producer, ready, _stop: stop }
     }
 
     /// Queues a block of the patch's sound at [`RATE`].
     pub fn play(&mut self, frames: &[[f32; 2]]) {
+        // Stream creation can take seconds. Start buffering only when the device starts pulling.
+        if !self.ready.load(Ordering::Relaxed) { return; }
         for frame in frames { if self.frames.push(*frame).is_err() { break; } }
     }
 }
 
 /// Opens the default output device, or like any PulseAudio client the sink `PULSE_SINK` names, at [`RATE`] when it
 /// can, and plays `frames` on it.
-fn play(frames: rtrb::Consumer<[f32; 2]>) -> Result<cpal::Stream, String> {
+fn play(frames: rtrb::Consumer<[f32; 2]>, ready: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = match std::env::var("PULSE_SINK") {
         // Never fall back to the default: a named sink that is missing must not reach the speakers.
@@ -109,25 +115,52 @@ fn play(frames: rtrb::Consumer<[f32; 2]>) -> Result<cpal::Stream, String> {
         .map(|c| c.with_sample_rate(RATE));
     let supported = match wanted { Some(config) => config, None => device.default_output_config().map_err(|e| e.to_string())? };
     let config = supported.config();
+    #[cfg(target_os = "linux")]
+    let config = {
+        // PulseAudio's default playback buffer can hold close to a second. CPAL requests
+        // two periods from the server; 10 ms periods target 20 ms of device buffering.
+        let mut config = config;
+        if let &cpal::SupportedBufferSize::Range { min, max } = supported.buffer_size() {
+            config.buffer_size = cpal::BufferSize::Fixed((config.sample_rate / 100).clamp(min, max));
+        }
+        config
+    };
     let stream = match supported.sample_format() {
-        cpal::SampleFormat::F32 => build_output::<f32>(&device, config, frames),
-        cpal::SampleFormat::I16 => build_output::<i16>(&device, config, frames),
-        cpal::SampleFormat::U16 => build_output::<u16>(&device, config, frames),
-        cpal::SampleFormat::I32 => build_output::<i32>(&device, config, frames),
+        cpal::SampleFormat::F32 => build_output::<f32>(&device, config, frames, ready),
+        cpal::SampleFormat::I16 => build_output::<i16>(&device, config, frames, ready),
+        cpal::SampleFormat::U16 => build_output::<u16>(&device, config, frames, ready),
+        cpal::SampleFormat::I32 => build_output::<i32>(&device, config, frames, ready),
         other => Err(format!("Unsupported audio sample format {other}")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
 }
 
+/// Drop stale frames after a delayed callback; a slow device shouldn't replay a backlog.
+fn trim_speaker_queue(frames: &mut rtrb::Consumer<[f32; 2]>, request: usize) -> usize {
+    let queued = frames.slots();
+    let excess = queued.saturating_sub(SPEAKER_MAX_QUEUED.max(request));
+    if excess == 0 { return 0; }
+    // Only the consumer removes frames, so the counted frames are still available.
+    frames.read_chunk(excess).expect("queued speaker frames").commit_all();
+    excess
+}
+
 fn build_output<T: cpal::SizedSample + cpal::FromSample<f32>>(device: &cpal::Device, config: cpal::StreamConfig,
-    mut frames: rtrb::Consumer<[f32; 2]>) -> Result<cpal::Stream, String>
+    mut frames: rtrb::Consumer<[f32; 2]>, ready: Arc<AtomicBool>) -> Result<cpal::Stream, String>
 {
     let channels = usize::from(config.channels.max(1));
     // Source frames per device frame: linear interpolation bridges another device rate.
     let step = f64::from(RATE) / f64::from(config.sample_rate);
     let (mut primed, mut position, mut previous, mut next) = (false, 0.0f64, [0.0f32; 2], [0.0f32; 2]);
     device.build_output_stream(config, move |data: &mut [T], _: &_| {
+        if !ready.load(Ordering::Relaxed) { ready.store(true, Ordering::Relaxed); }
+        let request = ((data.len() / channels) as f64 * step).ceil() as usize;
+        if trim_speaker_queue(&mut frames, request) > 0 {
+            position = 0.0;
+            previous = [0.0; 2];
+            next = [0.0; 2];
+        }
         // Wait for a little sound before starting, and again after running dry.
         if !primed && frames.slots() >= SPEAKER_PRIME { primed = true; }
         for out in data.chunks_mut(channels) {
@@ -731,6 +764,18 @@ mod tests {
             levels.step(&mut row, 1.0 / FPS);
         }
         assert!(row[0] < 0.01 && (row[50] - 0.5).abs() < 0.01 && row[100] > 0.99, "{} {} {}", row[0], row[50], row[100]);
+    }
+
+    #[test]
+    fn delayed_speaker_callback_drops_the_oldest_audio() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(SPEAKER_MAX_QUEUED * 2);
+        for index in 0..SPEAKER_MAX_QUEUED * 2 {
+            producer.push([index as f32; 2]).unwrap();
+        }
+        assert_eq!(trim_speaker_queue(&mut consumer, SPEAKER_MAX_QUEUED + 1), SPEAKER_MAX_QUEUED - 1);
+        assert_eq!(trim_speaker_queue(&mut consumer, 480), 1);
+        assert_eq!(trim_speaker_queue(&mut consumer, 480), 0);
+        assert_eq!(consumer.pop().unwrap(), [SPEAKER_MAX_QUEUED as f32; 2]);
     }
 
     #[test]

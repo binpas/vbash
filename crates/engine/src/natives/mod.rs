@@ -53,7 +53,7 @@ pub trait SourceModule: Send {
         out: &OutputTex, controls: &mut [f32]) -> Result<(), String>;
     /// Fills `out` with this frame's sound at [`audio::RATE`]; silence when there is none.
     fn sound(&mut self, out: &mut [[f32; 2]]) { out.fill([0.0; 2]); }
-    /// Goes back to the beginning: media rewinds.
+    /// Starts the source over for recording. Media rewinds and resumes, still subject to a patched Play gate.
     fn restart(&mut self) {}
     /// Whether the source shows its beginning again since [`SourceModule::restart`].
     fn restarted(&self) -> bool { true }

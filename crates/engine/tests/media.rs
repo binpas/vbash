@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Media playback and recording on this machine's GStreamer. Needs the fixture
-//! `build/test.mp4`, with a 100 Hz soundtrack:
-//! `gst-launch-1.0 videotestsrc num-buffers=120 ! x264enc ! mp4mux name=m ! filesink location=build/test.mp4 audiotestsrc num-buffers=200 freq=100 ! audioconvert ! avenc_aac ! m.`
-//! The Output audio input plays through the speakers: run with `PULSE_SINK` naming a null sink.
+//! Media playback and recording with generated audio/video fixtures (`make test-media`).
 
 use std::{path::PathBuf, process::Command, sync::Arc, time::{Duration, Instant}};
 
 use vbash_core::patch::{Edit, Patch};
 use vbash_engine::{natives::audio::OUTPUT, registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MediaAction};
 
-fn build_dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build") }
+fn build_dir() -> PathBuf {
+    std::env::var_os("VBASH_MEDIA_TEST_DIR").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build"), PathBuf::from,
+    )
+}
 
 /// A Media module playing `path` into the Output, picture and sound.
 fn media_patch(path: &str) -> Patch {
@@ -173,9 +174,12 @@ fn recording_from_start_begins_on_the_medias_first_frame() {
     let path = build_dir().join("test-from-start.mp4");
     let _ = std::fs::remove_file(&path);
     let engine = Engine::spawn(Format { width: 320, height: 180, fps: 30 }).unwrap();
-    engine.send(EngineMsg::Load(Arc::new(media_patch(clip.to_str().unwrap()))));
-    // Let the movie play on, then record from its start.
+    let patch = media_patch(clip.to_str().unwrap());
+    let module = patch.modules[0].id;
+    engine.send(EngineMsg::Load(Arc::new(patch)));
+    // Let the movie play on and pause somewhere other than the beginning.
     std::thread::sleep(Duration::from_millis(1500));
+    engine.send(EngineMsg::Media { module, action: MediaAction::SetPlaying(false) });
     engine.send(EngineMsg::StartRecordingFromStart(path.clone()));
     let deadline = Instant::now() + Duration::from_secs(10);
     let (mut started, mut result) = (None::<Instant>, None);
@@ -198,6 +202,7 @@ fn recording_from_start_begins_on_the_medias_first_frame() {
     let first = frame_at(&path, 0.0);
     let (start, next) = (difference(&first, &frame_at(&clip, 0.0)), difference(&first, &frame_at(&clip, 1.0 / 30.0)));
     assert!(start * 4 < next, "the recording opens {start} away from the movie's first frame and {next} from its second");
+    assert!(difference(&first, &frame_at(&path, 0.4)) > next * 4, "the movie did not resume for recording");
 }
 
 /// Plays `clip` into the Output with the Output audio input, records it from its start for 5 s to `name` in

@@ -30,9 +30,8 @@ pub enum Command {
     /// The audio input every audio-reactive module hears.
     SetAudioDevice(String),
     ToggleOutput,
-    ToggleRecording,
-    /// Rewinds every movie and records from its first frame; stops a running recording like [`Command::ToggleRecording`].
-    RecordFromStart,
+    /// Starts recording, optionally rewinding every Media module to its loop-in point first, or stops recording.
+    ToggleRecording { from_start: bool },
     LearnMode(bool),
     /// Switches the learn target's binding between absolute and relative.
     ToggleRelative,
@@ -226,10 +225,14 @@ struct History {
 
 /// Whether two patches are the same; module definitions compare by identity.
 fn same(a: &Patch, b: &Patch) -> bool {
-    a.next_id == b.next_id && a.morph_seconds == b.morph_seconds && a.cables == b.cables && a.midi == b.midi
-        && a.osc == b.osc && a.scenes == b.scenes && a.modules.len() == b.modules.len()
-        && a.modules.iter().zip(&b.modules).all(|(m, n)| m.id == n.id && m.kind == n.kind && Arc::ptr_eq(&m.def, &n.def)
-            && m.values == n.values && m.settings == n.settings && m.position == n.position && m.collapsed == n.collapsed)
+    let Patch { next_id, morph_seconds, cables, midi, osc, scenes, modules } = a;
+    *next_id == b.next_id && *morph_seconds == b.morph_seconds && *cables == b.cables
+        && *midi == b.midi && *osc == b.osc && *scenes == b.scenes && modules.len() == b.modules.len()
+        && modules.iter().zip(&b.modules).all(|(m, n)| {
+            let vbash_core::patch::Module { id, kind, def, values, settings, position, collapsed } = m;
+            *id == n.id && *kind == n.kind && Arc::ptr_eq(def, &n.def) && *values == n.values
+                && *settings == n.settings && *position == n.position && *collapsed == n.collapsed
+        })
 }
 
 /// The label of a move step: the panel that moved, or "Move modules" when a drop pinned several.
@@ -371,12 +374,12 @@ impl Session {
                 self.output_open = !self.output_open;
                 self.send(EngineMsg::FullReadback(self.output_open));
             }
-            toggle @ (Command::ToggleRecording | Command::RecordFromStart) => {
+            Command::ToggleRecording { from_start } => {
                 if self.engine.is_none() { return Err(NO_GPU.into()); }
                 if self.recording {
                     self.send(EngineMsg::StopRecording);
                     self.status = "Finishing the recording…".into();
-                } else if matches!(toggle, Command::RecordFromStart) {
+                } else if from_start {
                     self.send(EngineMsg::StartRecordingFromStart(vbash_engine::recording_path()));
                 } else {
                     self.send(EngineMsg::StartRecording(vbash_engine::recording_path()));

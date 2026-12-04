@@ -6,6 +6,7 @@ mod midi;
 mod osc;
 mod session;
 mod ui;
+mod update;
 mod watch;
 
 use std::{path::PathBuf, process::ExitCode};

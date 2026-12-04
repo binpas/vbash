@@ -62,3 +62,12 @@ Root: HKA; Subkey: "Software\Classes\vbash.patch\shell\open\command"; ValueType:
 
 [Run]
 Filename: "{app}\vbash.exe"; Description: "{cm:LaunchProgram,vbash}"; Flags: nowait postinstall skipifsilent
+; An update vbash started (setup /SILENT /RELAUNCH=1, see crates/app/src/update.rs) starts the new vbash, which reopens
+; the last saved patch.
+Filename: "{app}\vbash.exe"; Flags: nowait runasoriginaluser; Check: Relaunching
+
+[Code]
+function Relaunching: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;

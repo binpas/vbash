@@ -32,6 +32,16 @@ nothing else to install.
 vbash renders with Vulkan, Metal or Direct3D 12. `vbash --check-media` reports whether every media plugin it needs is
 present.
 
+### Updates
+
+Once a day, at startup, vbash looks for a newer release; when there is one, the status bar offers it. **Update and
+Restart** downloads it, checks that it carries the vbash release signature, installs it over the running copy and starts
+the new version, which reopens the patch. The installed Windows version, the AppImage and the macOS app update
+themselves; the portable Windows zip and builds from source point you to the release page.
+
+vbash never updates without being asked, and holds back while recording or while the patch has unsaved changes.
+**Help ▸ Check for Updates…** checks right away; **Settings ▸ Check for Updates Automatically** turns the daily check off.
+
 ## Getting started
 
 1. **File ▸ Open Example** opens a ready-made patch. `hello` is a good first look; `audio` reacts to music.

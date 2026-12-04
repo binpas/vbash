@@ -63,6 +63,10 @@ pub enum Command {
     ResetModule(ModuleId),
     /// Empties the recent files.
     ClearRecent,
+    /// Turns the daily check for a new release on or off.
+    SetUpdateChecks(bool),
+    /// A check for a new release ran at this time, in seconds since 1970.
+    UpdateChecked(u64),
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -80,6 +84,10 @@ struct Settings {
     file_dir: Option<PathBuf>,
     /// Recent patch files, most recent first.
     recent: Vec<PathBuf>,
+    /// Look for a new release once a day; on unless turned off.
+    check_updates: Option<bool>,
+    /// When the last check ran, in seconds since 1970.
+    update_checked: Option<u64>,
 }
 
 pub const NO_GPU: &str = "No GPU adapter found";
@@ -159,6 +167,9 @@ pub struct Session {
     pub example: Option<String>,
     /// Recent patch files, most recent first: at most [`MAX_RECENT`], each once.
     pub recent: Vec<PathBuf>,
+    /// Look for a new release once a day, at startup.
+    pub check_updates: bool,
+    update_checked: u64,
     history: History,
 }
 
@@ -259,7 +270,9 @@ impl Session {
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
             cc_learn: None, scene: None, scene_store: false, morph: None, patch_dir, file_dir: settings.file_dir,
             examples_dir: find_examples(), example: None,
-            recent: settings.recent.into_iter().filter(|p| p.exists()).take(MAX_RECENT).collect(), history: History::default() };
+            recent: settings.recent.into_iter().filter(|p| p.exists()).take(MAX_RECENT).collect(),
+            check_updates: settings.check_updates.unwrap_or(true), update_checked: settings.update_checked.unwrap_or(0),
+            history: History::default() };
         session.send(EngineMsg::SetFormat(format));
         session.send(EngineMsg::SetAudioDevice(session.audio_device.clone()));
         if let Some(path) = settings.last_patch.filter(|p| p.exists()) {
@@ -467,6 +480,14 @@ impl Session {
             }
             Command::ClearRecent => {
                 self.recent.clear();
+                self.save_settings();
+            }
+            Command::SetUpdateChecks(on) => {
+                self.check_updates = on;
+                self.save_settings();
+            }
+            Command::UpdateChecked(at) => {
+                self.update_checked = at;
                 self.save_settings();
             }
         }
@@ -750,11 +771,17 @@ impl Session {
         Path::new(value).parent().filter(|dir| !dir.as_os_str().is_empty()).map(Path::to_path_buf)
     }
 
+    /// Whether the daily update check should run at `now` (seconds since 1970): on, and a day since the last.
+    pub fn update_check_due(&self, now: u64) -> bool {
+        self.check_updates && now.saturating_sub(self.update_checked) >= 24 * 60 * 60
+    }
+
     fn save_settings(&self) {
         let Some(path) = &self.settings_path else { return };
         let settings = Settings { width: Some(self.format.width), height: Some(self.format.height), fps: Some(self.format.fps),
             last_patch: self.path.clone(), audio_device: Some(self.audio_device.clone()), osc_port: Some(self.osc_port),
-            patch_dir: self.patch_dir.clone(), file_dir: self.file_dir.clone(), recent: self.recent.clone() };
+            patch_dir: self.patch_dir.clone(), file_dir: self.file_dir.clone(), recent: self.recent.clone(),
+            check_updates: Some(self.check_updates), update_checked: Some(self.update_checked) };
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
         if let Ok(text) = serde_json::to_string_pretty(&settings) { let _ = std::fs::write(path, text); }
     }

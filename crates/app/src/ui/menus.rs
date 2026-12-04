@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use gpui_kit::{Action, KeyBinding, Menu, MenuItem};
 use vbash_engine::Format;
 
-gpui_kit::actions!(vbash, [CancelLearn, ToggleFullscreen, LeaveFullscreen, NewPatch, OpenPatch, OpenExamples, SavePatch,
-    SavePatchAs, Quit, ClearRecent, Undo, Redo, DuplicateModule, ResetModule, DeleteModule, ToggleCollapsed, FindModule,
-    ToggleLibrary, ToggleInspector, ToggleOutput, ToggleRecording, RecordFromStart, ToggleLearn, ToggleSceneStore,
-    ShowShortcuts, About]);
+gpui_kit::actions!(vbash, [CancelLearn, ToggleFullscreen, LeaveFullscreen, NewPatch, OpenPatch, SavePatch, SavePatchAs, Quit,
+    ClearRecent, Undo, Redo, DuplicateModule, ResetModule, DeleteModule, ToggleCollapsed, FindModule, ToggleLibrary,
+    ToggleInspector, ToggleOutput, ToggleRecording, RecordFromStart, ToggleLearn, ToggleSceneStore, ShowShortcuts, About,
+    CheckForUpdates, ToggleUpdateChecks]);
 
 /// Opens a patch file: a recent one or a bundled example.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -133,6 +133,7 @@ pub(super) struct MenuState {
     pub scene_store: bool,
     pub library: bool,
     pub inspector: bool,
+    pub check_updates: bool,
 }
 
 fn file_name(path: &std::path::Path) -> String {
@@ -209,9 +210,15 @@ pub(super) fn menus(state: &MenuState) -> Vec<Menu> {
         MenuItem::submenu(Menu::new("Frame Rate").items(rates)),
         MenuItem::submenu(Menu::new("Audio Input").items(inputs)),
         MenuItem::submenu(Menu::new("OSC Port").items(ports)),
+        MenuItem::separator(),
+        item("Check for Updates Automatically", ToggleUpdateChecks).checked(state.check_updates),
     ];
 
-    let help = vec![item("Keyboard Shortcuts", ShowShortcuts), item("About vbash", About)];
+    let help = vec![
+        item("Keyboard Shortcuts", ShowShortcuts),
+        item("Check for Updates…", CheckForUpdates),
+        item("About vbash", About),
+    ];
 
     let mut bar = Vec::new();
     // macOS puts the application's name first, with About and Quit in it.

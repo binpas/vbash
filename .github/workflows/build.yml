@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Builds vbash on every push, each with GStreamer bundled and checked where no GStreamer is installed:
 # a Windows zip and installer, a Linux AppImage, and a macOS disk image; the test suite runs alongside on Linux.
-# Pushing a tag vX.Y.Z (matching crates/app/Cargo.toml) also publishes them as a GitHub release.
+# Pushing a tag vX.Y.Z (matching crates/app/Cargo.toml) also publishes them as a GitHub release, with update.json, the
+# manifest installed copies update from, signed with the VBASH_UPDATE_KEY secret (minisign; public half in
+# packaging/update.pub).
 name: Build
 
 on: [push, pull_request, workflow_dispatch]
@@ -239,10 +241,30 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Write and sign the update manifest
+        env:
+          VBASH_UPDATE_KEY: ${{ secrets.VBASH_UPDATE_KEY }}
+        run: |
+          if [ -z "$VBASH_UPDATE_KEY" ]; then
+            echo "::error::Add the update signing key as the repository secret VBASH_UPDATE_KEY"
+            exit 1
+          fi
+          sudo apt-get update -q && sudo apt-get install -y --no-install-recommends minisign
+          version=${GITHUB_REF_NAME#v}
+          base="https://github.com/$GITHUB_REPOSITORY/releases"
+          python3 packaging/update_manifest.py "$version" dist "$base/download/$GITHUB_REF_NAME" "$base/tag/$GITHUB_REF_NAME" > dist/update.json
+          key="$RUNNER_TEMP/update.key"
+          printf '%s\n' "$VBASH_UPDATE_KEY" > "$key"
+          minisign -S -s "$key" -m dist/update.json -t "vbash $version"
+          rm "$key"
+          # Fails if the secret doesn't match the public key the app checks with.
+          minisign -V -p packaging/update.pub -m dist/update.json
+          cat dist/update.json
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}

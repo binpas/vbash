@@ -3,14 +3,19 @@
 //! The main window: menu bar and performance controls, the scene strip, module library, patch board, main preview
 //! and inspector, the status bar, and the loops that feed it engine frames, MIDI, OSC and module file changes.
 
-use std::{cell::RefCell, mem, path::PathBuf, rc::Rc, time::{Duration, Instant}};
+use std::{
+    cell::RefCell, mem, path::PathBuf, rc::Rc,
+    sync::{atomic::{AtomicU64, Ordering}, Arc},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use gpui_kit::{
     div, img, point, prelude::*, px, rgb, size, AnyElement, AnyWindowHandle, App, Bounds, Context, Entity, FocusHandle, Hsla, Keystroke,
     Menu, ObjectFit, SharedString, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 use gpui_kit::component::{
-    button::ButtonVariants, kbd::Kbd, menu::AppMenuBar, tooltip::Tooltip, ActiveTheme, GlobalState, Selectable, WindowExt,
+    button::ButtonVariants, kbd::Kbd, menu::AppMenuBar, tooltip::Tooltip, ActiveTheme, Disableable, GlobalState, Selectable, Sizable,
+    WindowExt,
 };
 use vbash_core::{def::{Family, Native}, patch::{Edit, ModuleId, MAX_MORPH, MORPH_SLOT, PATCH, SCENES}};
 use vbash_engine::{FrameBundle, Format, OscMessage, Stats, MAIN_PREVIEW};
@@ -24,7 +29,7 @@ use super::{
     patch_view::{binding_label, describe, family_info, info_panel, jack_legend, module_info, Devices, PatchView},
     APP_ID,
 };
-use crate::{midi::Midi, osc::OscListener, session::{Command, Session}, watch::watch};
+use crate::{midi::Midi, osc::OscListener, session::{Command, Session}, update::{self, Installer, Release}, watch::watch};
 
 /// What the scene strip does, for its tooltip.
 const SCENES_HELP: &str = "Scenes save every knob in the patch. Click Store, then a number, to save; click a number to recall it. \
@@ -72,6 +77,13 @@ pub(super) struct VbashWindow {
     choosing: bool,
     /// The scene strip's morph time knob.
     morph_knob: Knob,
+    /// A release newer than this build, once a check found one.
+    update: Option<Release>,
+    /// Bytes of the update downloaded so far, while it downloads and installs.
+    update_progress: Option<Arc<AtomicU64>>,
+    checking_update: bool,
+    /// The downloaded update, while recording or unsaved changes hold its install back.
+    update_file: Option<PathBuf>,
 }
 
 /// An output window: the Output module it shows ([`PATCH`] when the patch has none), the display setting it
@@ -111,6 +123,8 @@ impl Owner for VbashWindow {
 
 fn has_media(session: &Session) -> bool { session.patch.modules.iter().any(|m| m.def.native() == Some(Native::Media)) }
 
+fn now_seconds() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+
 /// A lamp that lights for a moment after `last`.
 fn lamp(last: Option<Instant>, on: Hsla, off: Hsla) -> impl IntoElement {
     let lit = last.is_some_and(|t| t.elapsed() < LAMP);
@@ -135,13 +149,15 @@ impl VbashWindow {
             stats: Stats::default(), recording_since: None, midi: None, last_midi: None, osc: None, osc_bound: 0, osc_tx: None,
             last_osc: None, _watcher: None, title: String::new(), choosing: false,
             morph_knob: Knob::new(cx, 0.0, f64::from(MAX_MORPH), 0.0, |v| format!("{v:.1} s"),
-                |v| Command::Edit(Edit::SetMorph(v as f32))).compact() };
+                |v| Command::Edit(Edit::SetMorph(v as f32))).compact(),
+            update: None, update_progress: None, checking_update: false, update_file: None };
         this.follow_up(window, cx);
         this
     }
 
     /// Starts the engine frame, MIDI, OSC, audio device and module watcher loops.
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.update_check_due(now_seconds()) { self.check_for_update(false, window, cx); }
         if let Some(engine) = &self.session.engine {
             let frames = engine.frames();
             cx.spawn_in(window, async move |this, cx| {
@@ -269,6 +285,7 @@ impl VbashWindow {
             scene_store: s.scene_store,
             library: self.show_library,
             inspector: self.show_inspector,
+            check_updates: self.session.check_updates,
         }
     }
 
@@ -440,8 +457,132 @@ impl VbashWindow {
             dialog.title(format!("vbash {}", env!("CARGO_PKG_VERSION"))).width(px(420.))
                 .child(div().flex().flex_col().gap_2()
                     .child("A modular video synthesizer: patch sources, shaders and controls into live visuals.")
-                    .child(dim("Free software under the GNU General Public License, version 3.", cx)))
+                    .child(dim("Free software under the GNU General Public License, version 3.", cx))
+                    .child(div().child(button("about-website", update::REPOSITORY).ghost()
+                        .on_click(|_, _, cx| cx.open_url(update::REPOSITORY)))))
         });
+    }
+
+    /// Asks for the latest release in the background. A `manual` check (Help ▸ Check for Updates) shows its answer;
+    /// the daily one stays quiet, and a release it finds waits in the status bar.
+    fn check_for_update(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if mem::replace(&mut self.checking_update, true) { return; }
+        if manual { self.session.status = "Checking for updates…".into(); }
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async { update::check(env!("CARGO_PKG_VERSION")) }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.checking_update = false;
+                if manual { this.session.status.clear(); }
+                match result {
+                    Ok(release) => {
+                        let _ = this.session.apply(Command::UpdateChecked(now_seconds()));
+                        if release != this.update { this.update_file = None; }
+                        this.update = release;
+                        if manual { this.update_dialog(window, cx); }
+                    }
+                    Err(error) if manual => this.session.status = error,
+                    Err(_) => (),
+                }
+                this.follow_up(window, cx);
+            });
+        }).detach();
+    }
+
+    /// What keeps an update from restarting vbash now.
+    fn update_blocker(&self) -> Option<&'static str> {
+        if self.session.recording { return Some("Stop recording first: updating restarts vbash."); }
+        self.session.modified.then_some("Save the patch first: updating restarts vbash and reopens it.")
+    }
+
+    /// The release on offer and its install button, or why this copy can't install it; else that vbash is up to date.
+    fn update_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = env!("CARGO_PKG_VERSION");
+        let Some(release) = self.update.clone() else {
+            window.open_dialog(cx, move |dialog, _, _| dialog.title("vbash is up to date").width(px(420.))
+                .child(format!("Version {current} is the latest.")));
+            return;
+        };
+        let blocker = match (update::installer(), &release.asset) {
+            (_, None) => Some(format!("This release has no download for this system ({}).", update::PLATFORM)),
+            (Installer::Manual(why), _) => Some(format!("{why}: download the new version from its release page.")),
+            _ => self.update_blocker().map(str::to_owned),
+        };
+        let busy = self.update_progress.is_some();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let notes = release.notes.clone();
+            let page = button("update-notes", "What's new").ghost().on_click(move |_, _, cx| cx.open_url(&notes));
+            let view = view.clone();
+            let install = button("update-install", "Update and Restart").primary().disabled(blocker.is_some() || busy)
+                .on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let _ = view.update(cx, |this, cx| this.install_update(window, cx));
+                });
+            dialog.title(format!("vbash {} is available", release.version)).width(px(460.))
+                .child(div().flex().flex_col().gap_3()
+                    .child(format!("You have version {current}."))
+                    .children(blocker.clone().map(|why| dim(why, cx)))
+                    .child(div().flex().justify_end().gap_2().child(page).child(install)))
+        });
+    }
+
+    /// Downloads the update (unless it already is), installs it and quits, so the new vbash takes over. Recording or
+    /// unsaved changes that began meanwhile hold the install back until the next click.
+    fn install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.update_progress.is_some() { return; }
+        let Some(asset) = self.update.as_ref().and_then(|r| r.asset.clone()) else { return };
+        let ready = self.update_file.clone();
+        let progress = Arc::new(AtomicU64::new(0));
+        self.update_progress = Some(progress.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let file = match ready {
+                Some(file) => Ok(file),
+                None => cx.background_executor().spawn(async move { update::download(&asset, &progress) }).await,
+            };
+            let ready = this.update_in(cx, |this, window, cx| {
+                let file = match file {
+                    Ok(file) => file,
+                    Err(error) => {
+                        this.update_progress = None;
+                        this.session.status = error;
+                        this.follow_up(window, cx);
+                        return None;
+                    }
+                };
+                this.update_file = Some(file.clone());
+                if let Some(why) = this.update_blocker() {
+                    this.update_progress = None;
+                    this.session.status = format!("The update is downloaded. {why}");
+                    this.follow_up(window, cx);
+                    return None;
+                }
+                Some(file)
+            });
+            let Ok(Some(file)) = ready else { return };
+            let installed = cx.background_executor().spawn(async move { update::install(&update::installer(), &file) }).await;
+            let _ = this.update_in(cx, |this, window, cx| match installed {
+                Ok(()) => cx.quit(),
+                Err(error) => {
+                    this.update_progress = None;
+                    this.session.status = error;
+                    this.follow_up(window, cx);
+                }
+            });
+        }).detach();
+        self.follow_up(window, cx);
+    }
+
+    /// The status bar's update entry: its progress while it installs, else a button to the update dialog.
+    fn update_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let release = self.update.as_ref()?;
+        if let Some(progress) = &self.update_progress {
+            let size = release.asset.as_ref().map_or(1, |a| a.size.max(1));
+            let percent = (progress.load(Ordering::Relaxed) * 100 / size).min(100);
+            return Some(div().child(format!("Updating to {}: {percent}%", release.version)).into_any_element());
+        }
+        let label = if self.update_file.is_some() { "Install" } else { "Update to" };
+        Some(button("update-available", format!("{label} vbash {}", release.version)).xsmall()
+            .on_click(cx.listener(|this, _, window, cx| this.update_dialog(window, cx))).into_any_element())
     }
 
     /// The menu bar (not on macOS), MIDI learn's progress, and the performance buttons.
@@ -520,6 +661,7 @@ impl VbashWindow {
                 .tooltip(move |window, cx| Tooltip::new(midi_tip.clone()).build(window, cx)))
             .child(item("status-osc").child(osc).child(lamp(self.last_osc, on, off)))
             .child(div().flex_1().min_w_0().truncate().text_right().child(session.status.clone()))
+            .children(self.update_status(cx))
             .into_any_element()
     }
 
@@ -686,5 +828,10 @@ impl VbashWindow {
             .on_action(cx.listener(|this, pick: &SetOscPort, window, cx| this.send(Command::SetOscPort(pick.0), window, cx)))
             .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| this.shortcuts_dialog(window, cx)))
             .on_action(cx.listener(|this, _: &About, window, cx| this.about_dialog(window, cx)))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| this.check_for_update(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleUpdateChecks, window, cx| {
+                let on = !this.session.check_updates;
+                this.send(Command::SetUpdateChecks(on), window, cx);
+            }))
     }
 }

@@ -11,6 +11,7 @@ mod model;
 pub mod gpu;
 pub mod natives;
 mod readback;
+pub mod reader;
 mod record;
 pub mod registry;
 pub mod shader;

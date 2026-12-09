@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The pull-model media reader on a generated clip with short groups of pictures and B-frames (`make test-media`
+//! writes `gop.mp4`: 90 frames of a moving ball at 30 fps, a keyframe every 15, and a 440 Hz tone).
+
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use vbash_engine::reader::{self, FrameCache, MediaReader, Prefetcher, DEFAULT_BUDGET};
+
+const SECOND: i64 = 1_000_000_000;
+
+fn fixture() -> PathBuf {
+    let dir = std::env::var_os("VBASH_MEDIA_TEST_DIR").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build"), PathBuf::from);
+    let path = dir.join("gop.mp4");
+    assert!(path.exists(), "missing {}", path.display());
+    path
+}
+
+fn open(cache: &FrameCache) -> Box<dyn MediaReader> { reader::open(&fixture(), cache).unwrap() }
+
+/// Each frame's pts, duration and pixel hash, decoding straight through from the start.
+fn sequential() -> Vec<(i64, i64, u64)> {
+    let mut reader = open(&FrameCache::new(DEFAULT_BUDGET));
+    let mut frames = Vec::new();
+    let mut at = 0;
+    loop {
+        let frame = reader.frame_at(at).unwrap();
+        if frame.end() <= at { break; }
+        let mut hasher = DefaultHasher::new();
+        frame.rgba.hash(&mut hasher);
+        frames.push((frame.pts, frame.duration, hasher.finish()));
+        at = frame.end();
+    }
+    assert_eq!(reader.stats().seeks, 1, "a straight decode seeks only to start");
+    frames
+}
+
+#[test]
+#[ignore = "needs gop.mp4 and GStreamer plugins"]
+fn random_access_matches_a_sequential_decode() {
+    let frames = sequential();
+    assert_eq!(frames.len(), 90);
+    // Room for ten frames only, so jumping back has to seek and decode again.
+    let mut reader = open(&FrameCache::new(10 * 160 * 90 * 4));
+    let info = reader.info().clone();
+    assert_eq!(info.video.map(|v| (v.width, v.height, v.frame_duration)), Some((160, 90, Some(SECOND / 30))));
+    assert!(info.audio && info.duration.is_some_and(|d| d >= 3 * SECOND - SECOND / 30));
+    // Every frame once, in an order that jumps back and forth across groups of pictures.
+    let started = Instant::now();
+    for k in (0..frames.len()).map(|k| k * 37 % frames.len()) {
+        let (pts, duration, hash) = frames[k];
+        let frame = reader.frame_at(pts + duration / 2).unwrap();
+        let mut hasher = DefaultHasher::new();
+        frame.rgba.hash(&mut hasher);
+        assert_eq!((frame.pts, hasher.finish()), (pts, hash), "frame {k}");
+    }
+    let stats = reader.stats();
+    println!("random access: {:.2} ms a frame, {stats:?}", started.elapsed().as_secs_f64() * 1000.0 / frames.len() as f64);
+    assert!(stats.seeks > 1 && stats.seeks < frames.len() as u64, "{stats:?}");
+}
+
+#[test]
+#[ignore = "needs gop.mp4 and GStreamer plugins"]
+fn stepping_back_inside_a_group_of_pictures_is_a_cache_hit() {
+    let mut reader = open(&FrameCache::new(DEFAULT_BUDGET));
+    let frame = |k: i64| k * SECOND / 30 + SECOND / 60;
+    // Frame 20 decodes from the keyframe at 15; 18 was decoded on the way.
+    assert_eq!(reader.frame_at(frame(20)).unwrap().pts / (SECOND / 30), 20);
+    let before = reader.stats();
+    assert_eq!(reader.frame_at(frame(18)).unwrap().pts / (SECOND / 30), 18);
+    let after = reader.stats();
+    assert_eq!((after.seeks, after.decoded, after.hits), (before.seeks, before.decoded, before.hits + 1));
+    // Stepping on continues the decoder.
+    reader.frame_at(frame(21)).unwrap();
+    assert_eq!((reader.stats().seeks, reader.stats().decoded), (after.seeks, after.decoded + 1));
+}
+
+#[test]
+#[ignore = "needs gop.mp4 and GStreamer plugins"]
+fn past_the_end_shows_the_last_frame_and_is_silent() {
+    let frames = sequential();
+    let mut reader = open(&FrameCache::new(DEFAULT_BUDGET));
+    let last = reader.frame_at(10 * SECOND).unwrap();
+    assert_eq!(last.pts, frames.last().unwrap().0);
+    let mut sound = vec![[1.0; 2]; 4800];
+    reader.audio(10 * SECOND, &mut sound).unwrap();
+    assert!(sound.iter().all(|s| *s == [0.0; 2]));
+}
+
+#[test]
+#[ignore = "needs gop.mp4 and GStreamer plugins"]
+fn contiguous_sound_reads_match_one_long_read() {
+    let rms = |s: &[[f32; 2]]| (s.iter().map(|[l, _]| l * l).sum::<f32>() / s.len() as f32).sqrt();
+    let mut whole = vec![[0.0; 2]; 48_000];
+    let mut reader = open(&FrameCache::new(DEFAULT_BUDGET));
+    reader.audio(SECOND / 2, &mut whole).unwrap();
+    assert!(rms(&whole) > 0.1, "the tone is there");
+    let mut pieces = vec![[0.0; 2]; 48_000];
+    let mut reader = open(&FrameCache::new(DEFAULT_BUDGET));
+    for (k, chunk) in pieces.chunks_mut(4_800).enumerate() {
+        reader.audio(SECOND / 2 + k as i64 * SECOND / 10, chunk).unwrap();
+    }
+    assert_eq!(reader.stats().seeks, 1, "only the first read seeks");
+    // Two seeks to the same time can resample from a slightly different phase (well under a sample), and the
+    // resampler rings for a few samples after a seek, so past those the two agree to within what the 440 Hz tone
+    // moves in one sample; a dropped or inserted sample at a seam would be far larger.
+    const SETTLE: usize = 16;
+    let worst = whole.iter().zip(&pieces).skip(SETTLE).map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs())).fold(0.0, f32::max);
+    assert!(worst < 0.04, "largest difference {worst}");
+    let step = pieces[SETTLE..].windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
+    assert!(step < 0.04, "a jump of {step} between samples");
+}
+
+#[test]
+#[ignore = "needs gop.mp4 and GStreamer plugins"]
+fn the_prefetcher_fills_its_window_without_blocking() {
+    let cache = FrameCache::new(DEFAULT_BUDGET);
+    let prefetcher = Prefetcher::spawn(&fixture(), &cache).unwrap();
+    let asked = Instant::now();
+    prefetcher.want(SECOND, SECOND / 2);
+    assert!(prefetcher.frame(SECOND).is_none() || asked.elapsed() < Duration::from_millis(5));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while prefetcher.frame(SECOND).is_none() || prefetcher.frame(SECOND + SECOND * 4 / 10).is_none() {
+        assert!(Instant::now() < deadline, "window not filled: {:?}", prefetcher.error());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(prefetcher.info().is_some_and(|info| info.video.is_some()));
+    // Nothing far ahead was decoded.
+    assert!(prefetcher.frame(SECOND * 5 / 2).is_none());
+}

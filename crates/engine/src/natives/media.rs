@@ -332,7 +332,6 @@ const PLAY: usize = 0;
 const RESTART: usize = 1;
 const END: usize = 2;
 
-const STILLS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// The most sound a file keeps queued, in frames: half a second.
 const MAX_QUEUED: usize = RATE as usize / 2;
 /// How far the sound may stray from the picture before it is moved back into step, in frames: 20 ms. Inside it the
@@ -420,8 +419,7 @@ impl Media {
     }
 
     fn open(path: &Path) -> Result<Content, String> {
-        let extension = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
-        if STILLS.contains(&extension.as_str()) {
+        if crate::reader::is_still(path) {
             let image = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
             return Ok(Content::Pending(image.to_rgba8()));
         }

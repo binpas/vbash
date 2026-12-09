@@ -15,6 +15,9 @@ sink="vbash_test_${scratch##*.}"
 module=$(pactl load-module module-null-sink "sink_name=$sink" "sink_properties=device.description=$sink")
 gst-launch-1.0 -q videotestsrc num-buffers=120 ! x264enc ! mp4mux name=m ! filesink "location=$scratch/test.mp4" \
     audiotestsrc num-buffers=200 freq=100 ! audioconvert ! avenc_aac ! m.
+gst-launch-1.0 -q videotestsrc num-buffers=90 pattern=ball ! video/x-raw,width=160,height=90,framerate=30/1 \
+    ! x264enc key-int-max=15 bframes=2 ! mp4mux name=m ! filesink "location=$scratch/gop.mp4" \
+    audiotestsrc num-buffers=150 freq=440 volume=0.5 ! audioconvert ! avenc_aac ! m.
 gst-launch-1.0 -q audiotestsrc freq=440 volume=0.5 ! pulsesink "device=$sink" &
 tone=$!
 # pactl's language-independent identifiers are the sink name and monitor source name.
@@ -31,4 +34,5 @@ for ((attempt=0; attempt<100; attempt++)); do
 done
 if (( attempt == 100 )); then echo 'Test tone did not reach the null sink' >&2; exit 1; fi
 PULSE_SINK="$sink" VBASH_AUDIO_DEVICE="Monitor of $sink" VBASH_MEDIA_TEST_DIR="$scratch" \
-    "$cargo" test --release --locked -p vbash-engine --target-dir "$target" --test media --test audio "$@" -- --ignored --test-threads=1
+    "$cargo" test --release --locked -p vbash-engine --target-dir "$target" --test media --test audio --test reader "$@" \
+    -- --ignored --test-threads=1

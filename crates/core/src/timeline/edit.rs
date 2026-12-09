@@ -181,7 +181,8 @@ mod tests {
     #[test]
     fn a_probed_legacy_clip_accepts_an_adjacent_clip_without_freezing_its_length() {
         let mut timeline = Timeline::single("legacy.mov");
-        timeline.append(1, "new.mp4", 1.0, &[], 120.0).unwrap();
+        TimelineEdit::Insert { lane: 1, clip: Clip { length: Some(1.0), ..Clip::new("new.mp4".into()) } }
+            .apply(&mut timeline, 120.0).unwrap();
         let edit = TimelineEdit::Move { lane: 1, index: 0, to_lane: 0, start: 2.5 };
         edit.apply_with_lengths(&mut timeline, 120.0, &[("legacy.mov".into(), 2.5)]).unwrap();
         let clips = &timeline.lanes[0].clips;
@@ -191,8 +192,10 @@ mod tests {
     #[test]
     fn a_clip_moves_between_lanes_but_cannot_overlap_a_neighbour() {
         let mut timeline = Timeline::default();
-        timeline.append(0, "a.mp4", 2.0, &[], 120.0).unwrap();
-        timeline.append(1, "b.mp4", 2.0, &[], 120.0).unwrap();
+        for (lane, path) in [(0, "a.mp4"), (1, "b.mp4")] {
+            TimelineEdit::Insert { lane, clip: Clip { length: Some(2.0), ..Clip::new(path.into()) } }
+                .apply(&mut timeline, 120.0).unwrap();
+        }
         let old = timeline.clone();
         let move_clip = |start| TimelineEdit::Move { lane: 0, index: 0, to_lane: 1, start };
         assert!(move_clip(1.0).apply(&mut timeline, 120.0).is_err());

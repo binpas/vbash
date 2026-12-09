@@ -14,8 +14,8 @@ use board::Surface;
 use rack::Rack;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    canvas, div, hsla, img, point, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, DispatchPhase, Div, Hsla, MouseButton,
-    MouseDownEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, SharedString, Stateful, StyleRefinement, Window,
+    canvas, div, hsla, img, point, prelude::*, px, rgb, AnyElement, App, ClickEvent, Context, DispatchPhase, Div, Entity, Hsla, MouseButton,
+    MouseDownEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, Role, SharedString, Stateful, StyleRefinement, Window,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{button::{Button, ButtonVariants}, switch::Switch, tooltip::Tooltip, ActiveTheme, Disableable, Selectable, Sizable, Theme};
@@ -23,7 +23,7 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use vbash_core::{
     def::{Category, Family, ModuleDef, Native, PortKind, Scale, SettingDef, SettingKind, SlotSpec, PROGRAM_ACTIONS},
     patch::{Cable, Edit, Module, ModuleId, Patch, MAX_CABLES},
-    timeline::LOOP_KEY,
+    timeline::{LANES, LOOP_KEY, TIMELINE_KEY},
     warp::WARP_KEY,
 };
 use vbash_engine::registry::Entry;
@@ -36,14 +36,17 @@ use super::{
     menus::{DeleteModule, DuplicateModule, FindModule, ResetModule, ToggleCollapsed},
     output_window::displays,
     palette,
-    timeline::{TimelineOverview, WIDTH as TIMELINE_WIDTH},
+    window::{MainWindow, TimelineEditor},
 };
 use crate::session::{Command, Session};
 
 const JACK: f32 = 22.0;
 const JACK_WIDTH: f32 = 66.0;
 const JACK_COLUMNS: usize = 7;
-const TIMELINE_JACK_COLUMNS: usize = 5;
+const TIMELINE_SIDEBAR_WIDTH: f32 = 228.0;
+const TIMELINE_PLAYBACK_JACK_WIDTH: f32 = 36.0;
+const TIMELINE_LANE_LABELS: [&str; LANES] = ["Lane 1", "Lane 2", "Lane 3", "Lane 4"];
+const TIMELINE_WIDTH: f32 = 510.0;
 const DIAL_WIDTH: f32 = 76.0;
 const DIAL_DIAMETER: f32 = 30.0;
 const CV_DIAL_WIDTH: f32 = 36.0;
@@ -97,9 +100,7 @@ fn settings_width(def: &ModuleDef) -> f32 {
 fn panel_width(def: &ModuleDef) -> Pixels {
     if def.fader.is_some() { return px(bus_width(def) * 2.0 + MIX_WIDTH + 2.0 * FACE_PAD + 2.0 * FACE_GAP + PANEL_EDGES); }
     if def.native() == Some(Native::Timeline) {
-        let timeline = visual_width(def);
-        let jacks = jack_bank_width(def.inputs.len()).max(jack_bank_width(TIMELINE_JACK_COLUMNS));
-        return px(adjacent_width(timeline, jacks).max(patch_bay_width(def.inputs.len(), def.outputs.len())) + PANEL_EDGES);
+        return px(adjacent_width(TIMELINE_WIDTH, TIMELINE_SIDEBAR_WIDTH) + PANEL_EDGES);
     }
     let cv = def.cv_params().count();
     let dials = dial_bank_width(def, cv);
@@ -282,7 +283,6 @@ fn show_meters(def: &ModuleDef) -> bool {
 
 /// Reserve the same width whether displays are enabled or not.
 fn visual_width(def: &ModuleDef) -> f32 {
-    if def.native() == Some(Native::Timeline) { return TIMELINE_WIDTH + 2.0 * FACE_PAD; }
     if def.native() == Some(Native::ClipBank) { return PADS_WIDTH + 2.0 * FACE_PAD; }
     if !show_monitor(def) { return 0.0; }
     let width = if show_meters(def) { PREVIEW[0].max(def.outputs.len() as f32 * 24.0 + 8.0) } else { PREVIEW[0] };
@@ -295,9 +295,9 @@ fn face_section(label: &'static str, theme: &Theme) -> Div {
             .text_color(theme.foreground).truncate().child(label))
 }
 
-fn jack_bank(count: usize, output: bool, theme: &Theme) -> Div {
+fn jack_bank(width: f32, output: bool, theme: &Theme) -> Div {
     face_section(if output { "OUTPUT" } else { "INPUT" }, theme)
-        .w(px(jack_bank_width(count))).flex_none()
+        .w(px(width)).flex_none()
         .when(output, |bank| bank.bg(theme.primary.opacity(0.17)))
 }
 
@@ -359,7 +359,7 @@ struct Controls {
     knobs: Vec<Option<Knob>>,
     /// Text fields for the `Text` and `Lines` settings, by setting key.
     fields: Vec<(String, TextField)>,
-    timeline: Option<(TimelineOverview, MediaTransport)>,
+    timeline: Option<(Entity<TimelineEditor>, MediaTransport)>,
     /// The A/B crossfader of a module with a `fader` param.
     fader: Option<Fader>,
 }
@@ -427,7 +427,7 @@ impl PatchView {
 
     pub fn select(&self, id: Option<ModuleId>) { self.selected.set(id); }
 
-    fn sync<V: Owner>(&mut self, session: &Session, window: &mut Window, cx: &mut Context<V>) {
+    fn sync<V: Owner>(&mut self, session: &Session, window: &mut Window, cx: &mut Context<V>, main: &MainWindow) {
         let modules = &session.patch.modules;
         if self.controls.iter().map(|c| (c.id, &c.def)).eq(modules.iter().map(|m| (m.id, &m.def))) { return; }
         let mut old = std::mem::take(&mut self.controls);
@@ -435,16 +435,19 @@ impl PatchView {
             Some(k) => old.swap_remove(k),
             None => Controls {
                 id: m.id, def: m.def.clone(), width: panel_width(&m.def), knobs: knobs(m, cx), fields: fields(m, window, cx),
-                timeline: (m.def.native() == Some(Native::Timeline)).then(|| (TimelineOverview::default(), MediaTransport::new(m.id, cx))),
+                timeline: (m.def.native() == Some(Native::Timeline)).then(|| {
+                    let main = main.clone();
+                    (cx.new(|cx| TimelineEditor::new_rack(main, cx)), MediaTransport::new(m.id))
+                }),
                 fader: fader(m),
             },
         }).collect();
     }
 
     pub fn render<V: Owner>(&mut self, session: &Session, images: &PreviewImages, open: &Option<SharedString>, devices: &Devices,
-        window: &mut Window, cx: &mut Context<V>, show_displays: bool) -> AnyElement
+        window: &mut Window, cx: &mut Context<V>, show_displays: bool, main: &MainWindow) -> AnyElement
     {
-        self.sync(session, window, cx);
+        self.sync(session, window, cx, main);
         self.jacks.borrow_mut().clear();
         let cables = &session.patch.cables;
         if self.cable_mode.opacity() > 0.0 && self.wires.iter().map(|(cable, _)| cable).ne(cables) {
@@ -597,26 +600,33 @@ impl PatchView {
         };
         let cv_count = def.cv_params().count();
         let inputs = if collapsed { def.inputs.len() + cv_count } else { def.inputs.len() };
-        // A fader module's open faceplate puts its jacks in the layer rows instead.
-        let have_jacks = (inputs > 0 || !def.outputs.is_empty()) && (collapsed || def.fader.is_none());
-        let jacks = have_jacks.then(|| div().flex_none().flex().self_start().items_start().gap(px(FACE_GAP))
-            .when(collapsed, |bay| bay.w_full().flex_wrap())
-            .when(timeline_open, |bay| bay.flex_col())
-            .when(inputs > 0, |bay| bay.child(jack_bank(inputs, false, theme)
-                .child(div().flex().flex_wrap().gap(px(FACE_GAP)).children(def.input_jacks().take(inputs).enumerate().map(|(j, (name, kind))| {
-                    let (patched, _, glow) = incoming(j as u8);
-                    self.jack((id, false, j as u8), name, None, kind, patched, glow, theme, cx)
-                })))))
-            .when(!def.outputs.is_empty(), |bay| bay.child(jack_bank(def.outputs.len(), true, theme)
-                .when(timeline_open, |bank| bank.w(px(jack_bank_width(TIMELINE_JACK_COLUMNS))))
-                .child(div().flex().flex_wrap().gap(px(FACE_GAP)).children(def.outputs.iter().enumerate().map(|(j, port)|
-                    self.jack((id, true, j as u8), &port.name, None, port.kind, false, images.control((id, j as u8)), theme, cx)))))));
+        // Open Timeline and fader panels organize their own jacks; folded panels use the standard banks.
+        let have_jacks = (inputs > 0 || !def.outputs.is_empty()) && (collapsed || (def.fader.is_none() && !timeline_open));
+        let input_jack = |j: u8, caption: &str, kind, group: Option<&str>, width, cx: &mut Context<V>| {
+            let (patched, _, glow) = incoming(j);
+            self.jack((id, false, j), caption, group, width, kind, patched, glow, theme, cx)
+        };
+        let output_jack = |j: u8, caption: &str, kind, group: Option<&str>, width, cx: &mut Context<V>| {
+            self.jack((id, true, j), caption, group, width, kind, false, images.control((id, j)), theme, cx)
+        };
+        let input_jacks = (have_jacks && inputs > 0).then(|| jack_bank(jack_bank_width(inputs), false, theme)
+            .child(div().flex().flex_wrap().gap(px(FACE_GAP)).children(def.input_jacks().take(inputs).enumerate().map(|(j, (name, kind))|
+                input_jack(j as u8, name, kind, None, JACK_WIDTH, cx)))));
+        let output_jacks = (have_jacks && !def.outputs.is_empty()).then(|| jack_bank(jack_bank_width(def.outputs.len()), true, theme)
+            .child(div().flex().flex_wrap().gap(px(FACE_GAP)).children(def.outputs.iter().enumerate().map(|(j, port)|
+                output_jack(j as u8, &port.name, port.kind, None, JACK_WIDTH, cx)))));
+        let patch_bay = |input, output| have_jacks.then(|| div().flex_none().flex().self_start().items_start().gap(px(FACE_GAP))
+            .when(collapsed, |bay| bay.w_full().flex_wrap()).children(input).children(output));
         // A failed reload of the module's file shows here while the last good version runs.
         let error = session.registry.entries.get(&module.kind).and_then(|e| e.error.clone())
             .or_else(|| session.module_errors.get(&id).cloned());
+        let expand = timeline_open.then(|| button(format!("timeline-edit-{}", id.0), "Expand").xsmall()
+            .tooltip("Open the full Timeline editor")
+            .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| this.edit_timeline(id, window, cx))));
         let header = div().flex_none().flex().items_center().gap_1().py_1()
-            .child(title).children(programs).children(learn_cc).child(collapse).child(remove);
-        let body = div().flex().flex_col().gap(px(FACE_GAP)).px(px(FACE_PAD)).pb(px(FACE_PAD)).child(header);
+            .child(title).children(programs).children(learn_cc).children(expand).child(collapse).child(remove);
+        let body = div().flex().flex_col().gap(px(FACE_GAP)).px(px(FACE_PAD)).pb(px(FACE_PAD))
+            .when(timeline_open, |body| body.flex_1().min_h_0()).child(header);
         let error = error.map(|error| {
             let error = SharedString::from(error);
             div().id("module-error").min_w_0().text_xs().line_height(px(13.)).text_color(theme.danger).truncate()
@@ -625,17 +635,11 @@ impl PatchView {
         let content_id = SharedString::from(format!("module-content-{}", id.0));
         // Folded panels keep every socket, in jack order, so their cables still land.
         let body = if collapsed {
-            if let Some((_, transport)) = &controls.timeline { transport.cancel_scrub(); }
-            body.children(jacks).children(error.map(|error| div().id(content_id).child(error)))
+            if let Some((editor, _)) = &controls.timeline {
+                editor.update(cx, |editor, cx| editor.cancel_pointer(cx));
+            }
+            body.children(patch_bay(input_jacks, output_jacks)).children(error.map(|error| div().id(content_id).child(error)))
         } else {
-            let media = images.media(id);
-            let transport = controls.timeline.as_ref().and_then(|(_, transport)| {
-                let Some(state) = media else {
-                    transport.cancel_scrub();
-                    return None;
-                };
-                Some(transport.render(state, !module.setting(LOOP_KEY).is_empty(), window, cx))
-            });
             let display = (show_displays && show_monitor(def)).then(|| {
                 let display = if show_meters(def) {
                     meters(def, id, images, theme)
@@ -678,7 +682,7 @@ impl PatchView {
                     f64::from(def.slot_spec(slot).to_unit(value))
                 });
                 let base = dial(slot, true, pushed, cx);
-                let jack = self.jack((id, false, j as u8), name, Some(&param.label), kind, patched, glow, theme, cx);
+                let jack = self.jack((id, false, j as u8), &param.label, None, CV_WIDTH - 2.0 * CV_PAD, kind, patched, glow, theme, cx);
                 let amount_dial = knobs[amount].as_ref().expect("CV amounts are dials")
                     .render(format!("knob-{}-{amount}", id.0), "Amt", format!("{name} CV amount"),
                         f64::from(def.slot_spec(amount).to_unit(module.values[amount])), None, learn(amount), window, cx);
@@ -688,6 +692,7 @@ impl PatchView {
                     .child(jack)
             };
             let content = div().id(content_id).flex().flex_col().gap(px(FACE_GAP));
+            let content = content.when(timeline_open, |content| content.flex_1().min_h_0());
             let content = if def.fader.is_some() {
                 // Inputs alternate between bus A on the left and bus B on the right; each row is a layer: its jack, then
                 // the params named after it. The crossfader and everything else sit between the buses.
@@ -695,7 +700,7 @@ impl PatchView {
                     let (title, accent) = if side == 0 { ("BUS A", palette::pink()) } else { ("BUS B", palette::cyan()) };
                     let rows = def.inputs.iter().enumerate().skip(side).step_by(2).map(|(j, port)| {
                         let (patched, _, glow) = incoming(j as u8);
-                        let jack = self.jack((id, false, j as u8), &port.name, None, port.kind, patched, glow, theme, cx);
+                        let jack = self.jack((id, false, j as u8), &port.name, None, JACK_WIDTH, port.kind, patched, glow, theme, cx);
                         let dials: Vec<_> = layer_params(def, &port.name).map(|slot| dial(slot, false, None, cx)).collect();
                         // Cells top-aligned like the CONTROLS bank; the socket drops to the dials' centre line.
                         div().flex().items_start().gap(px(FACE_GAP))
@@ -712,7 +717,7 @@ impl PatchView {
                     .map(|(slot, _)| dial(slot, false, None, cx)).collect();
                 let cards: Vec<_> = (0..cv_count).map(|cv| cv_card(cv, cx)).collect();
                 let outputs: Vec<_> = def.outputs.iter().enumerate().map(|(j, port)|
-                    self.jack((id, true, j as u8), &port.name, None, port.kind, false, images.control((id, j as u8)), theme, cx)).collect();
+                    self.jack((id, true, j as u8), &port.name, None, JACK_WIDTH, port.kind, false, images.control((id, j as u8)), theme, cx)).collect();
                 let mix = div().w(px(MIX_WIDTH + 2.0 * FACE_PAD)).flex_none().flex().flex_col().items_center().gap(px(FACE_GAP))
                     .p(px(FACE_PAD)).rounded_sm().bg(theme.foreground.opacity(0.04))
                     .children(display).children(fader)
@@ -720,43 +725,71 @@ impl PatchView {
                         .child(div().flex_none().p(px(CV_PAD)).rounded_sm().bg(theme.primary.opacity(0.17)).children(outputs)));
                 let (a, b) = (bus(0, cx), bus(1, cx));
                 content.child(div().flex().items_start().gap(px(FACE_GAP)).child(a).child(mix).child(b))
+            } else if let Some((editor, transport)) = &controls.timeline {
+                let state = images.media(id);
+                // The parent already has the session; never borrow it again through MainWindow while rendering.
+                editor.update(cx, |editor, cx| editor.set_snapshot(Some(id), module.setting(TIMELINE_KEY),
+                    session.patch.bpm, state, session.asset_dir(), session.format.fps, cx));
+
+                let dials = div().flex().items_start().gap(px(FACE_GAP)).children(
+                    def.params.iter().enumerate().map(|(slot, _)| dial(slot, false, None, cx)));
+                let tools = div().flex_none().flex().items_center().gap_3().px(px(FACE_PAD))
+                    .rounded_sm().bg(theme.foreground.opacity(0.04))
+                    .child(dials).child(transport.render(state, !module.setting(LOOP_KEY).is_empty(), cx));
+                let lanes = div().w(px(TIMELINE_WIDTH)).min_h_0().flex_none().flex().flex_col().gap(px(FACE_GAP))
+                    .child(editor.clone()).child(tools);
+                let playback_inputs = def.inputs.len() - LANES;
+                let playback_outputs = def.outputs.len() - LANES;
+                let w = TIMELINE_PLAYBACK_JACK_WIDTH;
+                let global_inputs = jack_bank(bank_width(playback_inputs, w), false, theme)
+                    .child(div().flex().gap(px(FACE_GAP)).children(def.inputs[..playback_inputs].iter().enumerate().map(|(j, port)|
+                        input_jack(j as u8, &port.name, port.kind, Some("Timeline"), w, cx))));
+                let global_outputs = jack_bank(bank_width(playback_outputs, w), true, theme)
+                    .child(div().flex().gap(px(FACE_GAP)).children(def.outputs[..playback_outputs].iter().enumerate().map(|(j, port)|
+                        output_jack(j as u8, &port.name, port.kind, Some("Timeline"), w, cx))));
+                let lane_width = (TIMELINE_SIDEBAR_WIDTH + FACE_GAP) / LANES as f32 - FACE_GAP;
+                let lane_patches = div().flex().gap(px(FACE_GAP)).children(TIMELINE_LANE_LABELS.into_iter().enumerate().map(|(lane, label)| {
+                    let input = playback_inputs + lane;
+                    let output = playback_outputs + lane;
+                    let control = input_jack(input as u8, "Control", def.inputs[input].kind, Some(label), lane_width, cx);
+                    let status = output_jack(output as u8, "Status", def.outputs[output].kind, Some(label), lane_width, cx);
+                    div().w(px(lane_width)).flex_none().flex().flex_col().items_center().gap(px(2.)).py(px(FACE_GAP))
+                        .rounded_sm().bg(theme.foreground.opacity(0.04))
+                        .child(panel_label(label, theme.foreground).h(px(14.)).font_weight(gpui_kit::FontWeight::SEMIBOLD))
+                        .child(control)
+                        .child(div().rounded_sm().bg(theme.primary.opacity(0.17)).child(status))
+                }));
+                // Putting the optional preview below the patch points keeps the canvas and sockets stationary.
+                let sidebar = div().w(px(TIMELINE_SIDEBAR_WIDTH)).flex_none().flex().flex_col().gap(px(FACE_GAP))
+                    .child(div().flex().justify_between().child(global_inputs).child(global_outputs))
+                    .child(lane_patches)
+                    .children(display.map(|preview| preview.self_center()));
+                content.child(div().flex_1().min_h_0().flex().gap(px(FACE_GAP)).child(lanes).child(sidebar))
             } else {
                 let dial_width = dial_bank_width(def, cv_count);
                 let dials = (dial_width > 0.0).then(|| face_section("CONTROLS", theme).w(px(dial_width)).flex_none()
                     .child(div().flex().flex_wrap().items_start().gap(px(FACE_GAP)).children(
                         def.params.iter().enumerate().filter(|(_, param)| !param.cv).map(|(slot, _)| dial(slot, false, None, cx)))));
                 let top = div().flex().items_start().gap(px(FACE_GAP));
-                if let Some((overview, controls)) = &controls.timeline {
-                    let overview = overview.render(module, session.patch.bpm, media, media.map(|state| controls.shown(state)), cx);
-                    let timeline = div().w(px(visual_width(def))).flex_none().flex().flex_col().gap(px(FACE_GAP))
-                        .child(div().flex().flex_col().gap(px(FACE_GAP)).p(px(FACE_PAD)).rounded_sm().bg(theme.foreground.opacity(0.04))
-                            .child(overview)
-                            .when(display.is_some() || transport.is_some(), |section| section.child(
-                                div().flex().items_center().gap(px(FACE_GAP)).children(transport).children(display))))
-                        .child(div().flex().items_start().gap_2().children(dials)
-                            .child(button(format!("timeline-edit-{}", id.0), "Edit").xsmall().tooltip("Open the Timeline editor")
-                                .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| this.edit_timeline(id, window, cx)))));
-                    content.child(top.child(timeline).children(jacks))
-                } else {
-                    let visual = (display.is_some() || pads.is_some()).then(|| {
-                        div().w(px(visual_width(def))).flex_none().flex().flex_col().items_center().gap(px(FACE_GAP))
-                            .p(px(FACE_PAD)).rounded_sm().bg(theme.foreground.opacity(0.04)).children(display).children(pads)
+                let jacks = patch_bay(input_jacks, output_jacks);
+                let visual = (display.is_some() || pads.is_some()).then(|| {
+                    div().w(px(visual_width(def))).flex_none().flex().flex_col().items_center().gap(px(FACE_GAP))
+                        .p(px(FACE_PAD)).rounded_sm().bg(theme.foreground.opacity(0.04)).children(display).children(pads)
+                });
+                let settings = self.settings(module, &controls.fields, open, devices, session.warp_edit == Some(id), cx)
+                    .map(|settings| face_section("SETTINGS", theme).w(px(settings_width(def))).flex_none().child(settings));
+                if cv_count == 0 {
+                    let details = (dials.is_some() || settings.is_some()).then(|| {
+                        div().flex_none().flex().flex_col().gap(px(FACE_GAP)).children(dials).children(settings)
                     });
-                    let settings = self.settings(module, &controls.fields, open, devices, session.warp_edit == Some(id), cx)
-                        .map(|settings| face_section("SETTINGS", theme).w(px(settings_width(def))).flex_none().child(settings));
-                    if cv_count == 0 {
-                        let details = (dials.is_some() || settings.is_some()).then(|| {
-                            div().flex_none().flex().flex_col().gap(px(FACE_GAP)).children(dials).children(settings)
-                        });
-                        content.when(visual.is_some() || details.is_some(), |content| content.child(top.children(visual).children(details)))
-                            .children(jacks)
-                    } else {
-                        let top = top.children(visual).children(dials).children(settings).children(jacks);
-                        let cards: Vec<_> = (0..cv_count).map(|cv| cv_card(cv, cx)).collect();
-                        let modulation = face_section("CV INPUT", theme).w(px(bank_width(cv_count, CV_WIDTH))).self_start()
-                            .child(div().flex().gap(px(FACE_GAP)).children(cards));
-                        content.child(top).child(modulation)
-                    }
+                    content.when(visual.is_some() || details.is_some(), |content| content.child(top.children(visual).children(details)))
+                        .children(jacks)
+                } else {
+                    let top = top.children(visual).children(dials).children(settings).children(jacks);
+                    let cards: Vec<_> = (0..cv_count).map(|cv| cv_card(cv, cx)).collect();
+                    let modulation = face_section("CV INPUT", theme).w(px(bank_width(cv_count, CV_WIDTH))).self_start()
+                        .child(div().flex().gap(px(FACE_GAP)).children(cards));
+                    content.child(top).child(modulation)
                 }
             };
             body.child(content.children(error))
@@ -865,8 +898,8 @@ impl PatchView {
     /// and unplug on click.
     /// `glow`, a control value, lights the socket in its colour.
     #[allow(clippy::too_many_arguments)]
-    fn jack<V: Owner>(&self, key: JackKey, name: &str, caption: Option<&str>, kind: PortKind, patched: bool, glow: Option<f32>,
-        theme: &Theme, cx: &mut Context<V>) -> AnyElement
+    fn jack<V: Owner>(&self, key: JackKey, caption: &str, group: Option<&str>, width: f32, kind: PortKind, patched: bool,
+        glow: Option<f32>, theme: &Theme, cx: &mut Context<V>) -> AnyElement
     {
         let (id, output, index) = key;
         let jacks = self.jacks.clone();
@@ -878,18 +911,16 @@ impl PatchView {
         let socket = div().id("socket").test_support().size(px(JACK)).flex_none().rounded_full().border_2().border_color(kind_color(kind)).bg(fill)
             .child(canvas(move |bounds, _, _| { jacks.borrow_mut().insert(key, bounds.center()); }, |_, _, _, _| {}).size_full());
         let element_id = format!("jack-{}-{}-{index}", id.0, if output { "out" } else { "in" });
-        let width = if caption.is_some() { CV_WIDTH - 2.0 * CV_PAD } else { JACK_WIDTH };
-        let text = caption.unwrap_or(name);
-        let label = panel_label(text.replace('_', " "), if output { theme.foreground } else { theme.muted_foreground });
+        let label = panel_label(caption.replace('_', " "), if output { theme.foreground } else { theme.muted_foreground });
         let jack = div().id(SharedString::from(element_id)).test_support().w(px(width)).flex_none()
             .flex().flex_col().items_center().gap(px(2.)).rounded_sm().border_1().border_color(gpui_kit::transparent_black())
             .child(socket).child(label);
-        let tip = SharedString::from(match (output, patched) {
-            (true, _) => format!("{text} (output)"),
-            (false, true) => format!("{text} (input): click to unplug"),
-            (false, false) => format!("{text} (input)"),
-        });
-        let jack = jack.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+        let (prefix, space) = group.map_or(("", ""), |group| (group, " "));
+        let direction = if output { "output" } else { "input" };
+        let action = if !output && patched { ": click to unplug" } else { "" };
+        let tip = SharedString::from(format!("{prefix}{space}{caption} ({direction}){action}"));
+        let jack = jack.when(group.is_some(), |jack| jack.role(Role::Group).aria_label(tip.clone()))
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
         if output {
             let dragging = self.dragging.clone();
             let pointed = self.pointed_output.clone();

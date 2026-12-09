@@ -6,7 +6,7 @@ use std::{path::PathBuf, process::Command, sync::Arc, time::{Duration, Instant}}
 
 use vbash_core::patch::{Edit, Patch};
 use vbash_core::timeline::{Clip, Lane, Timeline, TIMELINE_KEY};
-use vbash_engine::{natives::audio::OUTPUT, registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MediaAction};
+use vbash_engine::{natives::audio::OUTPUT, registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MediaAction, OscMessage};
 
 fn build_dir() -> PathBuf {
     std::env::var_os("VBASH_MEDIA_TEST_DIR").map_or_else(
@@ -338,7 +338,7 @@ fn two_pictures(engine: &Engine) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 #[ignore = "needs wgpu and the media test scratch directory"]
-fn timeline_composites_lanes_and_pulses_when_the_next_clip_starts() {
+fn timeline_composites_lanes_and_reports_zero_rate_in_a_gap() {
     let (red, blue) = (still("timeline-red.png", [255, 0, 0, 255]), still("timeline-blue.png", [0, 0, 255, 255]));
     let mut patch = media_patch(&red);
     let module = patch.modules[0].id;
@@ -349,24 +349,96 @@ fn timeline_composites_lanes_and_pulses_when_the_next_clip_starts() {
     ] };
     patch.apply(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value: lanes.to_setting() }).unwrap();
     let output = |name| (module, patch.modules[0].def.output_index(name).unwrap() as u8);
-    let (playing, start, index) = (output("playing_1"), output("start_1"), output("clip_1"));
+    let (top, bottom) = (output("status_1"), output("status_2"));
     let engine = Engine::spawn(Format { width: 64, height: 36, fps: 60 }).unwrap();
     engine.send(EngineMsg::FullReadback(true));
     engine.send(EngineMsg::Load(Arc::new(patch)));
     let pixel = |bundle: &FrameBundle| bundle.outputs.first().map(|(_, image)| image.get_pixel(32, 18).0);
     wait_until(&engine, 2, "both lanes blend", |bundle| {
-        control(bundle, playing) == 1.0 && control(bundle, index) == 1.0
+        control(bundle, top) == 0.5 && control(bundle, bottom) == 0.5
             && pixel(bundle).is_some_and(|[b, g, r, _]| b > 80 && g < 10 && r > 80)
     });
     wait_until(&engine, 2, "the gap reveals the lower lane", |bundle| {
-        control(bundle, playing) == 0.0 && control(bundle, index) == 0.0
+        control(bundle, top) == 0.0 && control(bundle, bottom) == 0.5
             && pixel(bundle).is_some_and(|[b, g, r, _]| b > 240 && g < 10 && r < 10)
     });
-    wait_until(&engine, 2, "the second clip pulses Start", |bundle| {
-        control(bundle, playing) == 1.0 && control(bundle, index) == 2.0 && control(bundle, start) == 1.0
+    wait_until(&engine, 2, "the next clip restores Lane 1 Status", |bundle| {
+        control(bundle, top) == 0.5 && pixel(bundle).is_some_and(|[b, g, r, _]| b > 80 && g < 10 && r > 80)
     });
-    wait_until(&engine, 1, "Start falls low again", |bundle| {
-        control(bundle, index) == 2.0 && control(bundle, start) == 0.0
+}
+
+#[test]
+#[ignore = "needs wgpu, gop.mp4 and the media test scratch directory"]
+fn timeline_lane_voltage_controls_independent_picture_sound_and_status() {
+    let movie = build_dir().join("gop.mp4");
+    let blue = still("timeline-cv-blue.png", [0, 0, 255, 255]);
+    let mut patch = media_patch(movie.to_str().unwrap());
+    let media = patch.modules[0].id;
+    let lanes = Timeline { lanes: vec![
+        Lane { clips: vec![Clip { length: Some(3.0), ..Clip::new(movie.to_str().unwrap().into()) }], ..Lane::default() },
+        Lane { clips: vec![Clip { length: Some(4.0), ..Clip::new(blue) }], ..Lane::default() },
+    ] };
+    patch.apply(Edit::SetSetting { module: media, key: TIMELINE_KEY.into(), value: lanes.to_setting() }).unwrap();
+    let def = &patch.modules[0].def;
+    let input = def.input_jack_index("control_1").unwrap() as u8;
+    let top = (media, def.output_index("status_1").unwrap() as u8);
+    let bottom = (media, def.output_index("status_2").unwrap() as u8);
+    let osc = Registry::builtins().get("osc").unwrap();
+    let value = osc.output_index("value").unwrap() as u8;
+    patch.apply(Edit::Add { kind: osc, position: None }).unwrap();
+    patch.apply(Edit::Connect { from: (patch.modules[2].id, value), to: (media, input) }).unwrap();
+    let engine = Engine::spawn(Format { width: 64, height: 36, fps: 60 }).unwrap();
+    engine.send(EngineMsg::FullReadback(true));
+    engine.send(EngineMsg::Load(Arc::new(patch.clone())));
+
+    let state = |bundle: &FrameBundle| bundle.media.iter().find(|(id, _)| *id == media).map(|(_, state)| *state);
+    let send_cv = |value| engine.send(EngineMsg::Osc(OscMessage { address: "/vbash/1".into(), value: Some(value) }));
+    let audio = |bundle: &FrameBundle| control(bundle, (media, 1));
+    let mut held_picture = None;
+    wait_until(&engine, 2, "a patched zero holds Lane 1 while Lane 2 runs", |bundle| {
+        if !state(bundle).is_some_and(|s| s.position > 0.2 && s.lane_positions[0] == Some(0.0))
+            || control(bundle, top) != 0.0 || control(bundle, bottom) != 0.5 || audio(bundle) != 0.0 { return false; }
+        let Some((_, image)) = bundle.outputs.first() else { return false };
+        assert!(image.pixels().any(|p| p[0] < 240), "paused lane should still cover the blue lane");
+        held_picture = Some(image.clone());
+        true
+    });
+    let held_picture = held_picture.unwrap();
+    for (voltage, rate) in [(0.25, 0.5), (0.5, 1.0), (1.0, 2.0)] {
+        send_cv(voltage);
+        let mut start = None;
+        wait_until(&engine, 2, "Lane 1 changes picture and audio at the patched rate", |bundle| {
+            let Some(s) = state(bundle) else { return false };
+            let lane = s.lane_positions[0].unwrap();
+            if control(bundle, top) != voltage { return false; }
+            let (main_start, lane_start) = *start.get_or_insert((s.position, lane));
+            let elapsed = s.position - main_start;
+            elapsed >= 0.1 && (lane - lane_start - rate * elapsed).abs() < 1e-6
+                && audio(bundle) > 0.02 && bundle.outputs.first().is_some_and(|(_, picture)| *picture != held_picture)
+        });
+    }
+    send_cv(0.0);
+    let mut stopped = None;
+    wait_until(&engine, 2, "zero freezes the current position instead of rewinding it", |bundle| {
+        let Some(s) = state(bundle) else { return false };
+        if control(bundle, top) != 0.0 || audio(bundle) != 0.0 { return false; }
+        let (at, lane) = *stopped.get_or_insert((s.position, s.lane_positions[0]));
+        s.position - at > 0.1 && lane == s.lane_positions[0] && lane.is_some_and(|t| t > 0.3)
+    });
+    engine.send(EngineMsg::Media { module: media, action: MediaAction::Scrub(0.75) });
+    wait_until(&engine, 2, "scrub aligns and pauses both lane playheads", |bundle| {
+        state(bundle).is_some_and(|s| !s.playing && s.position == 0.75 && s.lane_positions[0] == Some(0.75))
+            && control(bundle, top) == 0.0 && control(bundle, bottom) == 0.0 && audio(bundle) == 0.0
+    });
+    engine.send(EngineMsg::Media { module: media, action: MediaAction::Restart });
+    wait_until(&engine, 2, "restart rewinds the patched lane without opening its zero-rate gate", |bundle| {
+        state(bundle).is_some_and(|s| s.playing && s.position > 0.03 && s.lane_positions[0] == Some(0.0))
+            && control(bundle, top) == 0.0 && control(bundle, bottom) == 0.5
+    });
+    patch.apply(Edit::Disconnect((media, input))).unwrap();
+    engine.send(EngineMsg::Load(Arc::new(patch)));
+    wait_until(&engine, 2, "unpatching brings Lane 1 back onto the main clock", |bundle| {
+        state(bundle).is_some_and(|s| s.lane_positions[0].is_none()) && control(bundle, top) == 0.5
     });
 }
 

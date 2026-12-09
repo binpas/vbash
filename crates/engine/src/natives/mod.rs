@@ -116,11 +116,11 @@ const FIT: [&str; 3] = ["stretch", "contain", "cover"];
 
 pub fn defs() -> Vec<ModuleDef> {
     let rate = ParamDef { scale: Scale::Log, cv: true, ..param("rate", "Rate", 0.01, 20.0, 1.0) };
+    let mut timeline_inputs = vec![port("play", PortKind::Control), port("restart", PortKind::Control)];
     let mut timeline_outputs = vec![port("out", PortKind::Rgb), port("sound", PortKind::Audio), port("end", PortKind::Control)];
     for lane in 1..=LANES {
-        for jack in ["playing", "start", "clip"] {
-            timeline_outputs.push(port(&format!("{jack}_{lane}"), PortKind::Control));
-        }
+        timeline_inputs.push(port(&format!("control_{lane}"), PortKind::Control));
+        timeline_outputs.push(port(&format!("status_{lane}"), PortKind::Control));
     }
     vec![
         def(Native::Lfo, "lfo", "LFO", Category::Control,
@@ -178,10 +178,11 @@ pub fn defs() -> Vec<ModuleDef> {
             Vec::new(), vec![choice("fit", "Fit", &FIT, 2.0)], vec![port("out", PortKind::Rgb)],
             vec![setting("device", "Camera", SettingKind::Camera, "")]),
         def(Native::Timeline, "timeline", "Timeline", Category::Source,
-            "Plays four lanes of clips, with lane 1 on top. Patch Sound to an Output's audio jack to hear it. Play \
-             respects a patched gate; Pause overrides it. Restart jumps to Loop In and End fires when the timeline \
-             wraps. Each lane reports Playing, a Start pulse, and its one-based Clip number (zero in a gap).",
-            vec![port("play", PortKind::Control), port("restart", PortKind::Control)],
+            "Plays four lanes of clips, with lane 1 on top. Play, Restart and Speed apply to all lanes. End pulses \
+             when the main playhead wraps. Patch Lane Control for an independent playhead: 0 pauses, 0.5 is normal, \
+             1 is double. Lane Status reports the actual rate on the same scale (zero while paused or in a gap). \
+             Patch Sound to an Output's audio jack to hear the lane mix.",
+            timeline_inputs,
             vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0)],
             timeline_outputs, vec![setting(TIMELINE_KEY, "Timeline", SettingKind::Timeline, ""),
                 setting(LOOP_KEY, "Loop Range", SettingKind::Text, "")]),

@@ -18,7 +18,7 @@ use gpui_kit::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollEvent, SharedString, Subscription,
     Task, TestSupportExt as _, Window, WindowId, canvas, div, prelude::*, px,
 };
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
+use gpui_kit::component::{ActiveTheme, Disableable, Selectable, Sizable};
 use vbash_core::{
     patch::{DEFAULT_BPM, ModuleId},
     timeline::{Clip, LANES, STILL_LENGTH, Timeline, TimelineEdit, TrimEdge},
@@ -28,7 +28,7 @@ use vbash_engine::{MediaAction, MediaState, reader::MediaInfo};
 use super::{MainWindow, Owner};
 use crate::{session::Command, ui::controls::button};
 use paint::Artwork;
-use viewport::{DEFAULT_SCALE, View, Zoom, beat_seconds, snap};
+use viewport::{DEFAULT_SCALE, Snap, View, Zoom, beat_seconds, snap};
 
 const GUTTER: f32 = 54.0;
 const RULER: f32 = 28.0;
@@ -93,6 +93,15 @@ impl Document {
         }
         lengths
     }
+
+    fn clear_at(&self, lane: usize, skip: ClipId, start: f64, end: Option<f64>, bpm: f32, art: &Artwork) -> bool {
+        let end = end.unwrap_or(f64::INFINITY);
+        end > start + EPS && self.clips(lane).iter().enumerate().all(|(index, clip)| {
+            let id = ClipId { lane, index };
+            id == skip || end <= clip.start_at(bpm) + 1e-9
+                || start >= self.end(id, clip, bpm, art).unwrap_or(f64::INFINITY) - 1e-9
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -111,6 +120,12 @@ impl Area {
     }
     fn clamped_lane(self, p: Point<Pixels>) -> usize {
         (((self.y(p) - RULER) / self.lane_height().max(1.0)) as usize).min(LANES - 1)
+    }
+
+    fn ruler_or_head(self, p: Point<Pixels>, head_x: f64) -> bool {
+        let x = self.x(p);
+        (0.0..=self.width()).contains(&x) && p.y < self.nav_y()
+            && (p.y < self.lane_top(0) || (x - head_x).abs() <= 4.0)
     }
 }
 
@@ -157,7 +172,7 @@ struct DraggedClip {
 }
 
 #[derive(Clone, Copy)]
-struct Ghost { id: ClipId, lane: usize, start: f64, end: Option<f64> }
+struct Ghost { id: ClipId, lane: usize, start: f64, end: Option<f64>, guide: Option<f64>, valid: bool }
 
 #[derive(Clone, Copy)]
 enum RangePart { Pan, Left, Right }
@@ -175,9 +190,12 @@ struct SeekPreview { at: f64, sent: Instant }
 struct SelectionHint { lane: usize, start: f64 }
 
 #[derive(Clone, Copy)]
+struct Magnet { shift: bool, scale: f64, playhead: bool }
+
+#[derive(Clone, Copy)]
 enum Dialog { Pick { lane: usize, time: f64 }, Options(ClipId) }
 
-pub(super) struct TimelineEditor {
+pub(in crate::ui) struct TimelineEditor {
     main: MainWindow,
     focus: FocusHandle,
     _keys: Subscription,
@@ -189,6 +207,9 @@ pub(super) struct TimelineEditor {
     fps: u32,
     state: Option<MediaState>,
     bars: bool,
+    rack: bool,
+    fit_all: bool,
+    magnetic: bool,
     view: View,
     zoom: Option<(Zoom, Instant)>,
     area: Rc<Cell<Bounds<Pixels>>>,
@@ -198,6 +219,7 @@ pub(super) struct TimelineEditor {
     lane: usize,
     insert_at: Option<f64>,
     gesture: Option<Gesture>,
+    pointer_active: Rc<Cell<bool>>,
     ghost: Option<Ghost>,
     seek: Option<SeekPreview>,
     artwork: Rc<RefCell<Artwork>>,
@@ -206,6 +228,14 @@ pub(super) struct TimelineEditor {
 
 impl TimelineEditor {
     pub(super) fn new(main: MainWindow, cx: &mut Context<Self>) -> Self {
+        Self::with_layout(main, false, cx)
+    }
+
+    pub(in crate::ui) fn new_rack(main: MainWindow, cx: &mut Context<Self>) -> Self {
+        Self::with_layout(main, true, cx)
+    }
+
+    fn with_layout(main: MainWindow, rack: bool, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let keys_focus = focus.clone();
         let view = cx.weak_entity();
@@ -233,12 +263,13 @@ impl TimelineEditor {
             main, focus, _keys: keys, module: None, setting: String::new(), doc: Rc::default(), asset_dir: None,
             bpm: DEFAULT_BPM, fps: 60, state: None, bars: false, view: View::default(), zoom: None, area: Rc::default(),
             window: None, selected: None, selection_hint: None, lane: 0, insert_at: None, gesture: None, ghost: None,
+            rack, fit_all: rack, magnetic: true, pointer_active: Rc::default(),
             seek: None, artwork: Rc::new(RefCell::new(Artwork::new())), art_timer: None,
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn set_snapshot(&mut self, module: Option<ModuleId>, setting: &str, bpm: f32, state: Option<MediaState>,
+    pub(in crate::ui) fn set_snapshot(&mut self, module: Option<ModuleId>, setting: &str, bpm: f32, state: Option<MediaState>,
         asset_dir: Option<&Path>, fps: u32, cx: &mut Context<Self>)
     {
         let changed_module = module != self.module;
@@ -263,9 +294,11 @@ impl TimelineEditor {
             self.asset_dir = asset_dir.map(Path::to_owned);
             self.gesture = None;
             self.ghost = None;
+            self.pointer_active.set(false);
         }
         if changed_module {
             self.view = View::default();
+            self.fit_all = self.rack;
             self.zoom = None;
             self.seek = None;
             self.insert_at = None;
@@ -274,11 +307,12 @@ impl TimelineEditor {
         if self.bpm != bpm && matches!(self.gesture, Some(Gesture::Clip(_))) {
             self.gesture = None;
             self.ghost = None;
+            self.pointer_active.set(false);
         }
         let acknowledged = self.seek.is_some_and(|seek| state.is_some_and(|state| !state.playing && (state.position - seek.at).abs() < EPS));
         if acknowledged { self.seek = None; }
         let changed = changed_document || acknowledged || self.bpm != bpm || self.fps != fps
-            || self.state.map(state_key) != state.map(state_key);
+            || self.state != state;
         self.module = module;
         self.state = state;
         self.bpm = bpm;
@@ -293,19 +327,20 @@ impl TimelineEditor {
 
     fn extent(&self, area: Area, art: &Artwork) -> f64 {
         let duration = self.state.and_then(|state| state.duration).unwrap_or(0.0);
-        extent(self.doc.extent(self.bpm, art).max(duration), self.position(), area.width())
+        extent(self.doc.extent(self.bpm, art).max(duration), self.position(), area.width(), self.rack)
     }
 
     fn geometry(&self) -> (Area, View, f64) {
         let area = Area(self.area.get());
         let extent = self.extent(area, &self.artwork.borrow());
-        (area, self.view.fit(area.width(), extent), extent)
+        (area, fitted_view(self.view, area.width(), extent, self.fit_all), extent)
     }
 
     fn start_zoom(&mut self, target: f64, x: f64, cx: &mut Context<Self>) {
         let (area, view, extent) = self.geometry();
         let zoom = Zoom::new(view, target, x, area.width(), extent);
         if zoom.target() == view.scale { self.zoom = None; return; }
+        self.fit_all = false;
         self.zoom = Some((zoom, Instant::now()));
         cx.notify();
     }
@@ -316,6 +351,7 @@ impl TimelineEditor {
         let delta = event.delta.pixel_delta(px(32.0));
         let (area, view, extent) = self.geometry();
         if event.modifiers.shift || delta.x.abs() > delta.y.abs() {
+            self.fit_all = false;
             self.zoom = None;
             let dx = if delta.x.abs() > px(0.0) { delta.x } else { delta.y };
             self.view = View { left: view.left - value(dx) / view.scale, ..view }.fit(area.width(), extent);
@@ -327,14 +363,17 @@ impl TimelineEditor {
         }
     }
 
-    fn snap(&self, at: f64, length: Option<f64>, skip: Option<ClipId>, shift: bool, scale: f64, playhead: bool) -> f64 {
-        if shift { return at.max(0.0); }
+    fn snap(&self, at: f64, length: Option<f64>, skip: Option<ClipId>, magnet: Magnet, allowed: impl Fn(f64) -> bool) -> Snap {
+        if !self.magnetic || magnet.shift { return Snap { time: at.max(0.0), guide: None }; }
         let art = self.artwork.borrow();
-        let markers = self.state.into_iter().flat_map(|state| [Some(state.loop_start), state.loop_end].into_iter().flatten());
+        let markers = self.state.into_iter().flat_map(|state| [Some(state.loop_start), state.loop_end.or(state.duration)].into_iter().flatten());
         let edges = self.doc.iter().filter(|(id, _)| Some(*id) != skip).flat_map(|(id, clip)| {
             [Some(clip.start_at(self.bpm)), self.doc.end(id, clip, self.bpm, &art)].into_iter().flatten()
         });
-        snap(at, length, shift, scale, beat_seconds(self.bpm), markers.chain(playhead.then(|| self.position())).chain(edges))
+        let beat = beat_seconds(self.bpm);
+        let grid = self.bars.then_some(if beat * magnet.scale >= 16.0 { beat } else { beat * 4.0 })
+            .filter(|step| step * magnet.scale >= 16.0);
+        snap(at, length, true, magnet.scale, grid, markers.chain(magnet.playhead.then(|| self.position())).chain(edges), allowed)
     }
 
     fn send_media(&self, action: MediaAction, cx: &mut App) {
@@ -419,8 +458,17 @@ impl TimelineEditor {
 
     fn cancel_gesture(&mut self) {
         self.gesture = None;
+        self.pointer_active.set(false);
         self.ghost = None;
         self.selection_hint = None;
+    }
+
+    pub(in crate::ui) fn cancel_pointer(&mut self, cx: &mut Context<Self>) {
+        self.art_timer = None;
+        if self.gesture.is_some() {
+            self.cancel_gesture();
+            cx.notify();
+        }
     }
 
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -438,7 +486,8 @@ impl TimelineEditor {
     fn insertion(&self, point: Point<Pixels>, shift: bool) -> Option<(usize, f64)> {
         let (area, view, _) = self.geometry();
         if area.x(point) < 0.0 { return None; }
-        Some((area.lane(point)?, self.snap(view.time(area.x(point)), None, None, shift, view.scale, true)))
+        let magnet = Magnet { shift, scale: view.scale, playhead: true };
+        Some((area.lane(point)?, self.snap(view.time(area.x(point)), None, None, magnet, |_| true).time))
     }
 
     fn start_gesture(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> Option<Dialog> {
@@ -446,10 +495,11 @@ impl TimelineEditor {
         let pixel = area.x(event.position).clamp(0.0, area.width());
         let time = view.time(pixel);
         let art = self.artwork.borrow();
+        let moving_head = self.state.is_some() && area.ruler_or_head(event.position, view.x(self.position()));
         let scene = self.scene();
         let hit = scene.clip_at(area, view, event.position, &art);
         drop(art);
-        if event.button == MouseButton::Right || (event.button == MouseButton::Left && event.click_count == 2) {
+        if event.button == MouseButton::Right || (!moving_head && event.button == MouseButton::Left && event.click_count == 2) {
             if let Some((id, _, _, _)) = hit {
                 self.cancel_gesture();
                 self.selected = Some(id);
@@ -465,6 +515,7 @@ impl TimelineEditor {
         if event.button != MouseButton::Left { return None; }
         self.cancel_gesture();
         self.zoom = None;
+        let magnet = Magnet { shift: event.modifiers.shift, scale: view.scale, playhead: false };
         self.view = view;
         if event.position.y >= area.nav_y() && area.x(event.position) >= 0.0 {
             let target = pixel / area.width() * extent;
@@ -477,19 +528,24 @@ impl TimelineEditor {
                 right = self.view.time(area.width());
             }
             self.gesture = Some(Gesture::Range(RangeDrag { part, pointer: target, left, right, extent }));
-        } else if event.position.y < area.lane_top(0) && area.x(event.position) >= 0.0 && self.state.is_some() {
+        } else if moving_head {
             self.insert_at = None;
             self.gesture = Some(Gesture::Scrub);
-            self.scrub(self.snap(time, None, None, event.modifiers.shift, view.scale, false), cx);
+            self.scrub(self.snap(time, None, None, magnet, |_| true).time, cx);
         } else if let Some(lane) = area.lane(event.position) {
             self.lane = lane;
-            self.insert_at = (area.x(event.position) >= 0.0 && hit.is_none())
-                .then(|| self.snap(time, None, None, event.modifiers.shift, view.scale, true));
+            let empty_track = area.x(event.position) >= 0.0 && hit.is_none();
+            self.insert_at = empty_track.then(|| self.snap(time, None, None, magnet, |_| true).time);
             self.selected = hit.map(|(id, _, _, _)| id);
             if let Some((id, start, end, mode)) = hit {
                 self.gesture = Some(Gesture::Clip(DraggedClip { id, mode, pointer: event.position, mouse_time: time, start, end }));
+            } else if let Some(at) = self.insert_at.filter(|_| self.state.is_some()) {
+                self.gesture = Some(Gesture::Scrub);
+                self.scrub(at, cx);
             }
         }
+        if self.gesture.is_some() { self.fit_all = false; }
+        self.pointer_active.set(self.gesture.is_some());
         cx.notify();
         None
     }
@@ -498,8 +554,13 @@ impl TimelineEditor {
         let Some(gesture) = self.gesture else { return };
         let (area, view, _) = self.geometry();
         let pixel = area.x(position).clamp(0.0, area.width());
+        let magnet = Magnet { shift, scale: view.scale, playhead: true };
         match gesture {
-            Gesture::Scrub => self.scrub(self.snap(view.time(pixel), None, None, shift, view.scale, false), cx),
+            Gesture::Scrub => {
+                let at = self.snap(view.time(pixel), None, None, Magnet { playhead: false, ..magnet }, |_| true).time;
+                if self.insert_at.is_some() { self.insert_at = Some(at); }
+                self.scrub(at, cx);
+            }
             Gesture::Range(range) => {
                 let delta = pixel / area.width() * range.extent - range.pointer;
                 let min = View::min_span(area.width());
@@ -513,22 +574,30 @@ impl TimelineEditor {
             Gesture::Clip(drag) => {
                 if self.ghost.is_none() && (position.x - drag.pointer.x).abs().max((position.y - drag.pointer.y).abs()) < px(3.0) { return; }
                 let delta = view.time(pixel) - drag.mouse_time;
-                let (lane, start, end) = match drag.mode {
+                let art = self.artwork.borrow();
+                let clearance = |lane, start, end| self.doc.clear_at(lane, drag.id, start, end, self.bpm, &art);
+                let (lane, start, end, guide, valid) = match drag.mode {
                     ClipDrag::Move => {
                         let length = drag.end.map(|end| end - drag.start);
-                        let start = self.snap(drag.start + delta, length, Some(drag.id), shift, view.scale, true);
-                        (area.clamped_lane(position), start, length.map(|len| start + len))
+                        let lane = area.clamped_lane(position);
+                        let allowed = |start| clearance(lane, start, length.map(|len| start + len));
+                        let snapped = self.snap(drag.start + delta, length, Some(drag.id), magnet, allowed);
+                        (lane, snapped.time, length.map(|len| snapped.time + len), snapped.guide,
+                            allowed(snapped.time) && area.lane(position).is_some() && (0.0..=area.width()).contains(&area.x(position)))
                     }
                     ClipDrag::Trim(TrimEdge::In) => {
-                        let start = self.snap(drag.start + delta, None, Some(drag.id), shift, view.scale, true);
-                        (drag.id.lane, start, drag.end)
+                        let allowed = |start| clearance(drag.id.lane, start, drag.end);
+                        let snapped = self.snap(drag.start + delta, None, Some(drag.id), magnet, allowed);
+                        (drag.id.lane, snapped.time, drag.end, snapped.guide, allowed(snapped.time))
                     }
                     ClipDrag::Trim(TrimEdge::Out) => {
-                        let end = self.snap(drag.end.unwrap_or(drag.start + STILL_LENGTH) + delta, None, Some(drag.id), shift, view.scale, true);
-                        (drag.id.lane, drag.start, Some(end))
+                        let allowed = |end| clearance(drag.id.lane, drag.start, Some(end));
+                        let snapped = self.snap(drag.end.unwrap_or(drag.start + STILL_LENGTH) + delta, None, Some(drag.id), magnet, allowed);
+                        (drag.id.lane, drag.start, Some(snapped.time), snapped.guide, allowed(snapped.time))
                     }
                 };
-                self.ghost = Some(Ghost { id: drag.id, lane, start, end });
+                drop(art);
+                self.ghost = Some(Ghost { id: drag.id, lane, start, end, guide: guide.filter(|_| valid), valid });
                 cx.notify();
             }
         }
@@ -536,7 +605,8 @@ impl TimelineEditor {
 
     fn finish_gesture(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
         self.drag(event.position, event.modifiers.shift, cx);
-        if let (Some(Gesture::Clip(drag)), Some(ghost)) = (self.gesture.take(), self.ghost.take()) {
+        self.pointer_active.set(false);
+        if let (Some(Gesture::Clip(drag)), Some(ghost)) = (self.gesture.take(), self.ghost.take()) && ghost.valid {
             let ClipId { lane, index } = drag.id;
             let source_length = || self.artwork.borrow().duration(&self.doc.source(drag.id).path);
             let edit = match drag.mode {
@@ -558,16 +628,18 @@ impl TimelineEditor {
 
     fn scene(&self) -> paint::Scene {
         paint::Scene { doc: self.doc.clone(), bpm: self.bpm, bars: self.bars, view: self.view, state: self.state,
-            head: self.position(), lane: self.lane, selected: self.selected, ghost: self.ghost, insert_at: self.insert_at }
+            head: self.position(), lane: self.lane, selected: self.selected, ghost: self.ghost, insert_at: self.insert_at,
+            rack: self.rack, fit_all: self.fit_all }
     }
 }
 
-fn extent(clip_end: f64, head: f64, width: f64) -> f64 {
-    (clip_end.max(head) + (clip_end * 0.05).max(4.0)).max(16.0).max(width / DEFAULT_SCALE)
+fn extent(clip_end: f64, head: f64, width: f64, rack: bool) -> f64 {
+    if rack { (clip_end.max(head) * 1.15).max(6.0) }
+    else { (clip_end.max(head) + (clip_end * 0.05).max(4.0)).max(16.0).max(width / DEFAULT_SCALE) }
 }
 
-fn state_key(s: MediaState) -> (f64, Option<f64>, bool, f64, Option<f64>) {
-    (s.position, s.duration, s.playing, s.loop_start, s.loop_end)
+fn fitted_view(view: View, width: f64, extent: f64, fit_all: bool) -> View {
+    if fit_all { View::range(0.0, extent, width, extent) } else { view.fit(width, extent) }
 }
 
 fn range_part(at: f64, left: f64, right: f64, seconds_per_pixel: f64) -> RangePart {
@@ -637,15 +709,27 @@ impl Render for TimelineEditor {
                 .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); this.split(cx); })))
             .child(button("timeline-editor-delete", "Delete").xsmall().disabled(selected.is_none()).tooltip("Delete the selected clip (Delete)")
                 .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); this.delete(cx); })))
-            .child(button("timeline-editor-ruler", if self.bars { "Bars:Beats" } else { "Seconds" }).xsmall().tooltip("Switch ruler units")
-                .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); this.bars = !this.bars; cx.notify(); })))
+            .child(button("timeline-editor-snap", "Snap").xsmall().selected(self.magnetic)
+                .tooltip("Magnetic snapping to clip edges, the playhead and loop marks. Hold Shift to bypass.")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus, cx); this.magnetic = !this.magnetic; cx.notify();
+                })))
+            .when(!self.rack, |bar| bar.child(button("timeline-editor-ruler", if self.bars { "Bars:Beats" } else { "Seconds" }).xsmall().tooltip("Switch ruler units")
+                .on_click(cx.listener(|this, _, window, cx| { window.focus(&this.focus, cx); this.bars = !this.bars; cx.notify(); }))))
             .child(button("timeline-editor-fit", "Fit").xsmall().tooltip("Show the whole timeline")
                 .on_click(cx.listener(|this, _, window, cx| {
                     window.focus(&this.focus, cx);
+                    if this.rack {
+                        this.fit_all = true;
+                        this.zoom = None;
+                        cx.notify();
+                        return;
+                    }
                     let (area, _, extent) = this.geometry();
                     this.start_zoom(area.width() / extent, area.width() / 2.0, cx);
                 })))
-            .child(div().ml_1().text_xs().text_color(muted).child("Wheel: zoom · Shift+wheel: scroll · Shift: no snap"));
+            .when(!self.rack, |bar| bar.child(div().ml_1().text_xs().text_color(muted)
+                .child("Wheel: zoom · Shift+wheel: scroll · Shift: no snap")));
 
         let scene = self.scene();
         let art = self.artwork.clone();
@@ -653,6 +737,7 @@ impl Render for TimelineEditor {
         let focus = self.focus.clone();
         let view = cx.weak_entity();
         let main = self.main.clone();
+        let pointer_active = self.pointer_active.clone();
         let surface = canvas(move |bounds, window, _| {
             if area.replace(bounds) != bounds { window.on_next_frame(|window, _| window.refresh()); }
             window.insert_hitbox(bounds, HitboxBehavior::Normal)
@@ -664,9 +749,11 @@ impl Render for TimelineEditor {
             let cursor = if mouse.y >= area.nav_y() && area.x(mouse) >= 0.0 {
                 let part = range_part(area.x(mouse) / area.width() * extent, view_pos.left, view_pos.time(area.width()), extent / area.width());
                 if matches!(part, RangePart::Pan) { CursorStyle::PointingHand } else { CursorStyle::ResizeLeftRight }
+            } else if scene.state.is_some() && area.ruler_or_head(mouse, view_pos.x(scene.head)) {
+                CursorStyle::ResizeLeftRight
             } else if let Some((_, _, _, mode)) = scene.clip_at(area, view_pos, mouse, &art) {
                 match mode { ClipDrag::Move => CursorStyle::OpenHand, ClipDrag::Trim(_) => CursorStyle::ResizeLeftRight }
-            } else if mouse.y < area.lane_top(0) && area.x(mouse) >= 0.0 {
+            } else if area.lane(mouse).is_some() && area.x(mouse) >= 0.0 {
                 CursorStyle::PointingHand
             } else {
                 CursorStyle::Arrow
@@ -683,8 +770,9 @@ impl Render for TimelineEditor {
                 if let Ok(Some(request)) = result { dialog(&main, module, request, window, cx); }
                 cx.stop_propagation();
             });
+            let moving_active = pointer_active.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                if phase != DispatchPhase::Capture || cx.has_active_drag() { return; }
+                if phase != DispatchPhase::Capture || !moving_active.get() || cx.has_active_drag() { return; }
                 let _ = moving.update(cx, |this, cx| {
                     if event.pressed_button == Some(MouseButton::Left) {
                         this.drag(event.position, event.modifiers.shift, cx);
@@ -695,8 +783,9 @@ impl Render for TimelineEditor {
                 });
             });
             // Capture release even outside the board, but don't consume a platform file drop.
+            let release_active = pointer_active.clone();
             window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                if phase == DispatchPhase::Capture && event.button == MouseButton::Left && !cx.has_active_drag() {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left && release_active.get() && !cx.has_active_drag() {
                     let _ = up.update(cx, |this, cx| {
                         if this.gesture.is_some() { this.finish_gesture(event, cx); cx.stop_propagation(); }
                     });
@@ -713,8 +802,11 @@ impl Render for TimelineEditor {
                 if this.focus.is_focused(window) { this.key(event, cx); }
             }))
             .child(toolbar)
-            .child(div().id("timeline-editor-canvas").test_support().flex_1().min_h(px(130.0)).overflow_hidden().role(Role::Region)
-                .aria_label("Timeline lanes and ruler").aria_description("Click the ruler to scrub. Drag clip edges to trim. Double-click a lane to add a clip.")
+            .child(div().id(if self.rack { SharedString::from(format!("timeline-rack-canvas-{}", module.0)) }
+                    else { SharedString::from("timeline-editor-canvas") })
+                .test_support().flex_1().min_h(px(130.0)).overflow_hidden().role(Role::Region)
+                .aria_label("Timeline lanes and ruler")
+                .aria_description("Drag clips between lanes or drag a clip edge to trim. Drag the playhead or ruler to scrub.")
                 .on_scroll(cx.listener(|this, event, _, cx| this.wheel(event, cx)))
                 .on_drop(move |paths: &ExternalPaths, window, cx| {
                     let at = art_view.update(cx, |this, _| this.insertion(window.mouse_position(), window.modifiers().shift));

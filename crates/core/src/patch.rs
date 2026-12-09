@@ -492,7 +492,14 @@ impl Patch {
         }
         if patch.modules.len() > MAX_MODULES { return Err(FULL.into()); }
         for c in &wire.cables {
-            let from = patch.module(ModuleId(c.from.module)).and_then(|m| m.def.output_index(&c.from.port));
+            let from = patch.module(ModuleId(c.from.module)).and_then(|m| {
+                m.def.output_index(&c.from.port).or_else(|| {
+                    // Old Playing cables have a rate signal now. Start pulses and clip numbers have no equivalent.
+                    let lane = c.from.port.strip_prefix("playing_")
+                        .filter(|n| m.def.native() == Some(Native::Timeline) && matches!(*n, "1" | "2" | "3" | "4"))?;
+                    m.def.output_index(&format!("status_{lane}"))
+                })
+            });
             let to = patch.module(ModuleId(c.to.module)).and_then(|m| m.def.input_jack_index(&c.to.port));
             if let (Some(from), Some(to)) = (from, to) {
                 let edit = Edit::Connect { from: (ModuleId(c.from.module), from as u8), to: (ModuleId(c.to.module), to as u8) };

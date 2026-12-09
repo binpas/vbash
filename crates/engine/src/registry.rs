@@ -269,6 +269,30 @@ mod tests {
     }
 
     #[test]
+    fn legacy_timeline_playing_cables_route_to_status_without_reusing_pulse_or_index_cables() {
+        use vbash_core::patch::{ModuleId, Patch};
+        let registry = Registry::builtins();
+        let load = |text: &str| Patch::from_json(text, |id| registry.get(id)).unwrap();
+        let patch = load(r#"{
+            "version":1,
+            "modules":[{"id":1,"kind":"timeline"},{"id":2,"kind":"timeline"}],
+            "cables":[
+                {"from":{"module":1,"port":"playing_4"},"to":{"module":2,"port":"play"}},
+                {"from":{"module":1,"port":"start_4"},"to":{"module":2,"port":"restart"}},
+                {"from":{"module":1,"port":"clip_4"},"to":{"module":2,"port":"control_4"}},
+                {"from":{"module":1,"port":"status_1"},"to":{"module":2,"port":"control_1"}}
+            ]
+        }"#);
+        let saved = patch.to_json();
+        let def = &patch.module(ModuleId(1)).unwrap().def;
+        let ports: Vec<_> = patch.cables.iter()
+            .map(|c| (def.outputs[c.from.1 as usize].name.as_str(), def.inputs[c.to.1 as usize].name.as_str()))
+            .collect();
+        assert_eq!(ports, [("status_4", "play"), ("status_1", "control_1")]);
+        assert_eq!(load(&saved).to_json(), saved);
+    }
+
+    #[test]
     fn user_files_reload_and_conflict() {
         let dir = std::env::temp_dir().join(format!("vbash-registry-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

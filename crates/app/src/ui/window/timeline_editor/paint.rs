@@ -17,7 +17,7 @@ use vbash_engine::reader::{self, artwork::{ArtworkCache, Thumbnail}};
 
 use crate::ui::{images::convert, palette};
 use super::{Area, CLIP_INSET, Clip, ClipDrag, ClipId, Document, EPS, Ghost, LANES, MediaInfo, MediaState, SourceTime,
-    STILL_LENGTH, TrimEdge, View, extent, nanos, seconds, value, viewport::{beat_seconds, ticks}};
+    STILL_LENGTH, TrimEdge, View, extent, fitted_view, nanos, seconds, value, viewport::{beat_seconds, ticks}};
 
 const MIN_CLIP_PIXELS: f64 = 3.0;
 const MAX_THUMBS: usize = 48;
@@ -139,12 +139,14 @@ pub(super) struct Scene {
     pub selected: Option<ClipId>,
     pub ghost: Option<Ghost>,
     pub insert_at: Option<f64>,
+    pub rack: bool,
+    pub fit_all: bool,
 }
 
 impl Scene {
     pub fn extent(&self, area: Area, art: &Artwork) -> f64 {
         let duration = self.state.and_then(|state| state.duration).unwrap_or(0.0);
-        extent(self.doc.extent(self.bpm, art).max(duration), self.head, area.width())
+        extent(self.doc.extent(self.bpm, art).max(duration), self.head, area.width(), self.rack)
     }
 
     pub fn clip_at(&self, area: Area, view: View, p: Point<Pixels>, art: &Artwork) -> Option<(ClipId, f64, Option<f64>, ClipDrag)> {
@@ -171,7 +173,7 @@ impl Scene {
     pub fn paint(&self, area: Area, focused: bool, art: &mut Artwork, window: &mut Window, cx: &mut App) -> (View, f64) {
         art.begin(&self.doc, window);
         let extent = self.extent(area, art);
-        let view = self.view.fit(area.width(), extent);
+        let view = fitted_view(self.view, area.width(), extent, self.fit_all);
         let colors = Colors::new(cx);
         let coords = Coordinates { area, view };
         let mut p = Painter { window, cx, colors };
@@ -208,7 +210,8 @@ impl Scene {
             let bounds = coords.clip_bounds(ghost.lane, ghost.start, ghost.end);
             let visible = bounds.intersect(&track);
             if positive(visible) {
-                p.clip(visible, bounds, &self.doc.source(ghost.id).name, ghost.lane, ghost.end.is_none(), ClipStyle::Ghost);
+                let style = if ghost.valid { ClipStyle::Ghost } else { ClipStyle::Blocked };
+                p.clip(visible, bounds, &self.doc.source(ghost.id).name, ghost.lane, ghost.end.is_none(), style);
             }
         }
         if let Some(time) = self.insert_at.filter(|_| self.selected.is_none()) {
@@ -220,7 +223,22 @@ impl Scene {
                 p.rect(rect(x - px(2.0), top, px(5.0), px(2.0)), tint);
             }
         }
+        if let Some(guide) = self.ghost.and_then(|ghost| ghost.guide) {
+            let x = coords.at(guide);
+            if x >= track.left() && x <= track.right() {
+                p.rect(rect(x - px(1.0), track.top(), px(2.0), track.size.height), colors.foreground);
+            }
+        }
         if let Some(state) = self.state {
+            for (lane, at) in state.lane_positions.into_iter().enumerate() {
+                let Some(at) = at else { continue };
+                let x = coords.at(at);
+                if (x - coords.at(self.head)).abs() <= px(3.0) || x < track.left() || x >= track.right() { continue; }
+                let y = area.lane_top(lane);
+                let tint = palette::pad(lane);
+                p.rect(rect(x, y, px(2.0), px(area.lane_height())), tint);
+                p.rect(rect((x - px(2.0)).max(track.left()), y, px(6.0), px(3.0)), tint);
+            }
             for (at, label) in [(Some(state.loop_start), "IN"), (state.loop_end, "OUT")] {
                 let Some(at) = at else { continue };
                 let x = coords.at(at);
@@ -233,7 +251,7 @@ impl Scene {
             let x = coords.at(self.head);
             if x >= track.left() && x <= track.right() {
                 p.rect(rect(x - px(0.5), area.0.top(), px(1.5), area.nav_y() - area.0.top()), colors.playhead);
-                p.rect(rect((x - px(3.0)).max(track.left()), area.0.top(), px(7.0), px(4.0)), colors.playhead);
+                p.rect(rect((x - px(4.0)).max(track.left()), area.0.top(), px(9.0), px(7.0)), colors.playhead);
             }
         }
         p.navigation(coords, extent, self.head, self.state.is_some());
@@ -257,18 +275,18 @@ impl Coordinates {
 }
 
 #[derive(Clone, Copy)]
-struct Colors { background: Hsla, foreground: Hsla, muted: Hsla, border: Hsla, primary: Hsla, playhead: Hsla }
+struct Colors { background: Hsla, foreground: Hsla, muted: Hsla, border: Hsla, primary: Hsla, playhead: Hsla, danger: Hsla }
 
 impl Colors {
     fn new(cx: &App) -> Self {
         let theme = cx.theme();
         Self { background: theme.background, foreground: theme.foreground, muted: theme.muted_foreground,
-            border: theme.border, primary: theme.primary, playhead: palette::orange(theme) }
+            border: theme.border, primary: theme.primary, playhead: palette::orange(theme), danger: theme.danger }
     }
 }
 
 #[derive(Clone, Copy)]
-enum ClipStyle { Normal, Selected, Original, Ghost }
+enum ClipStyle { Normal, Selected, Original, Ghost, Blocked }
 
 struct Painter<'a> { window: &'a mut Window, cx: &'a mut App, colors: Colors }
 
@@ -314,8 +332,8 @@ impl Painter<'_> {
     }
 
     fn clip(&mut self, visible: Bounds<Pixels>, bounds: Bounds<Pixels>, name: &SharedString, lane: usize, open: bool, style: ClipStyle) {
-        let tint = palette::pad(lane);
-        let selected = matches!(style, ClipStyle::Selected | ClipStyle::Ghost);
+        let tint = if matches!(style, ClipStyle::Blocked) { self.colors.danger } else { palette::pad(lane) };
+        let selected = matches!(style, ClipStyle::Selected | ClipStyle::Ghost | ClipStyle::Blocked);
         let faded = matches!(style, ClipStyle::Original);
         self.rect(visible, self.colors.background);
         self.rect(visible, tint.opacity(if selected { 0.28 } else if faded { 0.06 } else { 0.16 }));

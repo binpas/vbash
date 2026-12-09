@@ -25,8 +25,6 @@ pub enum Command {
     Edit(Edit),
     Media { module: ModuleId, action: MediaAction },
     MediaLoop { module: ModuleId, start: f64, end: Option<f64> },
-    AppendTimelineClip { module: ModuleId, lane: usize, path: String, length: f64, lengths: Vec<(String, f64)> },
-    RemoveTimelineClip { module: ModuleId, lane: usize },
     TimelineEdit { module: ModuleId, edit: TimelineEdit, lengths: Vec<(String, f64)> },
     InsertTimelineClips { module: ModuleId, lane: usize, start: f64, files: Vec<(String, f64)>, lengths: Vec<(String, f64)> },
     New,
@@ -440,19 +438,6 @@ impl Session {
                 if value != timeline.setting(LOOP_KEY) {
                     return self.apply_at(Command::Edit(Edit::SetSetting { module, key: LOOP_KEY.into(), value }), now);
                 }
-            }
-            Command::AppendTimelineClip { module, lane, path, length, lengths } => {
-                let mut timeline = Timeline::parse(self.timeline(module)?);
-                timeline.append(lane, &path, length, &lengths, self.patch.bpm)?;
-                self.change_timeline(module, timeline, "Append clip", now)?;
-                if let Some(dir) = file_parent(&path) {
-                    self.file_dir = Some(dir);
-                    self.save_settings();
-                }
-            }
-            Command::RemoveTimelineClip { module, lane } => {
-                let mut timeline = Timeline::parse(self.timeline(module)?);
-                if timeline.remove_last(lane) { self.change_timeline(module, timeline, "Remove clip", now)?; }
             }
             Command::TimelineEdit { module, edit, lengths } => {
                 let setting = self.timeline(module)?;
@@ -1309,8 +1294,8 @@ mod tests {
         let mut s = Session::new(Some(settings.clone()), modules.clone(), None);
         let timeline = s.registry.get("timeline").unwrap();
         s.apply(Command::Edit(Edit::Add { kind: timeline, position: None })).unwrap();
-        s.apply(Command::AppendTimelineClip { module: ModuleId(1), lane: 0, path: "/clips/night/a.mp4".into(),
-            length: 3.0, lengths: Vec::new() }).unwrap();
+        s.apply(Command::InsertTimelineClips { module: ModuleId(1), lane: 0, start: 0.0,
+            files: vec![("/clips/night/a.mp4".into(), 3.0)], lengths: Vec::new() }).unwrap();
         s.apply(Command::SaveAs(patches.join("set"))).unwrap();
         let next = Session::new(Some(settings), modules, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1450,12 +1435,12 @@ mod tests {
     }
 
     #[test]
-    fn timeline_append_resolves_the_legacy_tail_and_removal_is_undoable() {
+    fn timeline_insert_resolves_the_legacy_tail_and_deletion_is_undoable() {
         let mut s = session_with("timeline");
         let module = ModuleId(1);
         let legacy = Timeline::single("first.mov").to_setting();
         s.apply(Command::Edit(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value: legacy.clone() })).unwrap();
-        s.apply(Command::AppendTimelineClip { module, lane: 0, path: "next.png".into(), length: 5.0,
+        s.apply(Command::InsertTimelineClips { module, lane: 0, start: 2.5, files: vec![("next.png".into(), 5.0)],
             lengths: vec![("first.mov".into(), 2.5)] }).unwrap();
         let appended = s.timeline(module).unwrap().to_owned();
         let timeline = Timeline::parse(&appended);
@@ -1463,7 +1448,7 @@ mod tests {
         let next = &timeline.lanes[0].clips[1];
         assert_eq!((first.length, next.path.as_str(), next.start, next.length),
             (Some(2.5), "next.png", 2.5, Some(5.0)));
-        s.apply(Command::RemoveTimelineClip { module, lane: 0 }).unwrap();
+        s.apply(Command::TimelineEdit { module, edit: TimelineEdit::Delete { lane: 0, index: 1 }, lengths: Vec::new() }).unwrap();
         assert_eq!(Timeline::parse(s.timeline(module).unwrap()).lanes[0].clips, [first.clone()]);
         s.apply(Command::Undo).unwrap();
         assert_eq!(s.timeline(module).unwrap(), appended);
@@ -1499,9 +1484,9 @@ mod tests {
         let amount = s.patch.modules[0].def.amount_slot(0).unwrap() as u16;
         assert_eq!(label(&mut s, set(1, 0, 0.1)), "Change Rotate");
         assert_eq!(label(&mut s, set(1, amount, 0.5)), "Change Rotate amount");
-        let append = Command::AppendTimelineClip { module: ModuleId(2), lane: 0, path: "/clips/a.mp4".into(),
-            length: 2.0, lengths: Vec::new() };
-        assert_eq!(label(&mut s, append), "Append clip");
+        let insert = Command::InsertTimelineClips { module: ModuleId(2), lane: 0, start: 0.0,
+            files: vec![("/clips/a.mp4".into(), 2.0)], lengths: Vec::new() };
+        assert_eq!(label(&mut s, insert), "Insert clip");
         assert_eq!(label(&mut s, Command::Edit(Edit::Arrange(ModuleId(1), [0, 0]))), "Move Ramps");
         assert_eq!(label(&mut s, Command::Edit(Edit::Connect { from: (ModuleId(1), 0), to: (ModuleId(3), 0) })), "Connect cable");
         assert_eq!(label(&mut s, Command::Edit(Edit::Disconnect((ModuleId(3), 0)))), "Disconnect cable");

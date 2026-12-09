@@ -32,7 +32,6 @@ pub(super) trait Owner: ChoiceOwner {
     /// Asks for a file for the setting `key` of `module`: a dialog titled `title`, filtered by `extensions` unless empty.
     fn pick_file(&mut self, module: vbash_core::patch::ModuleId, key: String, title: String, extensions: Vec<String>,
         window: &mut Window, cx: &mut Context<Self>);
-    fn pick_timeline_clip(&mut self, module: vbash_core::patch::ModuleId, lane: usize, window: &mut Window, cx: &mut Context<Self>);
     fn edit_timeline(&mut self, module: vbash_core::patch::ModuleId, window: &mut Window, cx: &mut Context<Self>);
     fn timeline_clip_options(&mut self, module: vbash_core::patch::ModuleId, lane: usize, clip: usize, window: &mut Window,
         cx: &mut Context<Self>);

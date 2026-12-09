@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Timeline and Clip Bank share one sample-clocked transport. Decoder workers only follow clips near its head.
+//! Timeline and Clip Bank share a sample clock. A patched lane advances independently on that clock.
 
 use std::path::Path;
 
@@ -14,6 +14,18 @@ const LOOKAHEAD: f64 = 0.25;
 const MIN_LOOP: f64 = 0.02;
 const TIME_EPSILON: f64 = 1e-10;
 const END: usize = 2;
+const FIRST_LANE_CONTROL: usize = 2;
+const FIRST_LANE_STATUS: usize = 3;
+const MAX_SPEED: f64 = 4.0;
+/// The middle of a normal 0..1 control signal is unity.
+const UNITY_VOLTAGE: f64 = 0.5;
+
+fn lane_speed(master: f64, voltage: Option<f32>) -> f64 {
+    voltage.map_or(master, |v| {
+        let multiplier = (f64::from(v) / UNITY_VOLTAGE).max(0.0);
+        (master * multiplier.min(MAX_SPEED)).min(MAX_SPEED)
+    })
+}
 
 fn ns(seconds: f64) -> i64 { (seconds * 1e9).round() as i64 }
 fn seconds(ns: i64) -> f64 { ns as f64 / 1e9 }
@@ -49,6 +61,24 @@ impl Range {
             None => (to, false),
         }
     }
+
+    fn horizon(self, from: f64, distance: f64, speed: f64) -> Horizon {
+        let lead = distance + LOOKAHEAD * speed;
+        let ahead = from + lead;
+        let before_out = |at: f64| self.end.map_or(at, |end| at.min(end - 1e-9));
+        let last = from + distance;
+        let after_wrap = self.end.filter(|&end| speed > 0.0 && ahead >= end)
+            .map(|end| (self.start + (last - end).max(0.0), self.start + ahead - end));
+        Horizon { lead, last: before_out(last).max(from), ahead: before_out(ahead),
+            after_wrap: after_wrap.map(|(last, ahead)| (before_out(last), before_out(ahead))) }
+    }
+}
+
+struct Horizon {
+    lead: f64,
+    last: f64,
+    ahead: f64,
+    after_wrap: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -195,12 +225,34 @@ struct Block {
     bpm: f32,
 }
 
+#[derive(Default)]
+struct LaneTransport {
+    /// None follows the master playhead exactly.
+    position: Option<f64>,
+    active: Option<usize>,
+    block: Option<Block>,
+}
+
+impl LaneTransport {
+    fn start(&mut self, master: f64, speed: f64, range: Range) -> f64 {
+        match &mut self.position {
+            Some(at) => {
+                if speed > 0.0 && !range.contains(*at) {
+                    *at = range.start;
+                    self.active = None;
+                }
+                *at
+            }
+            None => master,
+        }
+    }
+}
+
 /// The same player serves a whole Timeline or one Clip Bank pad.
 pub(super) struct Player {
     timeline: Timeline,
     readers: [Vec<ClipRead>; LANES],
-    playing: [Option<usize>; LANES],
-    active: [Option<usize>; LANES],
+    lanes: [LaneTransport; LANES],
     pos: f64,
     duration: Option<f64>,
     markers: Range,
@@ -208,16 +260,15 @@ pub(super) struct Player {
     restart_held: bool,
     jump: Option<Jump>,
     waiting: bool,
-    block: Option<Block>,
     scratch: Vec<[f32; 2]>,
 }
 
 impl Player {
     pub(super) fn new(timeline: Timeline) -> Self {
         let mut player = Self {
-            timeline: Timeline::default(), readers: std::array::from_fn(|_| Vec::new()), active: [None; LANES],
-            playing: [None; LANES], pos: 0.0, duration: None, markers: Range::default(), manual_play: true, restart_held: false,
-            jump: Some(Jump::Restart), waiting: false, block: None, scratch: Vec::new(),
+            timeline: Timeline::default(), readers: std::array::from_fn(|_| Vec::new()), lanes: Default::default(),
+            pos: 0.0, duration: None, markers: Range::default(), manual_play: true, restart_held: false,
+            jump: Some(Jump::Restart), waiting: false, scratch: Vec::new(),
         };
         player.set_timeline(timeline);
         player
@@ -226,10 +277,15 @@ impl Player {
     fn range(&self) -> Range { self.markers.within(self.duration) }
 
     fn discontinuity(&mut self) {
-        self.active.fill(None);
-        self.playing.fill(None);
+        for lane in &mut self.lanes { lane.active = None; }
         self.waiting = true;
         for read in self.readers.iter_mut().flatten() { read.invalidate_picture(); }
+    }
+
+    fn align_lanes(&mut self) {
+        for lane in &mut self.lanes {
+            if let Some(at) = &mut lane.position { *at = self.pos; }
+        }
     }
 
     fn extent(&self, bpm: f32) -> Option<f64> {
@@ -247,19 +303,19 @@ impl SourceModule for Player {
         let gpu = frame.gpu;
         controls.fill(0.0);
         clear(encoder, &out.view, 0.0);
-        self.block = None;
         let gate = inputs[0].is_none_or(|input| input >= 0.5);
         let restart = inputs[1].is_some_and(|input| input >= 0.5);
         let rising = restart && !self.restart_held;
         self.restart_held = restart;
-        let speed = f64::from(values[0].clamp(0.0, 4.0));
-        let run = self.manual_play && gate && speed >= 0.01;
-        let step = if run { speed / HZ } else { 0.0 };
-        let distance = step * frame.samples as f64;
+        let speed = f64::from(values[0].clamp(0.0, MAX_SPEED as f32));
+        let master_speed = if self.manual_play && gate && speed >= 0.01 { speed } else { 0.0 };
+        let distance = |speed| speed * frame.samples as f64 / HZ;
         self.duration = self.extent(frame.bpm);
         let markers = self.range();
         // Record from start may raise the connected Restart jack one frame after the explicit rewind.
-        if rising && self.jump.is_none() && self.pos != markers.start {
+        if rising && self.jump.is_none()
+            && (self.pos != markers.start || self.lanes.iter().any(|lane| lane.position.is_some_and(|at| at != markers.start)))
+        {
             self.jump = Some(Jump::Restart);
         }
         let jump = self.jump.take();
@@ -268,27 +324,33 @@ impl SourceModule for Player {
                 Jump::Restart => markers.start,
                 Jump::Seek(at) => self.duration.map_or(at, |d| at.min((d - 1e-9).max(0.0))),
             };
+            self.align_lanes();
             self.discontinuity();
         }
         let mut play = markers;
         play.end = play.end.or(self.duration);
-        if run && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(); }
+        if master_speed > 0.0 && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(); }
 
         // Keep the current block's clips (including both sides of a wrap) and a bounded set of upcoming clips.
-        let lead = if run { distance + LOOKAHEAD * speed } else { 0.0 };
-        let ahead = self.pos + lead;
-        let near_loop = run && play.end.is_some_and(|end| ahead >= end);
-        let loop_ahead = play.end.map_or(play.start, |end| play.start + (ahead - end).max(0.0));
-        let loop_last = play.end.map_or(play.start, |end| play.start + (self.pos + distance - end).max(0.0));
-        let before_out = |to: f64| play.end.map_or(to, |end| to.min(end - 1e-9));
-        let last = before_out(self.pos + distance).max(self.pos);
-        for (lane, reads) in self.timeline.lanes.iter().zip(&mut self.readers) {
-            let next = next_clip(&lane.clips, reads, last, before_out(ahead), frame.bpm);
-            let on_wrap = near_loop.then(|| next_clip(&lane.clips, reads, loop_last, before_out(loop_ahead), frame.bpm)).flatten();
+        let voltages: [Option<f32>; LANES] = std::array::from_fn(|k| inputs.get(FIRST_LANE_CONTROL + k).copied().flatten());
+        let speeds = voltages.map(|v| lane_speed(master_speed, v));
+        for (k, transport) in self.lanes.iter_mut().enumerate() {
+            transport.block = None;
+            match (transport.position, voltages[k]) {
+                (None, Some(_)) => transport.position = Some(self.pos),
+                (Some(_), None) => { transport.position = None; transport.active = None; }
+                _ => (),
+            }
+        }
+        for (k, (lane, reads)) in self.timeline.lanes.iter().zip(&mut self.readers).enumerate() {
+            let from = self.lanes[k].start(self.pos, speeds[k], play);
+            let horizon = play.horizon(from, distance(speeds[k]), speeds[k]);
+            let next = next_clip(&lane.clips, reads, horizon.last, horizon.ahead, frame.bpm);
+            let on_wrap = horizon.after_wrap.and_then(|(last, ahead)| next_clip(&lane.clips, reads, last, ahead, frame.bpm));
             for (i, (clip, read)) in lane.clips.iter().zip(reads).enumerate() {
                 let span = Span::new(clip, read.info.as_ref(), frame.bpm);
-                let near = span.intersects(self.pos, last) || Some(i) == next || Some(i) == on_wrap
-                    || (near_loop && span.intersects(play.start, before_out(loop_last)));
+                let near = span.intersects(from, horizon.last) || Some(i) == next || Some(i) == on_wrap
+                    || horizon.after_wrap.is_some_and(|(last, _)| span.intersects(play.start, last));
                 read.activate(&clip.path, frame.cache, near);
             }
         }
@@ -296,25 +358,39 @@ impl SourceModule for Player {
         let updated = self.range();
         if matches!(jump, Some(Jump::Restart)) && markers.start != updated.start {
             self.pos = updated.start;
+            self.align_lanes();
             self.jump = Some(Jump::Restart);
         }
         play = Range { start: updated.start, end: updated.end.or(self.duration) };
-        if run && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(); }
-        if !run && self.waiting && let Some(duration) = self.duration {
-            self.pos = self.pos.min((duration - 1e-9).max(0.0));
+        if master_speed > 0.0 && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(); }
+        if self.waiting && let Some(duration) = self.duration {
+            let end = (duration - 1e-9).max(0.0);
+            if master_speed == 0.0 { self.pos = self.pos.min(end); }
+            for (transport, speed) in self.lanes.iter_mut().zip(speeds) {
+                if speed == 0.0 && let Some(at) = &mut transport.position { *at = at.min(end); }
+            }
         }
-        let from = self.pos;
-        let advancing = run && !frame.hold && !self.waiting;
-        let (to, wrapped) = if advancing { play.advance(from, distance) } else { (from, false) };
-        self.pos = to;
-        if advancing { self.block = Some(Block { start: from, step, range: play, bpm: frame.bpm }); }
-        controls[END] = f32::from(u8::from(wrapped));
+        let master_from = self.pos;
+        let can_advance = !frame.hold && !self.waiting;
+        if can_advance && master_speed > 0.0 {
+            let (to, wrapped) = play.advance(master_from, distance(master_speed));
+            self.pos = to;
+            controls[END] = f32::from(u8::from(wrapped));
+        }
 
         let fit = Fit::from_choice(values[1]);
         let checking_preroll = self.waiting || frame.hold;
         let mut ready = self.jump.is_none();
         let mut error = None;
         for (lane_n, (lane, reads)) in self.timeline.lanes.iter().zip(&mut self.readers).enumerate().rev() {
+            let transport = &mut self.lanes[lane_n];
+            let speed = speeds[lane_n];
+            let from = transport.start(master_from, speed, play);
+            let horizon = play.horizon(from, distance(speed), speed);
+            let advancing = can_advance && speed > 0.0;
+            let (to, wrapped) = if advancing { play.advance(from, distance(speed)) } else { (from, false) };
+            if let Some(at) = &mut transport.position { *at = to; }
+            if advancing { transport.block = Some(Block { start: from, step: speed / HZ, range: play, bpm: frame.bpm }); }
             let opacity = lane.opacity.clamp(0.0, 1.0);
             // Last start wins if a tempo change makes two beat-pinned placements overlap.
             let mut selected = None;
@@ -324,38 +400,34 @@ impl SourceModule for Player {
                     selected = Some((i, span));
                 }
                 if read.worker.is_none() { continue; }
-                let loop_target = (near_loop && span.intersects(play.start, loop_ahead)).then(|| play.start.max(span.start));
+                let loop_target = horizon.after_wrap.filter(|&(_, ahead)| span.intersects(play.start, ahead))
+                    .map(|_| play.start.max(span.start));
                 let next = to.max(span.start);
-                let Some(main) = (next < span.active_end() && next - to <= lead).then_some(next).or(loop_target) else { continue };
+                let Some(main) = (next < span.active_end() && next - to <= horizon.lead).then_some(next).or(loop_target) else { continue };
                 let before = from.max(span.start);
-                let audio = if before < span.active_end() && before - from <= lead { before } else { main };
+                let audio = if before < span.active_end() && before - from <= horizon.lead { before } else { main };
                 let (source, audio) = (span.source_at(main), span.source_at(audio));
                 let trim_range = (span.source_out - audio) / span.speed;
-                let trim_target = (span.looping && trim_range <= lead).then_some(span.source_in);
+                let trim_target = (span.looping && trim_range <= horizon.lead).then_some(span.source_in);
                 let global_first = play.end.is_some_and(|end| end - from <= trim_range);
                 let loop_target = loop_target.map(|p| span.source_at(p));
                 let prime = if global_first { loop_target.or(trim_target) } else { trim_target.or(loop_target) };
                 let prime = prime.filter(|&p| (audio - p).abs() > 1e-9);
                 // Do not ask the video decoder past the trim, even if its lead extends beyond it.
-                let video_ahead = if run { ((span.source_out - source) - 1e-9).clamp(0.0, LOOKAHEAD) } else { 0.0 };
+                let video_ahead = if speed > 0.0 { ((span.source_out - source) - 1e-9).clamp(0.0, LOOKAHEAD) } else { 0.0 };
                 read.prefetch((opacity > 0.0).then_some((source, video_ahead)), audio, 0.12 * speed * span.speed, prime);
             }
-            let previous = self.active[lane_n];
-            self.active[lane_n] = selected.map(|(i, _)| i);
-            let playing = selected.filter(|_| advancing).map(|(i, _)| i);
-            let started = playing.is_some() && (self.playing[lane_n] != playing || wrapped);
-            self.playing[lane_n] = playing;
-            let base = 3 + 3 * lane_n;
-            if let Some(ports) = controls.get_mut(base..base + 3) {
-                ports.copy_from_slice(&[f32::from(u8::from(playing.is_some())), f32::from(u8::from(started)),
-                    selected.map_or(0.0, |(i, _)| (i + 1) as f32)]);
-            }
+            let previous = transport.active;
+            transport.active = selected.map(|(i, _)| i);
             let Some((i, span)) = selected else { continue };
             let read = &mut reads[i];
             if let Some(failure) = &read.error {
                 if error.is_none() { error = Some(failure.clone()); }
                 ready &= !frame.hold;
                 continue;
+            }
+            if advancing && let Some(status) = controls.get_mut(FIRST_LANE_STATUS + lane_n) {
+                *status = (speed * UNITY_VOLTAGE) as f32;
             }
             let source = span.source_at(to);
             let audio_ready = !checking_preroll || read.audio_ready(source);
@@ -370,8 +442,8 @@ impl SourceModule for Player {
 
     fn sound(&mut self, out: &mut [[f32; 2]]) {
         out.fill([0.0; 2]);
-        let Some(block) = self.block else { return };
-        for (lane, reads) in self.timeline.lanes.iter().zip(&self.readers) {
+        for ((lane, reads), transport) in self.timeline.lanes.iter().zip(&self.readers).zip(&self.lanes) {
+            let Some(block) = transport.block else { continue };
             let scratch = &mut self.scratch;
             audio_segments(&lane.clips, reads, block, out.len(), |part, read, source, span| {
                 let Some(reader) = read.worker.as_ref().filter(|_| read.info.as_ref().is_some_and(|info| info.audio)) else { return };
@@ -419,7 +491,8 @@ impl SourceModule for Player {
         if self.readers.iter().all(Vec::is_empty) { return None; }
         let range = self.range();
         Some(MediaState { position: self.pos, duration: self.duration, playing: self.manual_play,
-            loop_start: range.start, loop_end: range.end })
+            loop_start: range.start, loop_end: range.end,
+            lane_positions: std::array::from_fn(|k| self.lanes[k].position.filter(|_| !self.readers[k].is_empty())) })
     }
 }
 

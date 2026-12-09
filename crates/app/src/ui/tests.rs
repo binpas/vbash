@@ -44,6 +44,44 @@ fn kinds(cx: &mut TestAppContext, main: &Entity<VbashWindow>) -> Vec<(u32, Strin
 }
 
 #[gpui_kit::test]
+fn timeline_rack_drag_snaps_to_another_lane_and_is_undoable(cx: &mut TestAppContext) {
+    use vbash_core::timeline::{Timeline, TIMELINE_KEY, LANES};
+    let (handle, main) = open(cx);
+    let kind = read(cx, &main, |s| s.registry.get("timeline").unwrap());
+    send(cx, handle, &main, Command::Edit(Edit::Add { kind, position: None }));
+    let module = ModuleId(1);
+    for (lane, start, file, duration) in [(0, 1.0, "first.png", 2.0), (1, 4.0, "marker.png", 1.0)] {
+        send(cx, handle, &main, Command::InsertTimelineClips {
+            module, lane, start, files: vec![(file.into(), duration)], lengths: Vec::new(),
+        });
+    }
+    act(cx, handle, |window, cx| {
+        window.render_frame(cx);
+        let canvas = window.find("timeline-rack-canvas-1").bounds();
+        // At the initial fit the canvas shows six seconds. Target just short of the other lane's start.
+        let left = canvas.left() + px(54.);
+        let scale = (canvas.right() - left) / 6.;
+        let row = (canvas.size.height - px(28. + 23.)) / LANES as f32;
+        let y = canvas.top() + px(28.);
+        window.drag(point(left + scale * 2., y + row * 0.5), point(left + scale * 4.96, y + row * 3.5), cx);
+    });
+    cx.run_until_parked();
+    let current = |s: &Session| Timeline::parse(s.patch.module(module).unwrap().setting(TIMELINE_KEY));
+    read(cx, &main, |s| {
+        let timeline = current(s);
+        assert!(timeline.lanes[0].clips.is_empty());
+        assert_eq!(timeline.lanes[3].clips[0].start, timeline.lanes[1].clips[0].start);
+        assert_eq!(timeline.lanes[3].clips[0].path, "first.png");
+    });
+    send(cx, handle, &main, Command::Undo);
+    read(cx, &main, |s| {
+        let timeline = current(s);
+        assert_eq!(timeline.lanes[0].clips[0].start, 1.0);
+        assert_eq!(timeline.lanes.len(), 2);
+    });
+}
+
+#[gpui_kit::test]
 fn library_drags_add_modules_and_jacks_patch(cx: &mut TestAppContext) {
     let (handle, main) = open(cx);
     act(cx, handle, |window, cx| {
@@ -330,31 +368,66 @@ fn built_in_faceplates_align_controls_and_keep_patch_points_inside_the_plate(cx:
                         "{}: {key} clipped: {bounds:?} in {panel:?}", def.name);
                     bounds.center()
                 };
-                let mut cv_y = None;
-                for (direction, count) in [("in", def.input_jacks().count()), ("out", def.outputs.len())] {
-                    let mut previous: Option<Point<gpui_kit::Pixels>> = None;
-                    for j in 0..count {
-                        let key = gpui_kit::SharedString::from(format!("jack-{id}-{direction}-{j}"));
-                        inside(&key, window.find(key.clone()));
-                        let center = inside(&key, window.within(key.clone()).find("socket"));
-                        if !collapsed && direction == "in" && j >= def.inputs.len() {
-                            assert_eq!(center.y, *cv_y.get_or_insert(center.y), "{}: {key} CV socket off row", def.name);
-                        } else {
-                            if let Some(prior) = previous && center.x > prior.x {
-                                assert_eq!(center.y, prior.y, "{}: {key} socket off row", def.name);
+                let socket = |window: &mut Window, direction, j| {
+                    let key = gpui_kit::SharedString::from(format!("jack-{id}-{direction}-{j}"));
+                    inside(&key, window.find(key.clone()));
+                    inside(&key, window.within(key.clone()).find("socket"))
+                };
+                let timeline_open = !collapsed && def.native() == Some(vbash_core::def::Native::Timeline);
+                if timeline_open {
+                    let layout = |window: &mut Window| {
+                        let canvas = gpui_kit::SharedString::from(format!("timeline-rack-canvas-{id}"));
+                        let expand = gpui_kit::SharedString::from(format!("timeline-edit-{id}"));
+                        let transport = gpui_kit::SharedString::from(format!("timeline-transport-{id}"));
+                        let bounds = window.find(canvas.clone()).bounds();
+                        inside(&canvas, window.find(canvas.clone()));
+                        let expand = inside(&expand, window.find(expand.clone()));
+                        let transport = inside(&transport, window.find(transport.clone()));
+                        assert!(bounds.size.width >= panel.size.width * 0.6 && bounds.size.height > panel.size.height / 2.,
+                            "Timeline lanes must dominate its faceplate: {bounds:?} in {panel:?}");
+                        let play = [0, 1].map(|j| socket(window, "in", j));
+                        let output = [0, 1, 2].map(|j| socket(window, "out", j));
+                        assert!(play.iter().chain(&output).all(|p| p.x > bounds.right() && p.y == play[0].y));
+                        let lanes = std::array::from_fn::<_, { vbash_core::timeline::LANES }, _>(|lane| {
+                            let control = socket(window, "in", lane + 2);
+                            let status = socket(window, "out", lane + 3);
+                            assert!(control.x == status.x && control.x > bounds.right()
+                                && play[0].y < control.y && control.y < status.y, "Lane {} sockets are not paired", lane + 1);
+                            (control, status)
+                        });
+                        for ((left_in, left_out), (right_in, right_out)) in lanes.iter().zip(lanes.iter().skip(1)) {
+                            assert!(left_in.x < right_in.x && left_in.y == right_in.y && left_out.y == right_out.y);
+                        }
+                        (bounds, expand, transport, play, output, lanes)
+                    };
+                    let display = gpui_kit::SharedString::from(format!("module-display-{id}"));
+                    inside(&display, window.find(display.clone()));
+                    let shown = layout(window);
+                    window.click("module-displays-toggle", cx);
+                    window.render_frame(cx);
+                    assert!(window.try_find(display).is_none());
+                    assert_eq!(layout(window), shown, "Timeline patch points or controls moved without Displays");
+                    window.click("module-displays-toggle", cx);
+                    window.render_frame(cx);
+                } else {
+                    let mut cv_y = None;
+                    for (direction, count) in [("in", def.input_jacks().count()), ("out", def.outputs.len())] {
+                        let mut previous: Option<Point<gpui_kit::Pixels>> = None;
+                        for j in 0..count {
+                            let center = socket(window, direction, j);
+                            if !collapsed && direction == "in" && j >= def.inputs.len() {
+                                assert_eq!(center.y, *cv_y.get_or_insert(center.y), "{}: jack-{id}-{direction}-{j} CV socket off row", def.name);
+                            } else {
+                                if let Some(prior) = previous && center.x > prior.x {
+                                    assert_eq!(center.y, prior.y, "{}: jack-{id}-{direction}-{j} socket off row", def.name);
+                                }
+                                previous = Some(center);
                             }
-                            previous = Some(center);
                         }
                     }
                 }
 
                 if !collapsed {
-                    if def.native() == Some(vbash_core::def::Native::Timeline) {
-                        for lane in 0..vbash_core::timeline::LANES {
-                            let key = gpui_kit::SharedString::from(format!("timeline-lane-{id}-{lane}"));
-                            inside(&key, window.find(key.clone()));
-                        }
-                    }
                     let slot_center = |slot, prefix| {
                         let key = gpui_kit::SharedString::from(format!("{prefix}-{id}-{slot}"));
                         inside(&key, window.find(key.clone()))

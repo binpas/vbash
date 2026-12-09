@@ -84,34 +84,36 @@ use **View** to bring back a closed pane. Click a module in the floating library
 
 ![A four-lane Timeline feeding the VHS Scan 3D patch](docs/timeline.png)
 
-- Click **+** on a lane to append a movie, still or audio file. **−** removes the last clip on that lane.
-  Click a clip to trim its source, change its speed or length, repeat the source, or pin its start to a beat.
-  The clip dialog also sets the lane's opacity. Lane 1 is on top.
-- Drag the seek bar to move the playhead. Use **In** and **Out** to mark a loop, **Reset** to loop the entire
-  timeline, or **Restart** to play from Loop In. Pause overrides a patched Play gate. Clips and loop marks are
-  saved with the patch; the playhead and Play/Pause state are not.
-- Patch **Out** for the composited picture and **Sound** for the lane mix. **End** pulses when the timeline wraps.
-  Each lane has **Playing** (gate), **Start** (pulse when a clip begins playing), and **Clip** (the one-based
-  clip number, or 0 in a gap).
+- Edit directly on the four lanes. Drop files or double-click an empty spot to insert there. **+ Clip** inserts at
+  the lane cursor or playhead. Drag a clip to move it, including between lanes, or drag either edge to trim.
+  Double-click a clip for source trims, speed, repeat, beat pinning, or lane opacity. Lane 1 is on top.
+- **Snap** aligns either edge of a moving clip with nearby edges on any lane, the playhead, or loop marks.
+  Hold **Shift** to bypass snapping. The vertical guide shows the alignment before you drop.
+- Drag the playhead line or ruler to pause and scrub in Main Preview. Use **In** and **Out** to mark a loop,
+  **Reset** to loop the entire timeline, or **Restart** to play from Loop In. Pause overrides a patched Play gate.
+  Clips and loop marks are saved with the patch; the playhead and Play/Pause state are not.
+- Patch **Out** for the composited picture and **Sound** for the lane mix. **End** pulses when the main playhead wraps.
+- Each lane has a **Control** input. Unpatched, it follows the main playhead. Patched, it runs independently:
+  `0` holds its frame and mutes its audio, `0.25` runs at half speed, `0.5` at normal speed, and `1` at double speed.
+  These values multiply the module's **Speed** (up to 4× total). Pause stops all lanes; scrub and Restart align them again.
+  **Status** sends the actual lane rate on the same scale (`0.5` at 1×), or zero in a gap or while paused.
+  A colored marker shows a lane's independent playhead when it moves away from the main one.
 
 Timeline replaces Media. Old Media and Movie modules open with their file in lane 1, keeping their loop marks
 and cable connections. Timeline and Clip Bank decode ahead in the background and share a frame cache.
+Old Timeline **Playing** cables load on **Status** (now a rate, not a gate). **Start** and **Clip** cables are removed.
 
 #### Timeline editor
 
 ![Docked Timeline editor showing thumbnails, waveforms, and the playhead](docs/timeline-editor.png)
 
-Click **Edit** on a Timeline to open its editor. Use **Float** to move it to another window, **Dock** to bring it
-back, or **View ▸ Timeline** to restore it after closing.
+Click **Expand** on a Timeline to open the same editor at a larger scale. Use **Float** to move it to another
+window, **Dock** to bring it back, or **View ▸ Timeline** to restore it after closing.
 
-- Drop files into a lane, or click **+ Clip** to insert at the lane cursor or playhead. Drag a clip to move it,
-  including between lanes. Drag either edge to trim. Select a clip and press **S** to split it at the playhead
-  or **Delete** to remove it. Each edit is one undo step.
-- Clips snap to nearby clip edges, beats or bars, the playhead, and loop marks. Hold **Shift** to bypass snapping.
-- Switch the ruler between **Seconds** and **Bars:Beats**. Scroll to zoom toward the pointer, use **Shift+scroll**
-  to pan, or drag the range bar and its edges. **Fit** shows the entire timeline.
-- Drag the ruler to pause and scrub in Main Preview. **L** and **R** (or the arrow keys) step by one frame.
-  **Space** plays or pauses. Thumbnails and waveforms appear as they decode.
+- Select a clip and press **S** to split it at the playhead or **Delete** to remove it. Each edit is one undo step.
+- Scroll to zoom toward the pointer, use **Shift+scroll** to pan, or drag the range bar and its edges.
+  The editor toolbar's **Fit** shows the entire timeline. In the expanded editor, switch to **Bars:Beats** for beat or bar snapping.
+- **L** and **R** (or the arrow keys) step by one frame. **Space** plays or pauses. Thumbnails and waveforms appear as they decode.
 
 ### Sound
 

@@ -83,7 +83,7 @@ pub enum MediaAction {
 }
 
 /// The current Timeline transport. Times are in seconds.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MediaState {
     pub position: f64,
     pub duration: Option<f64>,
@@ -92,6 +92,8 @@ pub struct MediaState {
     pub loop_start: f64,
     /// None means the end of the timeline.
     pub loop_end: Option<f64>,
+    /// Patched lanes have their own position; unpatched lanes share `position`.
+    pub lane_positions: [Option<f64>; vbash_core::timeline::LANES],
 }
 
 pub enum EngineMsg {

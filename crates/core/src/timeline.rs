@@ -123,18 +123,6 @@ impl Timeline {
 
     pub fn clips(&self) -> impl Iterator<Item = &Clip> { self.lanes.iter().flat_map(|lane| &lane.clips) }
 
-    /// Appends a clip of `length` seconds at the end of `lane`. `lengths` gives the length of files whose clips have
-    /// none set yet, so the end of the lane is known; such clips on the lane get that length.
-    pub fn append(&mut self, lane: usize, path: &str, length: f64, lengths: &[(String, f64)], bpm: f32) -> Result<(), String> {
-        if lane >= LANES { return Err(format!("A Timeline has {LANES} lanes")); }
-        if !(length.is_finite() && length > 0.0) { return Err("The file has no length".into()); }
-        self.resolve_lengths(lane, lengths, bpm)?;
-        let clips = &mut self.lanes[lane].clips;
-        let start = clips.iter().filter_map(|clip| clip.end_at(bpm)).fold(0.0, f64::max);
-        clips.push(Clip { start, length: Some(length), ..Clip::new(path.to_owned()) });
-        Ok(())
-    }
-
     /// Materializes open-ended placements before an insert. A refused edit leaves the timeline unchanged.
     pub fn resolve_lengths(&mut self, lane: usize, lengths: &[(String, f64)], bpm: f32) -> Result<(), String> {
         if lane >= LANES { return Err(format!("A Timeline has {LANES} lanes")); }
@@ -152,13 +140,6 @@ impl Timeline {
         Ok(())
     }
 
-    /// Removes the last clip of `lane`; false when it has none.
-    pub fn remove_last(&mut self, lane: usize) -> bool {
-        let removed = self.lanes.get_mut(lane).and_then(|lane| lane.clips.pop()).is_some();
-        self.prune_empty_lanes();
-        removed
-    }
-
     fn prune_empty_lanes(&mut self) {
         while self.lanes.last().is_some_and(Lane::is_default) { self.lanes.pop(); }
     }
@@ -169,46 +150,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn appending_places_clips_end_to_end_and_fixes_unknown_lengths() {
+    fn resolving_legacy_lengths_is_atomic() {
         let mut timeline = Timeline::single("/a.mp4");
-        assert!(timeline.append(0, "/b.mp4", 2.0, &[], 120.0).is_err(), "the end of a.mp4 is not known");
-        assert_eq!(timeline, Timeline::single("/a.mp4"), "a refused append changes nothing");
-        timeline.append(0, "/b.mp4", 2.0, &[("/a.mp4".into(), 4.5)], 120.0).unwrap();
-        timeline.append(2, "/c.png", STILL_LENGTH, &[], 120.0).unwrap();
+        assert!(timeline.resolve_lengths(0, &[], 120.0).is_err(), "the end of a.mp4 is not known");
+        assert_eq!(timeline, Timeline::single("/a.mp4"), "a refused insert changes nothing");
+        assert!(timeline.resolve_lengths(LANES, &[], 120.0).is_err());
+        timeline.resolve_lengths(0, &[("/a.mp4".into(), 4.5)], 120.0).unwrap();
+        TimelineEdit::Insert { lane: 0, clip: Clip { start: 4.5, length: Some(2.0), ..Clip::new("/b.mp4".into()) } }
+            .apply(&mut timeline, 120.0).unwrap();
+        TimelineEdit::Insert { lane: 2, clip: Clip { length: Some(STILL_LENGTH), ..Clip::new("/c.png".into()) } }
+            .apply(&mut timeline, 120.0).unwrap();
         let starts: Vec<_> = timeline.lanes.iter().map(|l| l.clips.iter().map(|c| (c.start, c.length)).collect::<Vec<_>>()).collect();
         assert_eq!(starts, vec![vec![(0.0, Some(4.5)), (4.5, Some(2.0))], vec![], vec![(0.0, Some(5.0))]]);
         assert_eq!(Timeline::parse(&timeline.to_setting()), timeline);
-        assert!(timeline.append(LANES, "/d.mp4", 1.0, &[], 120.0).is_err());
     }
 
     #[test]
-    fn append_uses_current_tempo_and_trimmed_clip_length() {
+    fn a_clip_end_uses_current_tempo_and_trimmed_source_length() {
         let mut timeline = Timeline::single("/a.mp4");
         let clip = &mut timeline.lanes[0].clips[0];
         clip.start_beat = Some(4.0);
         clip.offset = 1.0;
         clip.source_out = Some(5.0);
         clip.speed = 2.0;
-        timeline.append(0, "/b.mp4", 1.0, &[], 60.0).unwrap();
-        assert_eq!(timeline.lanes[0].clips[1].start, 6.0);
+        assert_eq!(clip.end_at(60.0), Some(6.0));
     }
 
     #[test]
     fn removing_the_last_clip_does_not_reset_lane_opacity() {
         let mut timeline = Timeline::single("/a.mp4");
         timeline.lanes[0].opacity = 0.4;
-        assert!(timeline.remove_last(0));
+        TimelineEdit::Delete { lane: 0, index: 0 }.apply(&mut timeline, 120.0).unwrap();
         let mut saved = Timeline::parse(&timeline.to_setting());
-        saved.append(0, "/b.mp4", 1.0, &[], 120.0).unwrap();
+        TimelineEdit::Insert { lane: 0, clip: Clip { length: Some(1.0), ..Clip::new("/b.mp4".into()) } }
+            .apply(&mut saved, 120.0).unwrap();
         assert_eq!(saved.lanes[0].opacity, 0.4);
     }
 
     #[test]
     fn removing_the_last_clips_empties_the_setting() {
         let mut timeline = Timeline::default();
-        timeline.append(1, "/a.mp4", 1.0, &[], 120.0).unwrap();
-        assert!(!timeline.remove_last(0));
-        assert!(timeline.remove_last(1));
+        TimelineEdit::Insert { lane: 1, clip: Clip { length: Some(1.0), ..Clip::new("/a.mp4".into()) } }
+            .apply(&mut timeline, 120.0).unwrap();
+        assert!(TimelineEdit::Delete { lane: 0, index: 0 }.apply(&mut timeline, 120.0).is_err());
+        TimelineEdit::Delete { lane: 1, index: 0 }.apply(&mut timeline, 120.0).unwrap();
         assert_eq!((timeline.lanes.len(), timeline.to_setting()), (0, String::new()));
         assert_eq!(Timeline::parse("not json"), Timeline::default());
     }

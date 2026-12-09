@@ -733,7 +733,9 @@ impl PatchView {
                             .child(overview)
                             .when(display.is_some() || transport.is_some(), |section| section.child(
                                 div().flex().items_center().gap(px(FACE_GAP)).children(transport).children(display))))
-                        .children(dials);
+                        .child(div().flex().items_start().gap_2().children(dials)
+                            .child(button(format!("timeline-edit-{}", id.0), "Edit").xsmall().tooltip("Open the Timeline editor")
+                                .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| this.edit_timeline(id, window, cx)))));
                     content.child(top.child(timeline).children(jacks))
                 } else {
                     let visual = (display.is_some() || pads.is_some()).then(|| {

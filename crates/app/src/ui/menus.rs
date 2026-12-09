@@ -10,7 +10,7 @@ use vbash_engine::Format;
 
 gpui_kit::actions!(vbash, [CancelLearn, ToggleFullscreen, LeaveFullscreen, NewPatch, OpenPatch, SavePatch, SavePatchAs, Quit,
     ClearRecent, Undo, Redo, DuplicateModule, ResetModule, DeleteModule, ToggleCollapsed, FindModule, ToggleLibrary,
-    ToggleInspector, ToggleMainPreview, ToggleOutput, ToggleRecording, ToggleRecordFromStart, ToggleLearn, ToggleSceneStore,
+    ToggleInspector, ToggleMainPreview, ToggleTimeline, ToggleOutput, ToggleRecording, ToggleRecordFromStart, ToggleLearn, ToggleSceneStore,
     ShowShortcuts, About, CheckForUpdates, ToggleUpdateChecks, ToggleModuleDisplays, CycleCables, TapTempo]);
 
 /// Opens a patch file: a recent one or a bundled example.
@@ -148,6 +148,7 @@ pub(super) struct MenuState {
     pub library: bool,
     pub inspector: bool,
     pub main_preview: bool,
+    pub timeline: Option<bool>,
     pub module_displays: bool,
     pub check_updates: bool,
 }
@@ -193,6 +194,7 @@ pub(super) fn menus(state: &MenuState) -> Vec<Menu> {
         item("Module Library", ToggleLibrary).checked(state.library),
         item("Inspector", ToggleInspector).checked(state.inspector),
         item("Main Preview", ToggleMainPreview).checked(state.main_preview),
+        item("Timeline", ToggleTimeline).checked(state.timeline.unwrap_or(false)).disabled(state.timeline.is_none()),
         item("Module Displays", ToggleModuleDisplays).checked(state.module_displays),
     ];
 

@@ -7,6 +7,7 @@
 //! else through GStreamer (`GstReader`). [`Prefetcher`] runs a reader on its own thread and keeps the
 //! [`FrameCache`] filled ahead of a wanted time, so a render loop never waits on a decoder.
 
+pub mod artwork;
 mod cache;
 mod gst_reader;
 mod prefetch;

@@ -42,16 +42,17 @@ struct Opened {
     sink: Option<gst_app::AppSink>,
     video: bool,
     audio: bool,
+    source_video: Option<VideoInfo>,
 }
 
 /// Opens `uri` and waits for it to preroll. The first stream of `kind` goes through `branch` (a bin description
 /// ending in `appsink name=sink`) with `caps` on the appsink; every other stream into a fakesink.
-fn open_pipeline(uri: &str, kind: &'static str, branch: &'static str, caps: gst::Caps) -> Result<Opened, String> {
+fn open_pipeline(uri: &str, kind: &'static str, branch: &'static str, caps: gst::Caps, scaled: bool) -> Result<Opened, String> {
     let pipeline = gst::Pipeline::new();
     let decode = gst::ElementFactory::make("uridecodebin").property("uri", uri).build().map_err(|e| e.to_string())?;
     pipeline.add(&decode).map_err(|e| e.to_string())?;
     let sink: Arc<Mutex<Option<gst_app::AppSink>>> = Arc::default();
-    let seen: Arc<Mutex<(bool, bool)>> = Arc::default();
+    let seen: Arc<Mutex<(bool, bool, Option<VideoInfo>)>> = Arc::default();
     let (slot, kinds, weak) = (sink.clone(), seen.clone(), pipeline.downgrade());
     decode.connect_pad_added(move |_, pad| {
         let Some(pipeline) = weak.upgrade() else { return };
@@ -65,7 +66,22 @@ fn open_pipeline(uri: &str, kind: &'static str, branch: &'static str, caps: gst:
         let element: gst::Element = if name.starts_with(kind) && slot.is_none() {
             let Ok(bin) = gst::parse::bin_from_description(branch, true) else { return };
             let Some(appsink) = bin.by_name("sink").and_then(|e| e.downcast::<gst_app::AppSink>().ok()) else { return };
-            appsink.set_caps(Some(&caps));
+            if scaled {
+                let Ok(info) = gst_video::VideoInfo::from_caps(&caps_now) else { return };
+                let par = info.par();
+                let display_width = (f64::from(info.width()) * f64::from(par.numer()) / f64::from(par.denom()))
+                    .round().clamp(1.0, f64::from(u32::MAX)) as u32;
+                let (width, height) = super::artwork::thumbnail_size(display_width, info.height());
+                let mut caps = caps.clone();
+                let sized = caps.make_mut();
+                sized.set("width", width as i32);
+                sized.set("height", height as i32);
+                sized.set("pixel-aspect-ratio", gst::Fraction::new(1, 1));
+                appsink.set_caps(Some(&caps));
+                if let Ok(mut kinds) = kinds.lock() { kinds.2 = Some(picture_info(&info)); }
+            } else {
+                appsink.set_caps(Some(&caps));
+            }
             *slot = Some(appsink);
             bin.upcast()
         } else {
@@ -98,8 +114,15 @@ fn open_pipeline(uri: &str, kind: &'static str, branch: &'static str, caps: gst:
         None => return Err(failed("The file took too long to open".into())),
     }
     let sink = sink.lock().map_err(|e| e.to_string())?.clone();
-    let (video, audio) = *seen.lock().map_err(|e| e.to_string())?;
-    Ok(Opened { pipeline, sink, video, audio })
+    let (video, audio, source_video) = *seen.lock().map_err(|e| e.to_string())?;
+    Ok(Opened { pipeline, sink, video, audio, source_video })
+}
+
+fn picture_info(info: &gst_video::VideoInfo) -> VideoInfo {
+    let fps = info.fps();
+    let frame_duration = (fps.numer() > 0)
+        .then(|| 1_000_000_000 * i64::from(fps.denom()) / i64::from(fps.numer()));
+    VideoInfo { width: info.width(), height: info.height(), frame_duration }
 }
 
 /// The pipeline's last error message, if it posted one.
@@ -205,6 +228,8 @@ struct AudioPipe {
     /// Decoded sound not handed out yet, starting at `head` (frames at [`RATE`]); `None` after a seek.
     queue: VecDeque<[f32; 2]>,
     head: Option<i64>,
+    /// Audio after a sparse gap; retain the buffer without allocating silence beyond the read.
+    pending: Option<gst::Sample>,
 }
 
 impl AudioPipe {
@@ -212,19 +237,29 @@ impl AudioPipe {
     /// own file position: a gap is filled with silence and an overlap dropped.
     fn fill(&mut self, until: i64) -> Result<(), String> {
         while self.head.is_none_or(|head| head + (self.queue.len() as i64) < until) {
-            let Some(sample) = self.pipe.pull()? else { return Ok(()) };
+            let sample = match self.pending.take() {
+                Some(sample) => sample,
+                None => match self.pipe.pull()? { Some(sample) => sample, None => return Ok(()) },
+            };
             let Some(buffer) = sample.buffer() else { continue };
             let Some(at) = stream_time(&sample, buffer).map(frames_at) else { continue };
-            let map = buffer.map_readable().map_err(|e| e.to_string())?;
-            let value = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            let mut frames = map.as_chunks::<8>().0.iter().map(|f| [value(&f[..4]), value(&f[4..])]);
             let head = *self.head.get_or_insert(at);
             let expected = head + self.queue.len() as i64;
             // Buffer times are rounded, so within a millisecond of where the queue ends a buffer simply follows on;
             // inserting or dropping a sample there would click.
             let off = if (at - expected).abs() <= JITTER { 0 } else { at - expected };
-            if off > 0 { self.queue.extend(std::iter::repeat_n([0.0; 2], off as usize)); }
-            self.queue.extend(frames.by_ref().skip(usize::try_from(-off).unwrap_or(0)));
+            if off > 0 {
+                let gap = off.min(until - expected);
+                self.queue.extend(std::iter::repeat_n([0.0; 2], gap as usize));
+                if gap < off {
+                    self.pending = Some(sample);
+                    return Ok(());
+                }
+            }
+            let map = buffer.map_readable().map_err(|e| e.to_string())?;
+            let value = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            let frames = map.as_chunks::<8>().0.iter().map(|f| [value(&f[..4]), value(&f[4..])]);
+            self.queue.extend(frames.skip(usize::try_from(-off).unwrap_or(0)));
         }
         Ok(())
     }
@@ -242,22 +277,27 @@ pub(super) struct GstReader {
 
 impl GstReader {
     pub(super) fn open(path: &Path, cache: FrameCache, key: SourceKey) -> Result<Self, String> {
+        Self::open_size(path, cache, key, false)
+    }
+
+    pub(super) fn open_size(path: &Path, cache: FrameCache, key: SourceKey, scaled: bool) -> Result<Self, String> {
         gst::init().map_err(|e| format!("Cannot start GStreamer: {e}"))?;
         let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let uri = gst::glib::filename_to_uri(&path, None).map_err(|e| e.to_string())?.to_string();
         let caps = gst_video::VideoCapsBuilder::new().format(gst_video::VideoFormat::Rgba).build();
-        let opened = open_pipeline(&uri, "video/", "videoconvert ! appsink name=sink sync=false max-buffers=4 drop=false", caps)?;
+        let branch = if scaled {
+            "videoscale ! videoconvert ! appsink name=sink sync=false max-buffers=2 drop=false"
+        } else {
+            "videoconvert ! appsink name=sink sync=false max-buffers=4 drop=false"
+        };
+        let opened = open_pipeline(&uri, "video/", branch, caps, scaled)?;
         let duration = opened.pipeline.query_duration::<gst::ClockTime>().and_then(|d| i64::try_from(d.nseconds()).ok());
         let has_audio = opened.audio;
         let video_info = opened.sink.as_ref().and_then(|sink| sink.static_pad("sink")?.current_caps())
             .and_then(|caps| gst_video::VideoInfo::from_caps(&caps).ok())
-            .map(|info| {
-                let fps = info.fps();
-                let frame_duration = (fps.numer() > 0)
-                    .then(|| 1_000_000_000 * i64::from(fps.denom()) / i64::from(fps.numer()));
-                VideoInfo { width: info.width(), height: info.height(), frame_duration }
-            });
+            .map(|info| picture_info(&info));
         if opened.video && video_info.is_none() { return Err("The file's picture could not be decoded".into()); }
+        let video_info = opened.source_video.or(video_info);
         let frame_duration = video_info.and_then(|v| v.frame_duration);
         let video = Pipe::start(opened)?.map(|pipe| VideoPipe { pipe, last: None, pending: None, frame_duration });
         let info = MediaInfo { duration, video: video_info, audio: has_audio };
@@ -270,9 +310,9 @@ impl GstReader {
         let caps = gst::Caps::builder("audio/x-raw").field("format", "F32LE").field("layout", "interleaved")
             .field("channels", 2i32).field("rate", RATE as i32).build();
         let opened = open_pipeline(&self.uri, "audio/",
-            "audioconvert ! audioresample ! appsink name=sink sync=false max-buffers=8 drop=false", caps)?;
+            "audioconvert ! audioresample ! appsink name=sink sync=false max-buffers=8 drop=false", caps, false)?;
         let pipe = Pipe::start(opened)?.ok_or("The file has no sound")?;
-        self.audio = Some(AudioPipe { pipe, queue: VecDeque::new(), head: None });
+        self.audio = Some(AudioPipe { pipe, queue: VecDeque::new(), head: None, pending: None });
         Ok(())
     }
 }
@@ -324,6 +364,7 @@ impl MediaReader for GstReader {
             audio.pipe.seek(at, gst::SeekFlags::ACCURATE)?;
             audio.queue.clear();
             audio.head = None;
+            audio.pending = None;
             self.stats.seeks += 1;
         }
         audio.fill(start + out.len() as i64)?;

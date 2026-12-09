@@ -78,6 +78,8 @@ pub enum MediaAction {
     SetPlaying(bool),
     /// Transport position in seconds.
     Seek(f64),
+    /// Pause and show the requested position while dragging a playhead or stepping a frame.
+    Scrub(f64),
 }
 
 /// The current Timeline transport. Times are in seconds.

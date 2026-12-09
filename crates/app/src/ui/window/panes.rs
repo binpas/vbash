@@ -9,16 +9,16 @@ use gpui_kit::{
     ObjectFit, RenderImage, Stateful, Subscription, TitlebarOptions, Window, WindowBounds, WindowId, WindowOptions,
 };
 use gpui_kit::component::{button::ButtonVariants, ActiveTheme, Sizable};
-use vbash_core::{def::{Family, ModuleDef}, patch::{Edit, ModuleId}};
+use vbash_core::{def::{Family, ModuleDef, Native}, patch::{Edit, ModuleId}, timeline::TIMELINE_KEY};
 use vbash_engine::registry::Entry;
 
-use super::{MainWindow, PreviewImages, VbashWindow, APP_ID};
+use super::{MainWindow, PreviewImages, TimelineEditor, VbashWindow, APP_ID};
 use crate::{
     session::Command,
     ui::{
         controls::{button, dim, Owner},
         library::ModuleLibrary,
-        menus::{FindModule, Quit, ToggleInspector, ToggleLibrary, ToggleMainPreview, ToggleModuleDisplays, MAIN},
+        menus::{FindModule, Quit, Redo, ToggleInspector, ToggleLibrary, ToggleMainPreview, ToggleModuleDisplays, ToggleTimeline, Undo, MAIN},
         patch_view::{binding_label, describe, family_info, info_panel, jack_legend, module_info},
     },
 };
@@ -26,17 +26,23 @@ use crate::{
 const RIGHT_WIDTH: f32 = 310.;
 
 #[derive(Clone, Copy)]
-pub(super) enum PaneKind { Library, Inspector, Preview }
+pub(super) enum PaneKind { Library, Inspector, Preview, Timeline }
 
 impl PaneKind {
-    const ALL: [Self; 3] = [Self::Library, Self::Inspector, Self::Preview];
+    const ALL: [Self; 4] = [Self::Library, Self::Inspector, Self::Preview, Self::Timeline];
 
     fn label(self) -> &'static str {
-        match self { Self::Library => "Module Library", Self::Inspector => "Inspector", Self::Preview => "Main Preview" }
+        match self {
+            Self::Library => "Module Library", Self::Inspector => "Inspector", Self::Preview => "Main Preview",
+            Self::Timeline => "Timeline",
+        }
     }
 
     fn id(self) -> &'static str {
-        match self { Self::Library => "pane-library", Self::Inspector => "pane-inspector", Self::Preview => "pane-preview" }
+        match self {
+            Self::Library => "pane-library", Self::Inspector => "pane-inspector", Self::Preview => "pane-preview",
+            Self::Timeline => "pane-timeline",
+        }
     }
 
     fn window_options(self, cx: &App) -> WindowOptions {
@@ -44,12 +50,14 @@ impl PaneKind {
             Self::Library => (300., 660., -280., 0.),
             Self::Inspector => (400., 440., 290., 80.),
             Self::Preview => (600., 400., 120., -90.),
+            Self::Timeline => (1080., 395., 0., 160.),
         };
         let mut bounds = Bounds::centered(None, size(px(width), px(height)), cx);
         bounds.origin += point(px(x), px(y));
         WindowOptions {
             titlebar: Some(TitlebarOptions { title: Some(format!("vbash — {}", self.label()).into()), ..Default::default() }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: matches!(self, Self::Timeline).then(|| size(px(560.), px(295.))),
             app_id: Some(APP_ID.into()),
             ..Default::default()
         }
@@ -66,8 +74,11 @@ enum Placement {
     Floating { handle: AnyWindowHandle, view: Entity<FloatingPane> },
 }
 
-#[derive(Default)]
-pub(super) struct Panes([Placement; 3]);
+pub(super) struct Panes([Placement; PaneKind::ALL.len()]);
+
+impl Default for Panes {
+    fn default() -> Self { Self([Placement::Docked, Placement::Docked, Placement::Docked, Placement::Hidden]) }
+}
 
 impl Panes {
     pub(super) fn docked(&self, kind: PaneKind) -> bool { matches!(self.0[kind as usize], Placement::Docked) }
@@ -108,11 +119,25 @@ impl VbashWindow {
     fn pane_changed(&mut self, kind: PaneKind, cx: &mut Context<Self>) {
         if matches!(kind, PaneKind::Library) { self.library_state.pointed.borrow_mut().take(); }
         if matches!(kind, PaneKind::Preview) { self.sync_previews(); }
+        if matches!(kind, PaneKind::Timeline) {
+            if self.panes.visible(kind) {
+                self.sync_timeline(cx);
+            } else {
+                self.timeline_editor.update(cx, |editor, cx| editor.set_snapshot(None, "", 120.0, None, None, 60, cx));
+            }
+        }
         self.sync_menus(cx);
         cx.notify();
     }
 
     pub(super) fn toggle_pane(&mut self, kind: PaneKind, cx: &mut Context<Self>) {
+        if matches!(kind, PaneKind::Timeline) && !self.panes.visible(kind) {
+            let is_timeline = |id| self.session.patch.module(id).is_some_and(|m| m.def.native() == Some(Native::Timeline));
+            let module = self.selected().filter(|&id| is_timeline(id)).or(self.timeline_module.filter(|&id| is_timeline(id)))
+                .or_else(|| self.session.patch.modules.iter().find(|m| is_timeline(m.id)).map(|m| m.id));
+            if let Some(id) = module { self.open_timeline(id, cx); }
+            return;
+        }
         let placement = if self.panes.visible(kind) { Placement::Hidden } else { Placement::Docked };
         self.set_pane(kind, placement, cx);
     }
@@ -166,6 +191,49 @@ impl VbashWindow {
             if !self.panes.docked(PaneKind::Library) { self.set_pane(PaneKind::Library, Placement::Docked, cx); }
             self.library.focus_search(window, cx);
         }
+    }
+
+    pub(super) fn open_timeline(&mut self, module: ModuleId, cx: &mut Context<Self>) {
+        if !self.session.patch.module(module).is_some_and(|m| m.def.native() == Some(Native::Timeline)) { return; }
+        self.timeline_module = Some(module);
+        if !self.panes.visible(PaneKind::Timeline) {
+            self.set_pane(PaneKind::Timeline, Placement::Docked, cx);
+        } else {
+            self.sync_timeline(cx);
+            if let Placement::Floating { handle, .. } = &self.panes.0[PaneKind::Timeline as usize] {
+                let handle = *handle;
+                App::defer(cx, move |cx| { let _ = handle.update(cx, |_, window, _| window.activate_window()); });
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_timeline(&mut self, cx: &mut Context<Self>) {
+        if self.panes.visible(PaneKind::Timeline) { self.set_pane(PaneKind::Timeline, Placement::Hidden, cx); }
+    }
+
+    pub(super) fn sync_timeline(&mut self, cx: &mut Context<Self>) {
+        if !self.panes.visible(PaneKind::Timeline) { return; }
+        let Some(module) = self.timeline_module.and_then(|id| self.session.patch.module(id))
+            .filter(|m| m.def.native() == Some(Native::Timeline))
+        else {
+            self.timeline_module = None;
+            self.close_timeline(cx);
+            return;
+        };
+        let state = self.images.media(module.id);
+        let (patch, fps, asset_dir) = (&self.session.patch, self.session.format.fps, self.session.asset_dir());
+        self.timeline_editor.update(cx, |editor, cx| {
+            editor.set_snapshot(Some(module.id), module.setting(TIMELINE_KEY), patch.bpm, state, asset_dir, fps, cx);
+        });
+    }
+
+    pub(super) fn docked_timeline(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        self.panes.docked(PaneKind::Timeline).then(|| {
+            let height = px(294.).min(window.viewport_size().height * 0.60);
+            pane_shell(PaneKind::Timeline, false, &self.main, cx).h(height).flex_none()
+                .child(self.timeline_editor.clone()).into_any_element()
+        })
     }
 
     pub(super) fn docked_library(&self, cx: &App) -> AnyElement {
@@ -280,6 +348,7 @@ enum Content {
     Library { library: ModuleLibrary, entries: BTreeMap<String, Entry> },
     Inspector { info: Info, _observe: Subscription },
     Preview { has_engine: bool, image: Option<Arc<RenderImage>>, painted: Option<Arc<RenderImage>> },
+    Timeline(Entity<TimelineEditor>),
 }
 
 struct FloatingPane {
@@ -323,6 +392,7 @@ impl FloatingPane {
             PaneKind::Preview => Content::Preview {
                 has_engine: source.session.engine.is_some(), image: source.images.main_preview(), painted: None,
             },
+            PaneKind::Timeline => Content::Timeline(source.timeline_editor.clone()),
         };
         Self { kind, main: link, focus, content }
     }
@@ -342,6 +412,7 @@ impl Render for FloatingPane {
                 painted.clone_from(image);
                 preview_frame(image.clone(), *has_engine, cx).into_any_element()
             }
+            Content::Timeline(editor) => editor.clone().into_any_element(),
         };
         let theme = cx.theme();
         div().id("floating-pane").track_focus(&self.focus).key_context(MAIN)
@@ -351,6 +422,10 @@ impl Render for FloatingPane {
             .on_action(self.main.listener(|main, _: &ToggleLibrary, _, cx| main.toggle_pane(PaneKind::Library, cx)))
             .on_action(self.main.listener(|main, _: &ToggleInspector, _, cx| main.toggle_pane(PaneKind::Inspector, cx)))
             .on_action(self.main.listener(|main, _: &ToggleMainPreview, _, cx| main.toggle_pane(PaneKind::Preview, cx)))
+            .on_action(self.main.listener(|main, _: &ToggleTimeline, _, cx| main.toggle_pane(PaneKind::Timeline, cx)))
+            .when(matches!(self.kind, PaneKind::Timeline), |root| root
+                .on_action(self.main.listener(|main, _: &Undo, window, cx| main.send(Command::Undo, window, cx)))
+                .on_action(self.main.listener(|main, _: &Redo, window, cx| main.send(Command::Redo, window, cx))))
             .on_action(self.main.listener(|main, _: &ToggleModuleDisplays, _, cx| main.toggle_module_displays(cx)))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .child(pane_shell(self.kind, true, &self.main, cx).flex_1().child(body))
@@ -371,6 +446,38 @@ mod tests {
             Placement::Floating { handle, .. } => *handle,
             _ => panic!("{} should be floating", kind.label()),
         })
+    }
+
+    #[gpui_kit::test]
+    fn timeline_editor_docks_floats_and_closes_when_its_module_is_removed(cx: &mut TestAppContext) {
+        let (rack, main) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))))),
+                ..Default::default()
+            };
+            let mut session = crate::session::Session::new(None, std::env::temp_dir().join("vbash-timeline-pane-modules"), None);
+            let kind = session.registry.get("timeline").unwrap();
+            session.apply(Command::Edit(Edit::Add { kind, position: None })).unwrap();
+            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| VbashWindow::new(session, window, cx))).unwrap()
+        });
+        act(cx, rack, |window, cx| {
+            window.render_frame(cx);
+            window.click("timeline-edit-1", cx);
+            window.render_frame(cx);
+            window.click("pane-timeline-float", cx);
+        });
+        cx.run_until_parked();
+        let pane = floating(&main, PaneKind::Timeline, cx);
+        act(cx, pane, |window, cx| window.click("pane-timeline-dock", cx));
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        assert!(main.read_with(cx, |main, _| main.panes.docked(PaneKind::Timeline)));
+
+        act(cx, rack, |window, cx| main.update(cx, |main, cx| {
+            main.send(Command::Edit(Edit::Remove(ModuleId(1))), window, cx);
+        }));
+        assert!(!main.read_with(cx, |main, _| main.panes.visible(PaneKind::Timeline)));
     }
 
     #[gpui_kit::test]

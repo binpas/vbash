@@ -60,6 +60,7 @@ struct Span {
     source_out: f64,
     speed: f64,
     looping: bool,
+    phase: f64,
 }
 
 impl Span {
@@ -71,7 +72,8 @@ impl Span {
         let speed = clip.rate();
         let end = if clip.length.is_some() { clip.end_at(bpm).expect("explicit length") }
             else { start + (source_out - source_in) / speed };
-        Self { start, end, source_in, source_out, speed, looping: clip.loop_source && source_out.is_finite() && source_out > source_in }
+        Self { start, end, source_in, source_out, speed, phase: clip.loop_phase,
+            looping: clip.loop_source && source_out.is_finite() && source_out > source_in }
     }
 
     fn active_end(self) -> f64 {
@@ -85,13 +87,13 @@ impl Span {
 
     fn source_at(self, at: f64) -> f64 {
         let offset = (at - self.start).max(0.0) * self.speed;
-        self.source_in + if self.looping { wrap_offset(offset, self.source_out - self.source_in) } else { offset }
+        self.source_in + if self.looping { wrap_offset(self.phase + offset, self.source_out - self.source_in) } else { offset }
     }
 
     fn crossed_source_loop(self, from: f64, to: f64) -> bool {
         if !self.looping { return false; }
-        let period = (self.source_out - self.source_in) / self.speed;
-        let lap = |at: f64| ((at - self.start + TIME_EPSILON) / period).floor();
+        let width = self.source_out - self.source_in;
+        let lap = |at: f64| ((self.phase + (at - self.start + TIME_EPSILON) * self.speed) / width).floor();
         lap(from) != lap(to)
     }
 }
@@ -387,7 +389,11 @@ impl SourceModule for Player {
         match action {
             MediaAction::SetPlaying(play) => self.manual_play = play,
             MediaAction::Seek(at) if at.is_finite() => self.jump = Some(Jump::Seek(at.max(0.0))),
-            MediaAction::Seek(_) => (),
+            MediaAction::Scrub(at) if at.is_finite() => {
+                self.manual_play = false;
+                self.jump = Some(Jump::Seek(at.max(0.0)));
+            }
+            MediaAction::Seek(_) | MediaAction::Scrub(_) => (),
             MediaAction::Restart => self.restart(),
         }
     }
@@ -507,6 +513,30 @@ mod tests {
             mix(&mut scratch, &mut out[part], source, span.source_out, 1.0, ramp);
         });
         assert_eq!(out, [[2.0, -2.0], [1.0, -1.0], [2.0, -2.0], [0.0; 2], [1.0, -1.0], [2.0, -2.0], [1.0, -1.0]]);
+    }
+
+    #[test]
+    fn a_split_repeating_clip_produces_the_same_samples() {
+        use vbash_core::timeline::TimelineEdit;
+        let mut timeline = Timeline::single("tone");
+        let clip = &mut timeline.lanes[0].clips[0];
+        clip.offset = 3.0 / HZ;
+        clip.source_out = Some(7.0 / HZ);
+        clip.loop_source = true;
+        clip.length = Some(1.0);
+        let mixed = |clips: &[Clip]| {
+            let mut sound = [[0.0; 2]; 14];
+            let reads: Vec<_> = clips.iter().map(|_| ClipRead::default()).collect();
+            let block = Block { start: 0.0, step: 1.0 / HZ, range: Range::default(), bpm: 120.0 };
+            let mut scratch = Vec::new();
+            audio_segments(clips, &reads, block, sound.len(), |part, _, source, span| {
+                mix(&mut scratch, &mut sound[part], source, span.source_out, 1.0, ramp);
+            });
+            sound
+        };
+        let original = mixed(&timeline.lanes[0].clips);
+        TimelineEdit::Split { lane: 0, index: 0, at: 3.0 / HZ, source_length: None }.apply(&mut timeline, 120.0).unwrap();
+        assert_eq!(mixed(&timeline.lanes[0].clips), original);
     }
 
     #[test]

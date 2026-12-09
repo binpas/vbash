@@ -29,8 +29,8 @@ const CAMERA: &str = if cfg!(windows) { "mfvideosrc" } else if cfg!(target_os = 
 /// Every element vbash creates or relies on uridecodebin finding: reading, the common containers and codecs
 /// (Vorbis and Opus from GStreamer's own plugins, which gst-libav leaves alone), recording to H.264 and AAC in
 /// MP4, and cameras.
-const NEEDED: [&str; 27] = [
-    "uridecodebin", "appsink", "appsrc", "videoconvert", "audioconvert", "audioresample", "fakesink", "queue",
+const NEEDED: [&str; 28] = [
+    "uridecodebin", "appsink", "appsrc", "videoconvert", "videoscale", "audioconvert", "audioresample", "fakesink", "queue",
     "qtdemux", "matroskademux", "oggdemux", "avidemux", "wavparse", "id3demux", "h264parse", "mpegaudioparse",
     "avdec_h264", "avdec_aac", "avdec_mp3", "avdec_flac", "vorbisdec", "opusdec",
     "x264enc", "avenc_aac", "mp4mux", "filesink", CAMERA,

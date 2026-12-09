@@ -21,6 +21,33 @@ fn fixture() -> PathBuf {
     path
 }
 
+#[test]
+#[ignore = "needs gop.mp4 and GStreamer plugins"]
+fn timeline_artwork_scales_video_without_changing_playback_and_reads_stereo_peaks() {
+    let path = fixture();
+    let mut artwork = reader::artwork::ArtworkCache::new();
+    let times = [SECOND / 5, 6 * SECOND / 5];
+    let range = SECOND / 5..2 * SECOND;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (first, second, wave) = loop {
+        artwork.request(&path, &times, range.clone());
+        let wave = artwork.waveform(&path, range.clone(), 32);
+        if let (Some(first), Some(second)) = (artwork.thumbnail(&path, times[0]), artwork.thumbnail(&path, times[1]))
+            && wave.iter().all(Option::is_some) {
+            break (first, second, wave);
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for artwork: {:?}", artwork.info(&path));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!((first.width, first.height, first.bgra.len()), (128, 72, 128 * 72 * 4));
+    assert_ne!(first.bgra, second.bgra, "the moving ball changes position between thumbnails");
+    assert!(wave.into_iter().all(|peak| matches!(peak, Some([lo, hi]) if lo < -0.1 && hi > 0.1)));
+    let frame = open(&FrameCache::new(1 << 20)).frame_at(times[0]).unwrap();
+    assert_eq!((frame.width, frame.height), (160, 90));
+    let info = artwork.info(&path).unwrap();
+    assert_eq!(info.video.map(|v| (v.width, v.height)), Some((160, 90)));
+}
+
 fn open(cache: &FrameCache) -> Box<dyn MediaReader> { reader::open(&fixture(), cache).unwrap() }
 
 /// Each frame's pts, duration and pixel hash, decoding straight through from the start.

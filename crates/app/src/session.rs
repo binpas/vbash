@@ -15,7 +15,7 @@ use vbash_core::{
     def::{clip_key, Family, Native, PortKind, SettingKind, CLIPS},
     patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch, COLUMN_SLOT, MAX_MORPH, MORPH_SLOT, PATCH, PATCH_SLOTS, SCENES,
         TAP_SLOT, UNKNOWN},
-    timeline::{Timeline, LOOP_KEY, TIMELINE_KEY},
+    timeline::{Clip, Timeline, TimelineEdit, LOOP_KEY, TIMELINE_KEY},
     warp::WARP_KEY,
 };
 use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MediaAction, MidiEvent, OscMessage, Tempo};
@@ -27,6 +27,8 @@ pub enum Command {
     MediaLoop { module: ModuleId, start: f64, end: Option<f64> },
     AppendTimelineClip { module: ModuleId, lane: usize, path: String, length: f64, lengths: Vec<(String, f64)> },
     RemoveTimelineClip { module: ModuleId, lane: usize },
+    TimelineEdit { module: ModuleId, edit: TimelineEdit, lengths: Vec<(String, f64)> },
+    InsertTimelineClips { module: ModuleId, lane: usize, start: f64, files: Vec<(String, f64)>, lengths: Vec<(String, f64)> },
     New,
     Open(PathBuf),
     Save,
@@ -382,6 +384,8 @@ impl Session {
         self.send(EngineMsg::Load(Arc::new(patch)));
     }
 
+    pub(crate) fn asset_dir(&self) -> Option<&Path> { self.asset_dir.as_deref() }
+
     fn timeline(&self, module: ModuleId) -> Result<&str, String> {
         self.patch.module(module).filter(|m| m.def.native() == Some(Native::Timeline))
             .map(|m| m.setting(TIMELINE_KEY)).ok_or_else(|| UNKNOWN.into())
@@ -449,6 +453,28 @@ impl Session {
             Command::RemoveTimelineClip { module, lane } => {
                 let mut timeline = Timeline::parse(self.timeline(module)?);
                 if timeline.remove_last(lane) { self.change_timeline(module, timeline, "Remove clip", now)?; }
+            }
+            Command::TimelineEdit { module, edit, lengths } => {
+                let setting = self.timeline(module)?;
+                let mut timeline = Timeline::parse(setting);
+                let label = edit.label();
+                edit.apply_with_lengths(&mut timeline, self.patch.bpm, &lengths)?;
+                self.change_timeline(module, timeline, label, now)?;
+            }
+            Command::InsertTimelineClips { module, lane, start, files, lengths } => {
+                let mut timeline = Timeline::parse(self.timeline(module)?);
+                timeline.resolve_lengths(lane, &lengths, self.patch.bpm)?;
+                let mut position = start;
+                for (path, length) in &files {
+                    let clip = Clip { start: position, length: Some(*length), ..Clip::new(path.clone()) };
+                    TimelineEdit::Insert { lane, clip }.apply(&mut timeline, self.patch.bpm)?;
+                    position += length;
+                }
+                self.change_timeline(module, timeline, if files.len() == 1 { "Insert clip" } else { "Insert clips" }, now)?;
+                if let Some(dir) = files.last().and_then(|(path, _)| file_parent(path)) {
+                    self.file_dir = Some(dir);
+                    self.save_settings();
+                }
             }
             Command::New => {
                 self.patch = Patch::default();
@@ -1443,6 +1469,25 @@ mod tests {
         assert_eq!(s.timeline(module).unwrap(), appended);
         s.apply(Command::Undo).unwrap();
         assert_eq!(s.timeline(module).unwrap(), legacy);
+    }
+
+    #[test]
+    fn timeline_insert_and_split_are_each_one_undo_step() {
+        let mut s = session_with("timeline");
+        let module = ModuleId(1);
+        s.apply(Command::InsertTimelineClips { module, lane: 1, start: 2.0,
+            files: vec![("a.mov".into(), 3.0), ("b.png".into(), 5.0)], lengths: Vec::new() }).unwrap();
+        let before = s.timeline(module).unwrap().to_owned();
+        assert_eq!(s.undo_label().as_deref(), Some("Insert clips"));
+        s.apply(Command::TimelineEdit { module, edit: TimelineEdit::Split { lane: 1, index: 0, at: 3.25, source_length: Some(3.0) },
+            lengths: Vec::new() }).unwrap();
+        let timeline = Timeline::parse(s.timeline(module).unwrap());
+        let clips = &timeline.lanes[1].clips;
+        assert_eq!((clips[1].start, clips[1].offset, clips[2].start), (3.25, 1.25, 5.0));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.timeline(module).unwrap(), before);
+        s.apply(Command::Undo).unwrap();
+        assert!(s.timeline(module).unwrap().is_empty());
     }
 
     #[test]

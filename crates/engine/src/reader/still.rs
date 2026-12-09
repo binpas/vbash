@@ -15,10 +15,20 @@ pub(super) struct StillReader {
 
 impl StillReader {
     pub(super) fn open(path: &Path, cache: FrameCache, key: SourceKey) -> Result<Self, String> {
-        let image = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?.to_rgba8();
-        let (width, height) = image.dimensions();
-        let frame = Arc::new(VideoFrame { pts: 0, duration: i64::MAX, width, height, rgba: image.into_raw() });
-        let info = MediaInfo { duration: None, video: Some(VideoInfo { width, height, frame_duration: None }), audio: false };
+        Self::open_size(path, cache, key, false)
+    }
+
+    pub(super) fn open_size(path: &Path, cache: FrameCache, key: SourceKey, scaled: bool) -> Result<Self, String> {
+        let image = image::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (original_width, original_height) = (image.width(), image.height());
+        let (width, height) = if scaled { super::artwork::thumbnail_size(original_width, original_height) }
+            else { (original_width, original_height) };
+        let image = if (width, height) != (original_width, original_height) {
+            image.thumbnail_exact(width, height)
+        } else { image };
+        let frame = Arc::new(VideoFrame { pts: 0, duration: i64::MAX, width, height, rgba: image.into_rgba8().into_raw() });
+        let video = Some(VideoInfo { width: original_width, height: original_height, frame_duration: None });
+        let info = MediaInfo { duration: None, video, audio: false };
         cache.insert(key, frame.clone());
         Ok(Self { info, frame, cache, key })
     }

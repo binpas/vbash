@@ -5,6 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod edit;
+pub use edit::{TimelineEdit, TrimEdge};
+
 /// The setting that holds the timeline's JSON; empty for no clips.
 pub const TIMELINE_KEY: &str = "timeline";
 /// The setting that holds the loop range, `start,end` in timeline seconds; empty for the whole timeline.
@@ -51,6 +54,9 @@ pub struct Clip {
     /// Repeat the source trim within `length`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loop_source: bool,
+    /// Offset into the repeated source window at the start of this placement, in source seconds.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub loop_phase: f64,
     /// How long the clip lasts; `None` plays to the end of the file (a still: for ever).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<f64>,
@@ -74,7 +80,7 @@ impl Clip {
     /// An untrimmed file at the beginning of a lane.
     pub fn new(path: String) -> Self {
         Self { path, start: 0.0, start_beat: None, offset: 0.0, source_out: None, speed: 1.0,
-            loop_source: false, length: None }
+            loop_source: false, loop_phase: 0.0, length: None }
     }
 
     pub fn start_at(&self, bpm: f32) -> f64 {
@@ -88,6 +94,11 @@ impl Clip {
     pub fn end_at(&self, bpm: f32) -> Option<f64> {
         self.length.or_else(|| self.source_out.map(|out| (out - self.offset) / self.rate()))
             .map(|length| self.start_at(bpm) + length)
+    }
+
+    /// Where this placement ends after probing a duration for an untrimmed file.
+    pub fn end_with_source(&self, bpm: f32, source_length: Option<f64>) -> Option<f64> {
+        self.end_at(bpm).or_else(|| source_length.map(|end| self.start_at(bpm) + (end - self.offset).max(0.0) / self.rate()))
     }
 }
 
@@ -117,6 +128,16 @@ impl Timeline {
     pub fn append(&mut self, lane: usize, path: &str, length: f64, lengths: &[(String, f64)], bpm: f32) -> Result<(), String> {
         if lane >= LANES { return Err(format!("A Timeline has {LANES} lanes")); }
         if !(length.is_finite() && length > 0.0) { return Err("The file has no length".into()); }
+        self.resolve_lengths(lane, lengths, bpm)?;
+        let clips = &mut self.lanes[lane].clips;
+        let start = clips.iter().filter_map(|clip| clip.end_at(bpm)).fold(0.0, f64::max);
+        clips.push(Clip { start, length: Some(length), ..Clip::new(path.to_owned()) });
+        Ok(())
+    }
+
+    /// Materializes open-ended placements before an insert. A refused edit leaves the timeline unchanged.
+    pub fn resolve_lengths(&mut self, lane: usize, lengths: &[(String, f64)], bpm: f32) -> Result<(), String> {
+        if lane >= LANES { return Err(format!("A Timeline has {LANES} lanes")); }
         let measure = |clip: &Clip| lengths.iter().find(|(file, _)| *file == clip.path)
             .map(|(_, length)| (length - clip.offset) / clip.rate()).filter(|l| l.is_finite() && *l > 0.0);
         if let Some(clip) = self.lanes.get(lane).into_iter().flat_map(|lane| &lane.clips)
@@ -125,18 +146,21 @@ impl Timeline {
             return Err(format!("The length of {} is not known", clip.path));
         }
         if self.lanes.len() <= lane { self.lanes.resize_with(lane + 1, Lane::default); }
-        let clips = &mut self.lanes[lane].clips;
-        for clip in clips.iter_mut().filter(|clip| clip.end_at(bpm).is_none()) { clip.length = measure(clip); }
-        let start = clips.iter().filter_map(|clip| clip.end_at(bpm)).fold(0.0, f64::max);
-        clips.push(Clip { start, length: Some(length), ..Clip::new(path.to_owned()) });
+        for clip in self.lanes[lane].clips.iter_mut().filter(|clip| clip.end_at(bpm).is_none()) {
+            clip.length = measure(clip);
+        }
         Ok(())
     }
 
     /// Removes the last clip of `lane`; false when it has none.
     pub fn remove_last(&mut self, lane: usize) -> bool {
         let removed = self.lanes.get_mut(lane).and_then(|lane| lane.clips.pop()).is_some();
-        while self.lanes.last().is_some_and(Lane::is_default) { self.lanes.pop(); }
+        self.prune_empty_lanes();
         removed
+    }
+
+    fn prune_empty_lanes(&mut self) {
+        while self.lanes.last().is_some_and(Lane::is_default) { self.lanes.pop(); }
     }
 }
 

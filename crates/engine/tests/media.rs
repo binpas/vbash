@@ -512,6 +512,12 @@ fn media_transport_pauses_seeks_and_wraps_the_marked_range() {
     });
     wait_until(&engine, 1, "End is a pulse, not a gate", |bundle| end(bundle) == 0.0);
     wait_until(&engine, 2, "End also fires on the next marked wrap", |bundle| end(bundle) == 1.0);
+    // Scrubbing from a running loop must pause and show the point outside that loop, with no sound.
+    action(MediaAction::Scrub(2.75));
+    wait_until(&engine, 3, "scrub pauses and shows the requested frame", |bundle| {
+        state(bundle).is_some_and(|s| !s.playing && (s.position - 2.75).abs() < 0.03)
+            && pixel(bundle).is_some_and(|p| p > 240) && sound(bundle) == 0.0
+    });
     drop(engine);
     std::fs::remove_file(clip).unwrap();
 }

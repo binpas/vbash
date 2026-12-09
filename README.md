@@ -97,6 +97,22 @@ use **View** to bring back a closed pane. Click a module in the floating library
 Timeline replaces Media. Old Media and Movie modules open with their file in lane 1, keeping their loop marks
 and cable connections. Timeline and Clip Bank decode ahead in the background and share a frame cache.
 
+#### Timeline editor
+
+![Docked Timeline editor showing thumbnails, waveforms, and the playhead](docs/timeline-editor.png)
+
+Click **Edit** on a Timeline to open its editor. Use **Float** to move it to another window, **Dock** to bring it
+back, or **View ▸ Timeline** to restore it after closing.
+
+- Drop files into a lane, or click **+ Clip** to insert at the lane cursor or playhead. Drag a clip to move it,
+  including between lanes. Drag either edge to trim. Select a clip and press **S** to split it at the playhead
+  or **Delete** to remove it. Each edit is one undo step.
+- Clips snap to nearby clip edges, beats or bars, the playhead, and loop marks. Hold **Shift** to bypass snapping.
+- Switch the ruler between **Seconds** and **Bars:Beats**. Scroll to zoom toward the pointer, use **Shift+scroll**
+  to pan, or drag the range bar and its edges. **Fit** shows the entire timeline.
+- Drag the ruler to pause and scrub in Main Preview. **L** and **R** (or the arrow keys) step by one frame.
+  **Space** plays or pauses. Thumbnails and waveforms appear as they decode.
+
 ### Sound
 
 **Settings ▸ Audio Input** chooses what the Audio and Spectrum modules hear and what recordings carry:

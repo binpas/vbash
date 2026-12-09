@@ -104,7 +104,7 @@ impl TimelineOverview {
                     .on_click(sender(cx, move || Command::RemoveTimelineClip { module: id, lane: k })))
         });
         div().id(SharedString::from(format!("timeline-overview-{}", id.0))).test_support().w_full().flex().flex_col().gap_1()
-            .child(div().text_size(px(10.)).line_height(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(foreground).child("CLIPS"))
+            .child(div().text_size(px(10.)).line_height(px(14.)).font_weight(FontWeight::SEMIBOLD).child("CLIPS"))
             .children(lanes).into_any_element()
     }
 }
@@ -180,6 +180,9 @@ fn edited_clip(timeline: &Timeline, lane: usize, index: usize, fields: &[Entity<
     let lane = &mut result.lanes[lane];
     lane.opacity = opacity as f32;
     let clip = &mut lane.clips[index];
+    if clip.offset != offset || clip.source_out != source_out || clip.loop_source != repeat {
+        clip.loop_phase = 0.0;
+    }
     clip.offset = offset;
     clip.source_out = source_out;
     clip.speed = speed;

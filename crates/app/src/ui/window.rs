@@ -41,7 +41,9 @@ use super::{
 use crate::{midi::Midi, osc::OscListener, session::{Command, Session}, update::{self, Installer, Release}, watch::watch};
 
 mod panes;
+mod timeline_editor;
 use panes::{PaneKind, Panes};
+use timeline_editor::TimelineEditor;
 
 /// What the scene strip does, for its tooltip.
 const SCENES_HELP: &str = "Scenes save every knob in the patch. Click Store, then a number, to save; click a number to recall it. \
@@ -68,6 +70,8 @@ pub(super) struct VbashWindow {
     menu_state: Option<MenuState>,
     examples: Vec<PathBuf>,
     panes: Panes,
+    timeline_editor: Entity<TimelineEditor>,
+    timeline_module: Option<ModuleId>,
     _pane_closed: Subscription,
     /// Inspector-affecting updates outside the board's selection and library hover state.
     inspector_generation: u64,
@@ -162,9 +166,16 @@ impl Owner for VbashWindow {
         if !matches!(&cmd, Command::Edit(Edit::SetParam { .. })) {
             self.inspector_generation = self.inspector_generation.wrapping_add(1);
         }
-        let replaces_patch = matches!(&cmd, Command::New | Command::Open(_) | Command::Undo | Command::Redo);
+        let new_document = matches!(&cmd, Command::New | Command::Open(_));
+        let replaces_patch = new_document || matches!(&cmd, Command::Undo | Command::Redo);
         match self.session.apply(cmd) {
-            Ok(()) if replaces_patch => self.patch_epoch = self.patch_epoch.wrapping_add(1),
+            Ok(()) if replaces_patch => {
+                self.patch_epoch = self.patch_epoch.wrapping_add(1);
+                if new_document {
+                    self.timeline_module = None;
+                    self.close_timeline(cx);
+                }
+            }
             Ok(()) => (),
             Err(error) => self.session.status = error,
         }
@@ -191,45 +202,11 @@ impl Owner for VbashWindow {
     }
 
     fn pick_timeline_clip(&mut self, module: ModuleId, lane: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.choosing { return; }
-        let sources = match self.session.timeline_sources(module, lane) {
-            Ok(sources) => sources,
-            Err(error) => {
-                self.session.status = error;
-                self.follow_up(window, cx);
-                return;
-            }
-        };
-        self.choosing = true;
-        let epoch = self.patch_epoch;
-        let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title(format!("Append clip to Lane {}", lane + 1));
-        if let Some(dir) = &self.session.file_dir { dialog = dialog.set_directory(dir); }
-        cx.spawn_in(window, async move |this, cx| {
-            let result = if let Some(file) = dialog.pick_file().await {
-                Some(cx.background_executor().spawn(async move {
-                    let path = file.path();
-                    let name = path.to_str().ok_or("The clip's path is not valid UTF-8")?.to_owned();
-                    let length = vbash_engine::reader::clip_length(path)?;
-                    let lengths = sources.into_iter().map(|(key, source)| {
-                        let length = if source == path { length } else { vbash_engine::reader::clip_length(&source)? };
-                        Ok((key, length))
-                    }).collect::<Result<_, String>>()?;
-                    Ok::<_, String>(Command::AppendTimelineClip { module, lane, path: name, length, lengths })
-                }).await)
-            } else { None };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.choosing = false;
-                if this.patch_epoch != epoch || this.session.patch.module(module).is_none() { return; }
-                match result {
-                    Some(Ok(cmd)) => this.send(cmd, window, cx),
-                    Some(Err(error)) => {
-                        this.session.status = error;
-                        this.follow_up(window, cx);
-                    }
-                    None => (),
-                }
-            });
-        }).detach();
+        self.load_timeline_files(module, lane, None, None, window, cx);
+    }
+
+    fn edit_timeline(&mut self, module: ModuleId, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_timeline(module, cx);
     }
 
     fn timeline_clip_options(&mut self, module: ModuleId, lane: usize, clip: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -259,6 +236,85 @@ fn lamp(last: Option<Instant>, on: Hsla, off: Hsla) -> impl IntoElement {
 }
 
 impl VbashWindow {
+    fn pick_timeline_at(&mut self, module: ModuleId, lane: usize, start: f64, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_timeline_files(module, lane, Some(start), None, window, cx);
+    }
+
+    fn import_timeline_at(&mut self, module: ModuleId, lane: usize, start: f64, paths: Vec<PathBuf>, window: &mut Window,
+        cx: &mut Context<Self>)
+    {
+        self.load_timeline_files(module, lane, Some(start), Some(paths), window, cx);
+    }
+
+    fn load_timeline_files(&mut self, module: ModuleId, lane: usize, start: Option<f64>, paths: Option<Vec<PathBuf>>,
+        window: &mut Window, cx: &mut Context<Self>)
+    {
+        if self.choosing || paths.as_ref().is_some_and(Vec::is_empty) { return; }
+        let Some(before) = self.session.patch.module(module).map(|m| m.setting(TIMELINE_KEY).to_owned()) else { return };
+        let sources = match self.session.timeline_sources(module, lane) {
+            Ok(sources) => sources,
+            Err(error) => {
+                self.session.status = error;
+                self.follow_up(window, cx);
+                return;
+            }
+        };
+        self.choosing = true;
+        let epoch = self.patch_epoch;
+        let dialog = paths.is_none().then(|| {
+            let verb = if start.is_some() { "Insert clips into" } else { "Append clip to" };
+            let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title(format!("{verb} Lane {}", lane + 1));
+            if let Some(dir) = &self.session.file_dir { dialog = dialog.set_directory(dir); }
+            dialog
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match (paths, dialog) {
+                (Some(paths), _) => paths,
+                (_, Some(dialog)) if start.is_some() => dialog.pick_files().await.unwrap_or_default().iter()
+                    .map(|file| file.path().to_owned()).collect(),
+                (_, Some(dialog)) => dialog.pick_file().await.into_iter().map(|file| file.path().to_owned()).collect(),
+                _ => unreachable!("there is a picker or a file drop"),
+            };
+            let result = if paths.is_empty() { None } else {
+                Some(cx.background_executor().spawn(async move {
+                    let files: Vec<_> = paths.iter().map(|path| {
+                        let name = path.to_str().ok_or("The clip's path is not valid UTF-8")?.to_owned();
+                        Ok((name, vbash_engine::reader::clip_length(path)?))
+                    }).collect::<Result<_, String>>()?;
+                    let lengths = sources.into_iter().map(|(key, source)| {
+                        let length = match paths.iter().position(|path| *path == source) {
+                            Some(index) => files[index].1,
+                            None => vbash_engine::reader::clip_length(&source)?,
+                        };
+                        Ok((key, length))
+                    }).collect::<Result<_, String>>()?;
+                    Ok::<_, String>(if let Some(start) = start {
+                        Command::InsertTimelineClips { module, lane, start, files, lengths }
+                    } else {
+                        let (path, length) = files.into_iter().next().expect("single-file picker");
+                        Command::AppendTimelineClip { module, lane, path, length, lengths }
+                    })
+                }).await)
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.choosing = false;
+                if this.patch_epoch != epoch
+                    || this.session.patch.module(module).is_none_or(|m| m.setting(TIMELINE_KEY) != before)
+                {
+                    return;
+                }
+                match result {
+                    Some(Ok(cmd)) => this.send(cmd, window, cx),
+                    Some(Err(error)) => {
+                        this.session.status = error;
+                        this.follow_up(window, cx);
+                    }
+                    None => (),
+                }
+            });
+        }).detach();
+    }
+
     pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -268,6 +324,7 @@ impl VbashWindow {
             async {}
         }).detach();
         let main = MainWindow { handle: window.window_handle(), view: cx.weak_entity() };
+        let timeline_editor = cx.new(|cx| TimelineEditor::new(main.clone(), cx));
         let library_state = LibraryState::default();
         let library = ModuleLibrary::new(library_state.clone(), main.clone(), window, cx);
         let view = main.view.clone();
@@ -286,6 +343,7 @@ impl VbashWindow {
         let mut this = Self { session, images: PreviewImages::default(), show_module_displays: false,
             patch_view: PatchView::new(), library, library_state, main,
             open_choice: None, focus, menu_bar: AppMenuBar::new(cx), menu_state: None, examples, panes: Panes::default(),
+            timeline_editor, timeline_module: None,
             _pane_closed: pane_closed, inspector_generation: 0, outputs: Vec::new(),
             devices: Devices::default(), devices_for: None, audio_inputs: Vec::new(),
             stats: Stats::default(), recording_since: None, record_from_start: false, midi: None, last_midi: None, osc: None, osc_bound: 0, osc_tx: None,
@@ -413,6 +471,7 @@ impl VbashWindow {
             _ => (),
         }
         self.sync_outputs(cx);
+        self.sync_timeline(cx);
         self.sync_menus(cx);
         cx.notify();
     }
@@ -473,6 +532,8 @@ impl VbashWindow {
             library: self.panes.visible(PaneKind::Library),
             inspector: self.panes.visible(PaneKind::Inspector),
             main_preview: self.panes.visible(PaneKind::Preview),
+            timeline: s.patch.modules.iter().any(|m| m.def.native() == Some(Native::Timeline))
+                .then(|| self.panes.visible(PaneKind::Timeline)),
             module_displays: self.show_module_displays,
             check_updates: self.session.check_updates,
         }
@@ -1001,6 +1062,7 @@ impl Render for VbashWindow {
         let status_bar = self.status_bar(cx);
         let library = self.panes.docked(PaneKind::Library).then(|| self.docked_library(cx));
         let right_column = self.docked_right_column(cx);
+        let timeline = self.docked_timeline(window, cx);
         let Self { session, images, patch_view, open_choice, devices, show_module_displays, .. } = self;
         let board = patch_view.render(session, images, open_choice, devices, window, cx, *show_module_displays);
         let theme = cx.theme();
@@ -1013,6 +1075,7 @@ impl Render for VbashWindow {
                 .children(library)
                 .child(div().flex_1().min_w_0().min_h_0().flex().child(board))
                 .children(right_column))
+            .children(timeline)
             .child(status_bar);
         self.actions(root, cx)
     }
@@ -1043,6 +1106,7 @@ impl VbashWindow {
             .on_action(cx.listener(|this, _: &ToggleLibrary, _, cx| this.toggle_pane(PaneKind::Library, cx)))
             .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| this.toggle_pane(PaneKind::Inspector, cx)))
             .on_action(cx.listener(|this, _: &ToggleMainPreview, _, cx| this.toggle_pane(PaneKind::Preview, cx)))
+            .on_action(cx.listener(|this, _: &ToggleTimeline, _, cx| this.toggle_pane(PaneKind::Timeline, cx)))
             .on_action(cx.listener(|this, _: &ToggleModuleDisplays, _, cx| this.toggle_module_displays(cx)))
             .on_action(cx.listener(|this, _: &ToggleOutput, window, cx| this.send(Command::ToggleOutput, window, cx)))
             .on_action(cx.listener(|this, _: &CycleCables, _, cx| this.cycle_cables(cx)))

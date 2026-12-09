@@ -53,7 +53,7 @@ mod tests {
     #[test]
     fn cycle_fires_once_per_cycle() {
         let mut lfo = Lfo::default();
-        let t = FrameTime { dt: 1.0 / 60.0, time: 0.0, audio: None, midi: Vec::new(), osc: Vec::new() };
+        let t = FrameTime { dt: 1.0 / 60.0, time: 0.0, audio: None, midi: Vec::new(), osc: Vec::new(), beats: 0.0, bpm: 120.0 };
         let mut outputs = [0.0; 2];
         // 2 Hz, saw, phase 0.25: four seconds hold eight cycles.
         let triggers = (0..240).filter(|_| {

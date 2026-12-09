@@ -424,7 +424,7 @@ pub fn shadertoy(file: &str, source: &str) -> Result<ModuleDef, String> {
 fn module(id: String, name: &str, category: Category, description: String, interface: Interface, wgsl: String) -> ModuleDef {
     ModuleDef { id, name: name.to_owned(), category, description, inputs: interface.inputs, params: interface.params,
         outputs: vec![PortDef { name: "out".into(), kind: PortKind::Rgb, default: 0.0 }], history: None, settings: Vec::new(),
-        body: Body::Translated(wgsl), revision: 0, audio: interface.audio, geometry: None, family: None }
+        body: Body::Translated(wgsl), revision: 0, audio: interface.audio, geometry: None, family: None, fader: None }
 }
 
 #[cfg(test)]

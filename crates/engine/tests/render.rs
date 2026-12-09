@@ -7,8 +7,9 @@ use std::{sync::Arc, time::{Duration, Instant}};
 use vbash_core::{
     def::parse_shader,
     patch::{Edit, ModuleId, Patch},
+    warp::WARP_KEY,
 };
-use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MidiEvent};
+use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MidiEvent, Tempo};
 
 const W: u32 = 64;
 const H: u32 = 36;
@@ -558,4 +559,99 @@ fn trigger_programs_count_rising_edges_from_a_midi_gate() {
         later(&engine, 4);
     }
     assert_eq!(pixel(&later(&engine, 4), 32, 18)[0], 2);
+}
+
+const WHITE: &str = "//! id = \"white\"\n//! name = \"White\"\n//! category = \"generator\"\n\
+//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n\
+fn render(uv: vec2f) -> Out { var o: Out; o.out = vec3f(1.0); return o; }\n";
+
+fn add_shader(patch: &mut Patch, file: &str, text: &str) -> ModuleId {
+    patch.apply(Edit::Add { kind: Arc::new(parse_shader(file, text).unwrap()), position: None }).unwrap();
+    patch.modules.last().unwrap().id
+}
+
+#[test]
+fn vb_beats_follows_set_tempo() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let beats = add_shader(&mut patch, "beats.wgsl", "//! id = \"beats\"\n//! name = \"Beats\"\n//! category = \"generator\"\n\
+        //! [[outputs]]\n//! name = \"out\"\n//! kind = \"mono\"\n\
+        fn render(uv: vec2f) -> Out { var o: Out; o.out = fract(vb_beats()); return o; }\n");
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (beats, "out"), (output, "in"));
+    load(&engine, &patch);
+    // A near-still clock half a beat in.
+    engine.send(EngineMsg::SetTempo(Tempo { bpm: 0.0001, anchor: Instant::now(), beats_at_anchor: 0.5 }));
+    let blue = pixel(&later(&engine, 5), W / 2, H / 2)[0];
+    assert!(blue.abs_diff(128) <= 3, "{blue}");
+}
+
+#[test]
+fn clip_bank_switches_clips_and_stops() {
+    let dir = std::env::temp_dir().join(format!("vbash-clips-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (red, blue) = (dir.join("red.png"), dir.join("blue.png"));
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&red).unwrap();
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 255, 255])).save(&blue).unwrap();
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let bank = add(&mut patch, &registry, "clip_bank");
+    let output = add(&mut patch, &registry, "output");
+    for (key, path) in [("clip1", &red), ("clip2", &blue)] {
+        patch.apply(Edit::SetSetting { module: bank, key: key.into(), value: path.to_string_lossy().into_owned() }).unwrap();
+    }
+    connect(&mut patch, (bank, "out"), (output, "in"));
+    for (clip, bgra) in [(1.0, [0, 0, 255, 255]), (2.0, [255, 0, 0, 255]), (0.0, [0, 0, 0, 255]), (1.0, [0, 0, 255, 255])] {
+        set(&mut patch, bank, "clip", clip);
+        load(&engine, &patch);
+        assert_eq!(pixel(&later(&engine, 5), W / 2, H / 2), bgra, "clip {clip}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ab_mixer_crossfades_buses() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let ramps = add(&mut patch, &registry, "ramps");
+    let white = add_shader(&mut patch, "white.wgsl", WHITE);
+    let mixer = add(&mut patch, &registry, "ab_mixer");
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (ramps, "h"), (mixer, "a1"));
+    connect(&mut patch, (white, "out"), (mixer, "b1"));
+    connect(&mut patch, (mixer, "out"), (output, "in"));
+    load(&engine, &patch);
+    assert!(pixel(&settled(&engine), 0, H / 2)[0] <= 3);
+    set(&mut patch, mixer, "crossfade", 1.0);
+    load(&engine, &patch);
+    assert!(pixel(&later(&engine, 5), 0, H / 2)[0] >= 252);
+    // Bus A goes dark; halfway on the power curve keeps bus B at 1/√2.
+    let a1 = patch.module(mixer).unwrap().def.input_jack_index("a1").unwrap() as u8;
+    patch.apply(Edit::Disconnect((mixer, a1))).unwrap();
+    set(&mut patch, mixer, "curve", 1.0);
+    set(&mut patch, mixer, "crossfade", 0.5);
+    load(&engine, &patch);
+    let px = pixel(&later(&engine, 5), W / 2, H / 2);
+    assert!(px[..3].iter().all(|c| c.abs_diff(180) <= 8), "{px:?}");
+}
+
+#[test]
+fn output_warp_insets_the_window_image() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let white = add_shader(&mut patch, "white.wgsl", WHITE);
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (white, "out"), (output, "in"));
+    patch.apply(Edit::SetSetting { module: output, key: WARP_KEY.into(), value: "0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75".into() }).unwrap();
+    load(&engine, &patch);
+    let bundle = settled(&engine);
+    assert_eq!(pixel(&bundle, 2, 2), [0, 0, 0, 255]);
+    assert_eq!(pixel(&bundle, 32, 18), [255, 255, 255, 255]);
+    patch.apply(Edit::SetSetting { module: output, key: WARP_KEY.into(), value: String::new() }).unwrap();
+    load(&engine, &patch);
+    assert_eq!(pixel(&later(&engine, 5), 2, 2), [255, 255, 255, 255]);
 }

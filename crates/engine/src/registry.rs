@@ -18,12 +18,14 @@ macro_rules! builtin {
 }
 
 const BUILTIN: &[(&str, &str)] = builtin!(
-    "ramps.wgsl", "oscillator.wgsl", "shape.wgsl", "noise.wgsl", "mixer.wgsl", "keyer.wgsl", "colorize.wgsl", "rgb.wgsl",
+    "ramps.wgsl", "oscillator.wgsl", "shape.wgsl", "noise.wgsl", "mixer.wgsl", "ab_mixer.wgsl", "keyer.wgsl", "colorize.wgsl",
+    "rgb.wgsl",
     "split.wgsl", "transform.wgsl", "feedback.wgsl", "delay.wgsl", "vhs.wgsl", "rutt_etra.wgsl", "scope.wgsl",
     "spectrum_bars.wgsl", "starfield.wgsl", "crt.wgsl",
     "programs/gen_plasma.wgsl", "programs/gen_rings.wgsl", "programs/gen_tunnel.wgsl", "programs/gen_grid.wgsl",
     "programs/gen_cells.wgsl", "programs/gen_kaleido.wgsl", "programs/gen_waves.wgsl", "programs/gen_bars.wgsl",
-    "programs/gen_blobs.wgsl", "programs/gen_julia.wgsl",
+    "programs/gen_blobs.wgsl", "programs/gen_julia.wgsl", "programs/gen_mandelbulb.wgsl", "programs/gen_mandelbox.wgsl",
+    "programs/gen_kifs.wgsl", "programs/gen_menger.wgsl",
     "programs/efx_mirror.wgsl", "programs/efx_pixel.wgsl", "programs/efx_posterize.wgsl", "programs/efx_ripple.wgsl",
     "programs/efx_rgbsplit.wgsl", "programs/efx_edges.wgsl", "programs/efx_swirl.wgsl", "programs/efx_thermal.wgsl",
     "programs/mix_fade.wgsl", "programs/mix_lumakey.wgsl", "programs/mix_wipe.wgsl", "programs/mix_difference.wgsl",
@@ -177,7 +179,7 @@ mod tests {
     fn programs_list_by_family_and_keep_the_family_interface() {
         let registry = Registry::builtins();
         let gens = registry.family(Family::Gen);
-        assert_eq!(gens.len(), 10);
+        assert_eq!(gens.len(), 14);
         assert!(gens.windows(2).all(|w| w[0].name <= w[1].name));
         let plasma = BUILTIN.iter().find(|(f, _)| *f == "programs/gen_plasma.wgsl").unwrap().1;
         let broken = plasma.replacen("name = \"c\"", "name = \"cc\"", 1);

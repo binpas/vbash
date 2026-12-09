@@ -9,7 +9,7 @@ use gpui_kit::{
     ObjectFit, RenderImage, Stateful, Subscription, TitlebarOptions, Window, WindowBounds, WindowId, WindowOptions,
 };
 use gpui_kit::component::{button::ButtonVariants, ActiveTheme, Sizable};
-use vbash_core::{def::{Family, ModuleDef, PROGRAM_ACTIONS}, patch::{Edit, ModuleId}};
+use vbash_core::{def::{Family, ModuleDef}, patch::{Edit, ModuleId}};
 use vbash_engine::registry::Entry;
 
 use super::{MainWindow, PreviewImages, VbashWindow, APP_ID};
@@ -240,13 +240,12 @@ impl Info {
         let patch = &main.session.patch;
         let Some(module) = main.selected().and_then(|id| patch.module(id)) else { return Self::Library(None) };
         let (id, def) = (module.id, &module.def);
-        let programs = def.family.map_or(0, |_| PROGRAM_ACTIONS.len());
-        let bindings: Vec<_> = (0..def.slot_count() + programs).filter_map(|slot| {
+        let bindings: Vec<_> = (0..def.midi_slot_count()).filter_map(|slot| {
             let label = binding_label(patch, id, slot as u16)?;
             let what = match def.slot_param(slot) {
                 Some((param, false)) => param.label.clone(),
                 Some((param, true)) => format!("{} amount", param.label),
-                None => ["Previous program", "Next program", "Random program"][def.program_action(slot)?].to_owned(),
+                None => def.action_label(def.action(slot)?),
             };
             Some(format!("{what}: {label}"))
         }).collect();

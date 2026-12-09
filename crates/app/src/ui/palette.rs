@@ -13,8 +13,18 @@ const ORANGE_DARK: u32 = 0xff8c1a;
 const ORANGE_LIGHT: u32 = 0xe86a00;
 /// Text on a blue fill.
 const ON_BLUE: u32 = 0x00131c;
+/// The performance accents: bus A and beat 1 pink, bus B cyan, and green, as on a VJ console.
+pub(super) const PINK: u32 = 0xff3ea5;
+pub(super) const GREEN: u32 = 0x4ade80;
 
 fn color(hex: u32) -> Hsla { rgb(hex).into() }
+
+pub(super) fn pink() -> Hsla { color(PINK) }
+
+pub(super) fn cyan() -> Hsla { color(BLUE_DARK) }
+
+/// The colour of clip pad (and column) `k`.
+pub(super) fn pad(k: usize) -> Hsla { color([PINK, BLUE_DARK, GREEN, BLUE_DARK, PINK, BLUE_DARK, GREEN, PINK][k % 8]) }
 
 fn blue(theme: &Theme) -> Hsla { color(if theme.is_dark() { BLUE_DARK } else { BLUE_LIGHT }) }
 

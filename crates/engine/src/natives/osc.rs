@@ -114,7 +114,9 @@ impl ControlModule for OscOut {
 mod tests {
     use super::*;
 
-    fn frame(osc: Vec<OscMessage>) -> FrameTime { FrameTime { dt: 1.0 / 60.0, time: 0.0, audio: None, midi: Vec::new(), osc } }
+    fn frame(osc: Vec<OscMessage>) -> FrameTime {
+        FrameTime { dt: 1.0 / 60.0, time: 0.0, audio: None, midi: Vec::new(), osc, beats: 0.0, bpm: 120.0 }
+    }
 
     fn packet(addr: &str, args: Vec<OscType>) -> Vec<u8> {
         rosc::encoder::encode(&OscPacket::Message(rosc::OscMessage { addr: addr.into(), args })).unwrap()

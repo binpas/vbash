@@ -47,11 +47,18 @@ pub(super) struct Choice {
     id: SharedString,
     current: SharedString,
     options: Vec<SharedString>,
+    /// The button's tooltip; the current option without one.
+    tip: Option<SharedString>,
 }
 
 impl Choice {
     pub fn new(id: impl Into<SharedString>, current: impl Into<SharedString>, options: Vec<SharedString>) -> Self {
-        Self { id: id.into(), current: current.into(), options }
+        Self { id: id.into(), current: current.into(), options, tip: None }
+    }
+
+    pub fn tooltip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tip = Some(tip.into());
+        self
     }
 
     /// `open` is the owner's open choice. The compact faceplate button keeps room for its value and caret.
@@ -61,7 +68,7 @@ impl Choice {
         cx: &Context<V>,
         pick: impl Fn(&mut V, usize, &mut Window, &mut Context<V>) + 'static,
     ) -> AnyElement {
-        let Self { id, current, options } = self;
+        let Self { id, current, options, tip } = self;
         let open = open.as_ref() == Some(&id);
         let toggle = {
             let id = id.clone();
@@ -71,7 +78,7 @@ impl Choice {
                 cx.notify();
             })
         };
-        let button = Button::new(id.clone()).tooltip(current.clone()).label(current).dropdown_caret(true)
+        let button = Button::new(id.clone()).tooltip(tip.unwrap_or_else(|| current.clone())).label(current).dropdown_caret(true)
             .xsmall().w_full().selected(open).on_click(toggle);
         let mut root = div().relative().w_full().child(button);
         if open {
@@ -96,6 +103,107 @@ impl Choice {
         }
         root.into_any_element()
     }
+}
+
+/// A horizontal A/B crossfader: press A or B to jump to an end, or click and drag along the track. Bus A is pink,
+/// bus B cyan, as on a VJ console.
+pub(super) struct Fader {
+    command: Rc<dyn Fn(f64) -> Command>,
+    /// The track's bounds this frame, recorded at prepaint.
+    track: Rc<Cell<Bounds<Pixels>>>,
+    drag: Rc<Cell<Option<DragStart>>>,
+}
+
+impl Fader {
+    pub fn new(command: impl Fn(f64) -> Command + 'static) -> Self {
+        Self { command: Rc::new(command), track: Rc::default(), drag: Rc::default() }
+    }
+
+    /// `unit` is the fader's position, 0 at A and 1 at B; `pushed` is where a control signal on its CV jack moves it.
+    pub fn render<V: Owner>(&self, id: impl Into<SharedString>, unit: f64, pushed: Option<f64>, learn: KnobLearn, width: f32,
+        cx: &mut Context<V>) -> AnyElement
+    {
+        let id: SharedString = id.into();
+        let theme = cx.theme();
+        let colors = FaderColors { a: palette::pink(), b: palette::cyan(), track: theme.foreground.opacity(0.18),
+            thumb: theme.foreground, pushed: Hsla::from(rgb(super::patch_view::CONTROL)) };
+        let ring = if learn.target { theme.ring } else { gpui_kit::transparent_black() };
+        let tip = SharedString::from(match (&learn.pick, &learn.binding) {
+            (Some(_), _) => "A/B crossfader: click, then move a MIDI control or send OSC to bind it".to_owned(),
+            (None, Some(binding)) => format!("A/B crossfader ({binding}): click or drag along the track"),
+            (None, None) => "A/B crossfader: click or drag along the track".to_owned(),
+        });
+        let end = |side: &str, color: Hsla, to: f64, cx: &mut Context<V>| {
+            let pick = learn.pick.clone();
+            let command = self.command.clone();
+            div().id(SharedString::from(format!("{id}-{}", side.to_lowercase()))).test_support().flex_none().px_1()
+                .text_xs().font_weight(gpui_kit::FontWeight::BOLD).text_color(color).cursor_pointer().child(side.to_owned())
+                .on_click(cx.listener(move |this: &mut V, _: &ClickEvent, window, cx| {
+                    this.send(pick.clone().unwrap_or_else(|| command(to)), window, cx);
+                }))
+        };
+        let (a, b) = (end("A", colors.a, 0.0, cx), end("B", colors.b, 1.0, cx));
+        let bounds = self.track.clone();
+        let fraction = unit.clamp(0.0, 1.0) as f32;
+        let pushed = pushed.map(|p| p.clamp(0.0, 1.0) as f32);
+        let mut track = div().id(id.clone()).test_support().flex_1().min_w_0().h(px(18.)).rounded_sm().border_1().border_color(ring)
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .child(canvas(move |area, _, _| bounds.set(area), move |area, (), window, _| paint_fader(area, fraction, pushed, colors, window))
+                .size_full());
+        if let Some(pick) = learn.pick {
+            track = track.cursor_pointer().on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut V, _: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.send(pick.clone(), window, cx);
+            }));
+        } else {
+            let at = |area: Bounds<Pixels>, x: Pixels| {
+                let width = f32::from(area.size.width).max(1.0);
+                f64::from((f32::from(x - area.origin.x) / width).clamp(0.0, 1.0))
+            };
+            let (command, start, bounds) = (self.command.clone(), self.drag.clone(), self.track.clone());
+            let (drag_command, drag, drag_bounds) = (self.command.clone(), self.drag.clone(), self.track.clone());
+            track = track
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this: &mut V, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    let value = at(bounds.get(), event.position.x);
+                    start.set(Some(DragStart { y: event.position.y, value, sent: value }));
+                    this.send(command(value), window, cx);
+                }))
+                .on_drag(KnobDrag(self.drag.clone()), |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .on_drag_move(cx.listener(move |this: &mut V, event: &DragMoveEvent<KnobDrag>, window, cx| {
+                    if !Rc::ptr_eq(&event.drag(cx).0, &drag) { return; }
+                    let Some(mut start) = drag.get() else { return };
+                    let next = at(drag_bounds.get(), event.event.position.x);
+                    if next == start.sent { return; }
+                    start.sent = next;
+                    drag.set(Some(start));
+                    this.send(drag_command(next), window, cx);
+                }));
+        }
+        div().w(px(width)).flex_none().flex().items_center().gap_1().child(a).child(track).child(b).into_any_element()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FaderColors { a: Hsla, b: Hsla, track: Hsla, thumb: Hsla, pushed: Hsla }
+
+/// The track: pink up to the fader, cyan after it, the thumb, and a tick where a control signal pushes it.
+fn paint_fader(bounds: Bounds<Pixels>, fraction: f32, pushed: Option<f32>, colors: FaderColors, window: &mut Window) {
+    let (left, width) = (bounds.origin.x, bounds.size.width);
+    let x = |f: f32| left + width * f;
+    let rail = Bounds { origin: point(left, bounds.center().y - px(3.)), size: gpui_kit::size(width, px(6.)) };
+    window.paint_quad(fill(rail, colors.track).corner_radii(px(3.)));
+    let split = x(fraction);
+    window.paint_quad(fill(Bounds { origin: rail.origin, size: gpui_kit::size(split - left, px(6.)) }, colors.a.opacity(0.6))
+        .corner_radii(px(3.)));
+    window.paint_quad(fill(Bounds { origin: point(split, rail.origin.y), size: gpui_kit::size(left + width - split, px(6.)) },
+        colors.b.opacity(0.6)).corner_radii(px(3.)));
+    if let Some(pushed) = pushed {
+        let tick = Bounds { origin: point(x(pushed) - px(1.), bounds.origin.y + px(2.)), size: gpui_kit::size(px(2.), bounds.size.height - px(4.)) };
+        window.paint_quad(fill(tick, colors.pushed));
+    }
+    let thumb = Bounds { origin: point(split - px(5.), bounds.center().y - px(9.)), size: gpui_kit::size(px(10.), px(18.)) };
+    window.paint_quad(fill(thumb, colors.thumb).corner_radii(px(2.)));
 }
 
 /// Where a knob drag started, and the value it last sent.

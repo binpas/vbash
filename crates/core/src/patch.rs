@@ -16,11 +16,45 @@ pub const MAX_MODULES: usize = 64;
 pub const MAX_CABLES: usize = 256;
 /// How many scenes a patch holds.
 pub const SCENES: usize = 8;
-/// The patch itself as a MIDI or OSC target: slots 0..8 recall scenes 1 to 8, slot [`MORPH_SLOT`] sets the morph time.
+/// The patch itself as a MIDI or OSC target: slots 0..8 recall scenes 1 to 8, slot [`MORPH_SLOT`] sets the morph time,
+/// [`TAP_SLOT`] taps the tempo, and [`COLUMN_SLOT`]`..`[`PATCH_SLOTS`] launch clip columns 1 to 8.
 pub const PATCH: ModuleId = ModuleId(0);
 pub const MORPH_SLOT: u16 = SCENES as u16;
+pub const TAP_SLOT: u16 = MORPH_SLOT + 1;
+/// How many clip columns the Columns buttons launch.
+pub const COLUMNS: usize = 8;
+pub const COLUMN_SLOT: u16 = TAP_SLOT + 1;
+/// How many binding slots the patch itself has.
+pub const PATCH_SLOTS: u16 = COLUMN_SLOT + COLUMNS as u16;
 /// The longest scene morph, in seconds.
 pub const MAX_MORPH: f32 = 10.0;
+pub const DEFAULT_BPM: f32 = 120.0;
+pub const MIN_BPM: f32 = 20.0;
+pub const MAX_BPM: f32 = 300.0;
+
+/// When a scene recall lands: at once, or on the next beat or bar of the tempo clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Quantize {
+    #[default]
+    Off,
+    Beat,
+    Bar,
+}
+
+impl Quantize {
+    pub const ALL: [Quantize; 3] = [Self::Off, Self::Beat, Self::Bar];
+
+    pub fn id(self) -> &'static str {
+        match self { Self::Off => "off", Self::Beat => "beat", Self::Bar => "bar" }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> { Self::ALL.into_iter().find(|q| q.id() == s) }
+
+    /// The grid in beats, or `None` when recalls land at once.
+    pub fn beats(self) -> Option<f64> {
+        match self { Self::Off => None, Self::Beat => Some(1.0), Self::Bar => Some(4.0) }
+    }
+}
 
 /// Every module's knob values at one moment, by slot name, so they survive redefinitions and program swaps.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -89,13 +123,17 @@ pub struct Patch {
     pub scenes: [Option<Scene>; SCENES],
     /// How long recalling a scene takes to morph there.
     pub morph_seconds: f32,
+    /// The tempo in beats per minute, [`MIN_BPM`] to [`MAX_BPM`].
+    pub bpm: f32,
+    /// When scene recalls land.
+    pub quantize: Quantize,
     pub next_id: u32,
 }
 
 impl Default for Patch {
     fn default() -> Self {
         Self { modules: Vec::new(), cables: Vec::new(), midi: Vec::new(), osc: Vec::new(), scenes: Default::default(),
-            morph_seconds: 0.0, next_id: 1 }
+            morph_seconds: 0.0, bpm: DEFAULT_BPM, quantize: Quantize::Off, next_id: 1 }
     }
 }
 
@@ -121,6 +159,9 @@ pub enum Edit {
     StoreScene(usize),
     /// The morph time in seconds, 0 to [`MAX_MORPH`].
     SetMorph(f32),
+    /// The tempo in beats per minute, clamped to [`MIN_BPM`]..=[`MAX_BPM`].
+    SetTempo(f32),
+    SetQuantize(Quantize),
 }
 
 /// What an edit changed, for the engine.
@@ -131,6 +172,8 @@ pub enum Change {
     Param { module: ModuleId, slot: u16, value: f32 },
     /// Layout or MIDI bindings: nothing the engine renders.
     Meta,
+    /// The tempo changed: the engine needs the clock again.
+    Tempo,
 }
 
 pub const UNKNOWN: &str = "Unknown module or port";
@@ -149,12 +192,14 @@ impl Patch {
         self.modules.iter_mut().find(|m| m.id == id).ok_or_else(|| UNKNOWN.to_owned())
     }
 
-    /// The file key of a binding target: a module's slot name, or the patch's `scene.N` and `morph`.
+    /// The file key of a binding target: a module's slot name, or the patch's `scene.N`, `morph`, `tap` and `column.N`.
     pub fn slot_name(&self, module: ModuleId, slot: u16) -> Option<String> {
         if module == PATCH {
             return match slot {
                 MORPH_SLOT => Some("morph".into()),
+                TAP_SLOT => Some("tap".into()),
                 s if usize::from(s) < SCENES => Some(format!("scene.{}", s + 1)),
+                s if (COLUMN_SLOT..PATCH_SLOTS).contains(&s) => Some(format!("column.{}", s - COLUMN_SLOT + 1)),
                 _ => None,
             };
         }
@@ -165,6 +210,11 @@ impl Patch {
     pub fn slot_index(&self, module: ModuleId, name: &str) -> Option<u16> {
         if module == PATCH {
             if name == "morph" { return Some(MORPH_SLOT); }
+            if name == "tap" { return Some(TAP_SLOT); }
+            if let Some(k) = name.strip_prefix("column.") {
+                let k: usize = k.parse().ok()?;
+                return (1..=COLUMNS).contains(&k).then(|| COLUMN_SLOT + (k - 1) as u16);
+            }
             let k: usize = name.strip_prefix("scene.")?.parse().ok()?;
             return (1..=SCENES).contains(&k).then(|| (k - 1) as u16);
         }
@@ -184,7 +234,7 @@ impl Patch {
 
     /// Whether MIDI or OSC can bind this target.
     fn bindable(&self, module: ModuleId, slot: u16) -> bool {
-        if module == PATCH { return slot <= MORPH_SLOT; }
+        if module == PATCH { return slot < PATCH_SLOTS; }
         self.module(module).is_some_and(|m| usize::from(slot) < m.def.midi_slot_count())
     }
 
@@ -297,6 +347,14 @@ impl Patch {
                 self.morph_seconds = if seconds.is_finite() { seconds.clamp(0.0, MAX_MORPH) } else { 0.0 };
                 Ok(Change::Meta)
             }
+            Edit::SetTempo(bpm) => {
+                self.bpm = if bpm.is_finite() { bpm.clamp(MIN_BPM, MAX_BPM) } else { DEFAULT_BPM };
+                Ok(Change::Tempo)
+            }
+            Edit::SetQuantize(quantize) => {
+                self.quantize = quantize;
+                Ok(Change::Meta)
+            }
             Edit::Swap { module, kind } => {
                 let index = self.modules.iter().position(|m| m.id == module).ok_or(UNKNOWN)?;
                 let m = &mut self.modules[index];
@@ -395,6 +453,8 @@ impl Patch {
                 values: scene.as_ref()?.values.iter().map(|(id, values)| (id.0.to_string(), values.clone())).collect(),
             })).collect(),
             morph_seconds: self.morph_seconds,
+            bpm: self.bpm,
+            quantize: if self.quantize == Quantize::Off { String::new() } else { self.quantize.id().to_owned() },
         };
         let mut text = serde_json::to_string_pretty(&wire).expect("patch serializes");
         text.push('\n');
@@ -454,6 +514,8 @@ impl Patch {
                 .collect() });
         }
         let _ = patch.apply(Edit::SetMorph(wire.morph_seconds));
+        let _ = patch.apply(Edit::SetTempo(wire.bpm));
+        patch.quantize = Quantize::parse(&wire.quantize).unwrap_or_default();
         patch.next_id = patch.modules.iter().map(|m| m.id.0).max().unwrap_or(0) + 1;
         Ok(patch)
     }
@@ -478,9 +540,15 @@ struct WirePatch {
     scenes: Vec<WireScene>,
     #[serde(default, skip_serializing_if = "is_zero")]
     morph_seconds: f32,
+    #[serde(default = "default_bpm", skip_serializing_if = "is_default_bpm")]
+    bpm: f32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    quantize: String,
 }
 
 fn is_zero(v: &f32) -> bool { *v == 0.0 }
+fn default_bpm() -> f32 { DEFAULT_BPM }
+fn is_default_bpm(v: &f32) -> bool { *v == DEFAULT_BPM }
 
 /// A stored scene: slot 1 to 8, values by module id and slot name.
 #[derive(Serialize, Deserialize)]
@@ -551,7 +619,7 @@ pub(crate) mod tests {
         Arc::new(ModuleDef { id: "lfo".into(), name: "LFO".into(), category: Category::Control, description: String::new(),
             inputs: Vec::new(), params: vec![rate], outputs: vec![PortDef { name: "out".into(), kind: PortKind::Control, default: 0.0 }],
             history: None, settings: Vec::new(), body: Body::Native(Native::Lfo), revision: 0, audio: false, geometry: None,
-            family: None })
+            family: None, fader: None })
     }
 
     fn add(patch: &mut Patch, def: &Arc<ModuleDef>) -> ModuleId {
@@ -735,7 +803,7 @@ pub(crate) mod tests {
         // The patch itself takes bindings: scene buttons and the morph time.
         patch.apply(Edit::Bind(MidiBinding { channel: 0, cc: 20, module: PATCH, slot: 2, relative: false })).unwrap();
         patch.apply(Edit::BindOsc(OscBinding { address: "/morph".into(), module: PATCH, slot: MORPH_SLOT })).unwrap();
-        assert!(patch.apply(Edit::BindOsc(OscBinding { address: "/x".into(), module: PATCH, slot: MORPH_SLOT + 1 })).is_err());
+        assert!(patch.apply(Edit::BindOsc(OscBinding { address: "/x".into(), module: PATCH, slot: PATCH_SLOTS })).is_err());
         let defs = [one.clone(), two.clone()];
         let text = patch.to_json();
         assert!(text.contains("\"scene.3\"") && text.contains("\"morph\""), "{text}");
@@ -746,5 +814,25 @@ pub(crate) mod tests {
         patch.apply(Edit::Swap { module: m, kind: two.clone() }).unwrap();
         assert!(patch.scene_targets(2).contains(&(m, two.slot_index("a").unwrap() as u16, 0.9)));
         assert!(patch.scene_targets(0).is_empty());
+    }
+
+    #[test]
+    fn tempo_and_quantize_round_trip_and_patch_slots_name_tap_and_columns() {
+        let mut patch = Patch::default();
+        let text = patch.to_json();
+        assert!(!text.contains("bpm") && !text.contains("quantize"), "{text}");
+        patch.apply(Edit::SetTempo(128.0)).unwrap();
+        patch.apply(Edit::SetQuantize(Quantize::Bar)).unwrap();
+        assert_eq!(patch.apply(Edit::SetTempo(1000.0)), Ok(Change::Tempo));
+        assert_eq!(patch.bpm, MAX_BPM);
+        patch.apply(Edit::SetTempo(128.0)).unwrap();
+        let reloaded = Patch::from_json(&patch.to_json(), |_| None).unwrap();
+        assert_eq!((reloaded.bpm, reloaded.quantize), (128.0, Quantize::Bar));
+        assert_eq!(patch.slot_name(PATCH, TAP_SLOT).as_deref(), Some("tap"));
+        assert_eq!(patch.slot_index(PATCH, "column.3"), Some(COLUMN_SLOT + 2));
+        assert_eq!(patch.slot_name(PATCH, COLUMN_SLOT + 7).as_deref(), Some("column.8"));
+        assert_eq!(patch.slot_index(PATCH, "column.9"), None);
+        assert!(patch.apply(Edit::BindOsc(OscBinding { address: "/tap".into(), module: PATCH, slot: TAP_SLOT })).is_ok());
+        assert!(patch.apply(Edit::BindOsc(OscBinding { address: "/x".into(), module: PATCH, slot: PATCH_SLOTS })).is_err());
     }
 }

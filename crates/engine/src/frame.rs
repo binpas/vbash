@@ -10,9 +10,10 @@ use std::{
 };
 
 use vbash_core::{
-    def::{Family, HistorySource, ModuleDef, Native, PortKind, MAX_VERTICES},
+    def::{clip_key, Family, HistorySource, ModuleDef, Native, PortKind, CLIPS, MAX_VERTICES},
     graph,
-    patch::{ModuleId, Patch, PATCH},
+    patch::{ModuleId, Patch, DEFAULT_BPM, PATCH},
+    warp::{self, WARP_KEY},
 };
 
 use crate::{
@@ -26,10 +27,10 @@ use crate::{
     },
     readback::{tile_rect, Images, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
     record::Recorder,
-    shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, TRIGGER_SLOT, UNIFORM_SLOTS},
+    shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, TEMPO_SLOT, TRIGGER_SLOT, UNIFORM_SLOTS},
     model::{ModelInst, ModelParams},
     text::{Fonts, TextInst, TextParams},
-    EngineEvent, EngineMsg, Format, FrameBundle, PortKey, Stats,
+    EngineEvent, EngineMsg, Format, FrameBundle, PortKey, Stats, Tempo,
 };
 
 const MAIN: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -185,8 +186,8 @@ enum Instance {
     Blur { out: OutputTex, scratch: BlurTextures },
     Text(TextInst),
     Model(ModelInst),
-    /// `recording` is the rec output: 1 while recording.
-    Output { recording: f32 },
+    /// `recording` is the rec output: 1 while recording. `warp` maps window UV to image UV for its window, if warped.
+    Output { recording: f32, warp: Option<[[f32; 3]; 3]> },
     AudioMixer,
 }
 
@@ -213,7 +214,7 @@ impl Slot {
     fn control(&self, output: u8) -> Option<f32> {
         match &self.instance {
             Instance::Control { outputs, .. } | Instance::Source { controls: outputs, .. } => outputs.get(usize::from(output)).copied(),
-            Instance::Output { recording } if output == 0 => Some(*recording),
+            Instance::Output { recording, .. } if output == 0 => Some(*recording),
             _ => None,
         }
     }
@@ -318,6 +319,8 @@ pub struct Renderer {
     main: OutputTex,
     /// The other Output modules' images.
     outputs: Vec<(ModuleId, OutputTex)>,
+    /// Window images of the warped Output modules, drawn from their unwarped images.
+    warped: HashMap<ModuleId, OutputTex>,
     atlas: Option<OutputTex>,
     main_preview: Option<OutputTex>,
     module_previews: bool,
@@ -343,6 +346,15 @@ pub struct Renderer {
     frame_ms: f32,
     /// The system fonts, loaded when the first Text module arrives.
     fonts: Option<Fonts>,
+    /// The tempo clock, as the app last sent it.
+    tempo: Tempo,
+    /// This frame's beats on the tempo clock.
+    beats: f64,
+}
+
+/// What an Output's window shows: its warped image if it has one, else `tex`.
+fn window_texture<'a>(warped: &'a HashMap<ModuleId, OutputTex>, id: ModuleId, tex: &'a OutputTex) -> &'a wgpu::Texture {
+    warped.get(&id).map_or(&tex.texture, |w| &w.texture)
 }
 
 fn main_texture(device: &wgpu::Device, size: [u32; 2]) -> OutputTex {
@@ -358,13 +370,13 @@ impl Renderer {
         let now = Instant::now();
         Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, output_sound: OutputSound::default(), speaker: None,
-            sounds: HashMap::new(), sound_clock: 0.0, out_sound: Vec::new(), main, outputs: Vec::new(),
+            sounds: HashMap::new(), sound_clock: 0.0, out_sound: Vec::new(), main, outputs: Vec::new(), warped: HashMap::new(),
             atlas: None, main_preview: None, module_previews: false, show_main_preview: true, readback,
             full_readback: false, recorder: None, pending_recording: None, record_from: 0, recorded_sound: Vec::new(), midi: Vec::new(),
             osc: Vec::new(),
             events: Arc::default(), frame: 0, start: now,
             audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, input_level: None, feed: AudioFeed::default(),
-            last: now, frame_times: Vec::new(), frame_ms: 0.0, fonts: None }
+            last: now, frame_times: Vec::new(), frame_ms: 0.0, fonts: None, tempo: Tempo::new(DEFAULT_BPM, now), beats: 0.0 }
     }
 
     fn size(&self) -> [u32; 2] { [self.format.width, self.format.height] }
@@ -443,6 +455,7 @@ impl Renderer {
             }
             EngineMsg::Midi(event) => self.midi.push(event),
             EngineMsg::Osc(message) => self.osc.push(message),
+            EngineMsg::SetTempo(tempo) => self.tempo = tempo,
             EngineMsg::Shutdown => (),
         }
     }
@@ -498,6 +511,7 @@ impl Renderer {
             }
             self.main = main_texture(&self.gpu.device, size);
             self.outputs.clear();
+            self.warped.clear();
             self.gpu.queue.submit([encoder.finish()]);
         }
         if let Some(recorder) = self.recorder.take() {
@@ -526,18 +540,31 @@ impl Renderer {
                     slot.settings.clone_from(&m.settings);
                     continue;
                 }
+                // A pad's new file reopens only that clip; the other seven keep playing or waiting.
+                if m.def.native() == Some(Native::ClipBank) && let Instance::Source { module, .. } = &mut slot.instance {
+                    for k in 0..CLIPS {
+                        let key = clip_key(k);
+                        if slot.settings.get(&key) != m.settings.get(&key) { module.set_clip(k, m.setting(&key)); }
+                    }
+                    slot.settings.clone_from(&m.settings);
+                    continue;
+                }
             }
             let (instance, result) = match m.def.native() {
                 None => {
                     let (inst, result) = ShaderInst::new(&self.gpu, &m.def, size, &mut encoder);
                     (Instance::Shader(inst), result)
                 }
-                Some(Native::Output) => (Instance::Output { recording: 0.0 }, Ok(())),
-                Some(native @ (Native::Lfo | Native::Audio | Native::Spectrum | Native::Midi | Native::Osc | Native::OscOut)) => {
+                Some(Native::Output) => {
+                    let warp = warp::parse(m.setting(WARP_KEY)).filter(|c| *c != warp::IDENTITY).and_then(|c| warp::quad_to_square(&c));
+                    (Instance::Output { recording: 0.0, warp }, Ok(()))
+                }
+                Some(native @ (Native::Lfo | Native::Clock | Native::Audio | Native::Spectrum | Native::Midi | Native::Osc
+                    | Native::OscOut)) => {
                     let (module, result) = natives::control(native, &m.settings_with_defaults()).expect("a control native");
                     (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, result)
                 }
-                Some(native @ (Native::Camera | Native::Media)) => {
+                Some(native @ (Native::Camera | Native::Media | Native::ClipBank)) => {
                     let module = natives::source(native, &m.settings_with_defaults()).expect("a source native");
                     let out = OutputTex::field(&self.gpu.device, size);
                     clear(&mut encoder, &out.view, 0.0);
@@ -728,12 +755,14 @@ impl Renderer {
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
         let time = now.duration_since(self.start).as_secs_f64();
+        self.beats = self.tempo.beats(now);
         // This frame's sound: as many samples as the frame took, carrying the fraction over.
         self.sound_clock += f64::from(dt) * f64::from(RATE);
         let block = self.sound_clock as usize;
         self.sound_clock -= block as f64;
         let size = self.size();
         self.gpu.blitter.begin_frame();
+        self.gpu.warper.begin_frame();
         self.gpu.blur.begin_frame();
         self.gpu.text.begin_frame();
         self.gpu.model.begin_frame();
@@ -750,10 +779,11 @@ impl Renderer {
             recorder.push_audio(rate.map(|rate| (self.recorded_sound.as_slice(), rate)), now);
         }
         let audio_error = self.audio.as_ref().and_then(AudioSource::error).map(str::to_owned);
-        let frame_time = FrameTime { dt, time, audio, midi: std::mem::take(&mut self.midi), osc: std::mem::take(&mut self.osc) };
+        let frame_time = FrameTime { dt, time, audio, midi: std::mem::take(&mut self.midi), osc: std::mem::take(&mut self.osc),
+            beats: self.beats, bpm: self.tempo.bpm };
         let recording = if self.recorder.is_some() { 1.0 } else { 0.0 };
         for slot in self.slots.values_mut() {
-            if let Instance::Output { recording: rec } = &mut slot.instance { *rec = recording; }
+            if let Instance::Output { recording: rec, .. } = &mut slot.instance { *rec = recording; }
         }
         for k in 0..self.order.len() {
             let id = self.order[k];
@@ -836,15 +866,20 @@ impl Renderer {
                 self.gpu.blitter.blit(&mut encoder, &self.main.view, self.main.size, preview.target(), None, Fit::Contain);
                 Some(&preview.texture)
             } else { None };
-            // The main output goes first; recording reads only it back.
-            let main = (self.full_readback || recording).then(|| (self.patch.outputs().first().copied().unwrap_or(PATCH), &self.main.texture, size));
-            let others = self.outputs.iter().filter(|_| self.full_readback).map(|(id, tex)| (*id, &tex.texture, size));
+            // The main output goes first; recording reads only it back. The windows show warped images; recordings never do.
+            let main_id = self.patch.outputs().first().copied().unwrap_or(PATCH);
+            let main = if self.full_readback { Some((main_id, window_texture(&self.warped, main_id, &self.main), size)) }
+                else if recording { Some((main_id, &self.main.texture, size)) }
+                else { None };
+            let others = self.outputs.iter().filter(|_| self.full_readback)
+                .map(|(id, tex)| (*id, window_texture(&self.warped, *id, tex), size));
             let request = Request {
                 frame: self.frame,
                 rendered: now,
                 atlas,
                 preview,
                 outputs: main.into_iter().chain(others).collect(),
+                recorded: (recording && self.full_readback && self.warped.contains_key(&main_id)).then_some((&self.main.texture, size)),
             };
             self.readback[set].copy(&self.gpu.device, &mut encoder, request)
         } else { false };
@@ -862,6 +897,8 @@ impl Renderer {
         let mut u = [[0.0f32; 4]; UNIFORM_SLOTS];
         let (w, h) = (size[0] as f32, size[1] as f32);
         u[0] = [w, h, (time % 3600.0) as f32, w / h];
+        // 4096 beats is a whole number of bars and 16-beat phrases, so the wrap keeps them aligned.
+        u[TEMPO_SLOT] = [(self.beats % 4096.0) as f32, self.tempo.bpm, 0.0, 0.0];
         let mut views = Vec::new();
         let mut trigger = 0.0;
         for j in 0..def.input_jack_count() {
@@ -981,6 +1018,19 @@ impl Renderer {
                 _ => clear(encoder, &target.view, if mode == 2.0 { constant * grade[0] } else { 0.0 }),
             }
         }
+        let warps: Vec<(ModuleId, [[f32; 3]; 3])> = ids.iter().filter_map(|id| match self.slots.get(id)?.instance {
+            Instance::Output { warp: Some(m), .. } => Some((*id, m)),
+            _ => None,
+        }).collect();
+        self.warped.retain(|id, _| warps.iter().any(|(w, _)| w == id));
+        for (id, m) in warps {
+            let source = if ids.first() == Some(&id) { &self.main } else {
+                let Some((_, tex)) = self.outputs.iter().find(|(o, _)| *o == id) else { continue };
+                tex
+            };
+            let warped = self.warped.entry(id).or_insert_with(|| main_texture(&self.gpu.device, size));
+            self.gpu.warper.draw(encoder, &source.view, warped.target(), m);
+        }
     }
 
     /// Draws every module output into the atlas, in plan order.
@@ -1017,8 +1067,9 @@ impl Renderer {
         order.sort_by_key(|&s| self.readback[s].copied_frame().unwrap_or(u64::MAX));
         for set in order {
             let Some(images) = self.readback[set].collect(self.module_previews, self.show_main_preview) else { continue };
-            // The main output comes first; it is the one recorded.
-            if let (Some(recorder), Some((_, main)), true) = (&mut self.recorder, images.outputs.first(), images.frame >= self.record_from) {
+            // The main output comes first; it is the one recorded, unwarped.
+            let recorded = images.recorded.as_ref().or(images.outputs.first().map(|(_, image)| image));
+            if let (Some(recorder), Some(main), true) = (&mut self.recorder, recorded, images.frame >= self.record_from) {
                 if [main.width(), main.height()] == [recorder.format.width, recorder.format.height] {
                     recorder.push_video(main.as_raw(), images.rendered);
                 }
@@ -1033,7 +1084,7 @@ impl Renderer {
         // With no copies to wait for, keep the UI's usual every-other-frame cadence.
         if idle && self.frame % 2 == 0 {
             self.send_bundle(frames, Images {
-                frame: self.frame, rendered: now, outputs: Vec::new(), main_preview: None, previews: Vec::new(),
+                frame: self.frame, rendered: now, outputs: Vec::new(), main_preview: None, previews: Vec::new(), recorded: None,
             });
         }
     }

@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 use vbash_core::def::{Body, Family, HistorySource, ModuleDef, PortKind, Primitive};
 
-/// Uniform slots: 0 frame, 1 history, 2.. jacks, 16.. params, 48..50 audio, 50..53 triggers.
+/// Uniform slots: 0 frame, 1 history, 2.. jacks, 16.. params, 48..50 audio, 50..53 triggers, 53 tempo (beats, bpm).
 pub const UNIFORM_SLOTS: usize = 64;
 pub const JACK_SLOT: usize = 2;
 pub const PARAM_SLOT: usize = 16;
@@ -19,6 +19,8 @@ pub const PARAM_SLOT: usize = 16;
 pub const AUDIO_SLOT: usize = 48;
 /// `(trigger count, 0, 0, 0)`, then the ages of the last eight triggers, newest first.
 pub const TRIGGER_SLOT: usize = 50;
+/// `(beats, bpm, 0, 0)`: beats since beat 1 of bar 1, wrapped every 4096 beats.
+pub const TEMPO_SLOT: usize = 53;
 /// The texture binding of the history ring in group 1.
 pub const HISTORY_BINDING: u32 = 15;
 /// The audio texture in group 0: row 0 the waveform (r left, g right), row 1 the log spectrum.
@@ -72,6 +74,7 @@ fn trigger_seed(k: u32) -> f32 {{ return fract(sin(f32(k) * 78.233 + 1.7) * 4375
         "fn vb_frame() -> u32 { return u32(vb_u[1].x); }\n",
         "fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }\n",
     ));
+    let _ = writeln!(s, "fn vb_beats() -> f32 {{ return vb_u[{TEMPO_SLOT}].x; }}\nfn vb_bpm() -> f32 {{ return vb_u[{TEMPO_SLOT}].y; }}");
     for j in 0..jacks.len() {
         let slot = JACK_SLOT + j;
         let _ = writeln!(s, "fn vb_jack_{j}(uv: vec2f) -> vec3f {{\n    let j = vb_u[{slot}];\n    \

@@ -99,12 +99,9 @@ impl Fit {
     }
 }
 
-const BLIT_WGSL: &str = r#"
-// grade: brightness, hue turn, saturation, and 1 to apply them.
-struct Fit { scale: vec2f, offset: vec2f, grade: vec4f }
-@group(0) @binding(0) var<uniform> fit: Fit;
-@group(0) @binding(1) var src: texture_2d<f32>;
-@group(0) @binding(2) var samp: sampler;
+/// The fullscreen-triangle vertex stage `vs`, with `uv` 0..1 and y down.
+macro_rules! fullscreen_vs {
+    () => { r#"
 struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
     let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
@@ -113,6 +110,16 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
     v.uv = p;
     return v;
 }
+"# };
+}
+pub(crate) use fullscreen_vs;
+
+const BLIT_WGSL: &str = concat!(fullscreen_vs!(), r#"
+// grade: brightness, hue turn, saturation, and 1 to apply them.
+struct Fit { scale: vec2f, offset: vec2f, grade: vec4f }
+@group(0) @binding(0) var<uniform> fit: Fit;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
 @fragment fn fs(v: V) -> @location(0) vec4f {
     let uv = v.uv * fit.scale + fit.offset;
     if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return vec4f(0.0, 0.0, 0.0, 1.0); }
@@ -128,7 +135,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
     }
     return vec4f(c, 1.0);
 }
-"#;
+"#);
 
 /// Uniform slots per frame; each blit takes one.
 const BLIT_SLOTS: u64 = 1024;
@@ -303,6 +310,8 @@ pub struct Gpu {
     /// Linear, clamp to edge.
     pub sampler: wgpu::Sampler,
     pub blitter: Blitter,
+    /// Draws the Output windows through their projection warps.
+    pub warper: crate::warp::Warper,
     pub blur: crate::blur::Kawase,
     pub text: crate::text::TextPass,
     pub model: crate::model::ModelPass,
@@ -331,6 +340,7 @@ impl Gpu {
             dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default()
         });
         let blitter = Blitter::new(&device, &queue, &sampler);
+        let warper = crate::warp::Warper::new(&device, &queue, &sampler);
         let blur = crate::blur::Kawase::new(&device, &queue, &sampler);
         let text = crate::text::TextPass::new(&device, &queue, &sampler);
         let model = crate::model::ModelPass::new(&device, &queue, &sampler);
@@ -339,6 +349,6 @@ impl Gpu {
         clear(&mut encoder, &dummy.view, 0.0);
         clear(&mut encoder, &audio.view, 0.0);
         queue.submit([encoder.finish()]);
-        Self { device, queue, dummy, dummy_array, sampler, blitter, blur, text, model, audio }
+        Self { device, queue, dummy, dummy_array, sampler, blitter, warper, blur, text, model, audio }
     }
 }

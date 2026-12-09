@@ -12,10 +12,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use vbash_core::{
-    def::{Family, Native, PortKind, SettingKind},
-    patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch, MAX_MORPH, MORPH_SLOT, PATCH, SCENES, UNKNOWN},
+    def::{clip_key, Family, Native, PortKind, SettingKind, CLIPS},
+    patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch, COLUMN_SLOT, MAX_MORPH, MORPH_SLOT, PATCH, PATCH_SLOTS, SCENES,
+        TAP_SLOT, UNKNOWN},
+    warp::WARP_KEY,
 };
-use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MediaAction, MidiEvent, OscMessage};
+use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MediaAction, MidiEvent, OscMessage, Tempo};
 
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -30,6 +32,16 @@ pub enum Command {
     /// The audio input every audio-reactive module hears.
     SetAudioDevice(String),
     ToggleOutput,
+    /// Turns warp editing of an Output's window on or off; on opens the output windows.
+    EditWarp(ModuleId),
+    /// A tap of the tempo: two or more steady taps set the tempo, and each tap puts a beat on it.
+    Tap,
+    /// Starts bar 1 now.
+    TempoSync,
+    /// Launches clip 1 to 8 of a Clip Bank, restarting it if it plays already; 0 stops the bank.
+    LaunchClip { module: ModuleId, clip: usize },
+    /// Launches clip `k + 1` in every Clip Bank that has one.
+    LaunchColumn(usize),
     /// Starts recording, optionally rewinding every Media module to its loop-in point first, or stops recording.
     ToggleRecording { from_start: bool },
     LearnMode(bool),
@@ -157,6 +169,14 @@ pub struct Session {
     /// The next scene button stores the current values.
     pub scene_store: bool,
     morph: Option<Morph>,
+    /// The tempo clock the engine and the beat lamps follow.
+    pub clock: Tempo,
+    /// The recent tempo taps, oldest first.
+    taps: Vec<Instant>,
+    /// A quantized scene recall waiting for its beat or bar: the scene and when it lands.
+    pub pending_scene: Option<(usize, Instant)>,
+    /// The Output whose window shows the warp handles.
+    pub warp_edit: Option<ModuleId>,
     /// Where the Open and Save As dialogs start: the last patch's folder.
     pub patch_dir: Option<PathBuf>,
     /// Where module file dialogs start: the last picked file's folder.
@@ -203,13 +223,15 @@ enum Gesture {
     Knob(ModuleId, u16),
     /// One panel drop, which pins every panel's position.
     Move,
+    /// A drag of one Output's warp corners.
+    Warp(ModuleId),
 }
 
 impl Gesture {
     /// How soon the next edit must follow to join the step.
     fn window(self) -> Duration {
         match self {
-            Gesture::Knob(..) => Duration::from_secs(1),
+            Gesture::Knob(..) | Gesture::Warp(_) => Duration::from_secs(1),
             Gesture::Move => Duration::from_millis(100),
         }
     }
@@ -223,10 +245,30 @@ struct History {
     gesture: Option<(Gesture, Instant)>,
 }
 
+/// What a clip launch does.
+enum Launch {
+    /// The bank switches clip: an undo step.
+    Set(Edit),
+    /// The clip plays already and starts over.
+    Restart,
+    /// The pad has no file; the message says so.
+    Empty(String),
+}
+
+/// The clip a Clip Bank action launches: actions 0 to 7 are clips 1 to 8, the last stops.
+fn launched_clip(action: usize) -> usize { if action < CLIPS { action + 1 } else { 0 } }
+
+/// Taps further apart than this start a new count.
+const TAP_RESET: Duration = Duration::from_secs(2);
+/// The taps the tempo averages over.
+const MAX_TAPS: usize = 5;
+/// How late after a beat, in beats, a quantized recall still lands at once.
+const QUANTIZE_SLACK: f64 = 0.0625;
+
 /// Whether two patches are the same; module definitions compare by identity.
 fn same(a: &Patch, b: &Patch) -> bool {
-    let Patch { next_id, morph_seconds, cables, midi, osc, scenes, modules } = a;
-    *next_id == b.next_id && *morph_seconds == b.morph_seconds && *cables == b.cables
+    let Patch { next_id, morph_seconds, bpm, quantize, cables, midi, osc, scenes, modules } = a;
+    *next_id == b.next_id && *morph_seconds == b.morph_seconds && *bpm == b.bpm && *quantize == b.quantize && *cables == b.cables
         && *midi == b.midi && *osc == b.osc && *scenes == b.scenes && modules.len() == b.modules.len()
         && modules.iter().zip(&b.modules).all(|(m, n)| {
             let vbash_core::patch::Module { id, kind, def, values, settings, position, collapsed } = m;
@@ -249,6 +291,9 @@ fn gesture(edit: &Edit) -> Option<Gesture> {
     match *edit {
         Edit::SetParam { module, slot, .. } => Some(Gesture::Knob(module, slot)),
         Edit::SetMorph(_) => Some(Gesture::Knob(PATCH, MORPH_SLOT)),
+        // Wheel spins and taps of the tempo join one step.
+        Edit::SetTempo(_) => Some(Gesture::Knob(PATCH, TAP_SLOT)),
+        Edit::SetSetting { module, ref key, .. } if key == WARP_KEY => Some(Gesture::Warp(module)),
         Edit::Arrange(..) => Some(Gesture::Move),
         _ => None,
     }
@@ -274,6 +319,8 @@ impl Session {
             recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path,
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
             cc_learn: None, scene: None, scene_store: false, morph: None, patch_dir, file_dir: settings.file_dir,
+            clock: Tempo::new(vbash_core::patch::DEFAULT_BPM, Instant::now()), taps: Vec::new(), pending_scene: None,
+            warp_edit: None,
             examples_dir: find_examples(), example: None,
             recent: settings.recent.into_iter().filter(|p| p.exists()).take(MAX_RECENT).collect(),
             check_updates: settings.check_updates.unwrap_or(true), update_checked: settings.update_checked.unwrap_or(0),
@@ -284,6 +331,8 @@ impl Session {
             if let Err(error) = session.open(&path) { session.status = error; }
         }
         session.load();
+        session.clock = Tempo::new(session.patch.bpm, Instant::now());
+        session.send(EngineMsg::SetTempo(session.clock));
         session
     }
 
@@ -333,14 +382,19 @@ impl Session {
                 self.learn = None;
                 self.scene = None;
                 self.morph = None;
+                self.taps.clear();
+                self.pending_scene = None;
+                self.warp_edit = None;
                 self.history = History::default();
                 self.load();
+                self.retempo();
             }
             Command::Open(path) => {
                 self.open(&path)?;
                 self.history = History::default();
                 if self.example.is_none() { self.remember(path); }
                 self.load();
+                self.retempo();
                 self.save_settings();
             }
             Command::Save => {
@@ -373,6 +427,41 @@ impl Session {
             Command::ToggleOutput => {
                 self.output_open = !self.output_open;
                 self.send(EngineMsg::FullReadback(self.output_open));
+                if !self.output_open { self.warp_edit = None; }
+            }
+            Command::EditWarp(module) => {
+                self.warp_edit = if self.warp_edit == Some(module) { None } else { Some(module) };
+                if self.warp_edit.is_some() && !self.output_open { self.apply_at(Command::ToggleOutput, now)?; }
+            }
+            Command::Tap => self.tap(now)?,
+            Command::TempoSync => {
+                self.clock = Tempo::new(self.patch.bpm, now);
+                self.send(EngineMsg::SetTempo(self.clock));
+            }
+            Command::LaunchClip { module, clip } => match self.launch(module, clip).ok_or(UNKNOWN)? {
+                Launch::Empty(message) => self.status = message,
+                Launch::Restart => self.send(EngineMsg::Media { module, action: MediaAction::Restart }),
+                Launch::Set(edit) => {
+                    let label = if clip == 0 { "Stop clips".to_owned() } else { format!("Launch clip {clip}") };
+                    self.record(label, None, now, |s| s.edit(edit))?;
+                }
+            },
+            Command::LaunchColumn(k) => {
+                let banks: Vec<ModuleId> = self.patch.modules.iter().filter(|m| m.def.native() == Some(Native::ClipBank))
+                    .map(|m| m.id).collect();
+                let (mut edits, mut restarts) = (Vec::new(), Vec::new());
+                // Banks without a clip in the column keep playing.
+                for module in banks {
+                    match self.launch(module, k + 1) {
+                        Some(Launch::Set(edit)) => edits.push(edit),
+                        Some(Launch::Restart) => restarts.push(module),
+                        Some(Launch::Empty(_)) | None => (),
+                    }
+                }
+                if !edits.is_empty() {
+                    self.record(format!("Launch column {}", k + 1), None, now, |s| edits.into_iter().try_for_each(|e| s.edit(e)))?;
+                }
+                for module in restarts { self.send(EngineMsg::Media { module, action: MediaAction::Restart }); }
             }
             Command::ToggleRecording { from_start } => {
                 if self.engine.is_none() { return Err(NO_GPU.into()); }
@@ -456,7 +545,7 @@ impl Session {
                 self.scene = Some(k);
                 self.status = format!("Stored scene {}", k + 1);
             }
-            Command::Scene(k) => self.recall_scene(k, now)?,
+            Command::Scene(k) => self.request_scene(k, now)?,
             Command::ToggleSceneStore => self.scene_store = !self.scene_store,
             Command::Undo => {
                 if let Some(step) = self.history.undo.pop_back() {
@@ -511,6 +600,7 @@ impl Session {
                 self.save_settings();
             }
         }
+        if self.warp_edit.is_some_and(|m| self.patch.module(m).is_none()) { self.warp_edit = None; }
         Ok(())
     }
 
@@ -553,8 +643,10 @@ impl Session {
     fn restored(&mut self) {
         self.history.gesture = None;
         self.morph = None;
+        self.pending_scene = None;
         self.modified = true;
         self.load();
+        self.retempo();
     }
 
     /// What an edit does, for its undo step.
@@ -586,6 +678,8 @@ impl Session {
             Edit::Swap { .. } => "Change program".into(),
             Edit::StoreScene(k) => format!("Store scene {}", k + 1),
             Edit::SetMorph(_) => "Change morph time".into(),
+            Edit::SetTempo(_) => "Change tempo".into(),
+            Edit::SetQuantize(_) => "Change scene quantize".into(),
         }
     }
 
@@ -602,6 +696,7 @@ impl Session {
             Change::Structure => self.load(),
             Change::Param { module, slot, value } => self.send(EngineMsg::SetParam { module, slot, value }),
             Change::Meta => (),
+            Change::Tempo => self.retempo(),
         }
         self.modified = true;
         if let Some((module, slot)) = gentle { self.edit(Edit::SetParam { module, slot, value: CONTROL_AMOUNT })?; }
@@ -662,8 +757,60 @@ impl Session {
         Ok(())
     }
 
-    /// Moves a running morph to `now`; the frame loop calls it.
+    /// Keeps the beat where it is and counts on at the patch's tempo; the engine follows.
+    fn retempo(&mut self) {
+        self.clock = self.clock.with_bpm(self.patch.bpm, Instant::now());
+        self.send(EngineMsg::SetTempo(self.clock));
+    }
+
+    /// A tempo tap at `now`: steady taps set the tempo from their average spacing, and every tap moves the
+    /// nearest beat onto itself.
+    fn tap(&mut self, now: Instant) -> Result<(), String> {
+        if self.taps.last().is_some_and(|&last| now.saturating_duration_since(last) > TAP_RESET) { self.taps.clear(); }
+        self.taps.push(now);
+        if self.taps.len() > MAX_TAPS { self.taps.remove(0); }
+        let snapped = self.clock.beats(now).round();
+        if let [first, .., last] = self.taps[..] {
+            let beat = last.saturating_duration_since(first).as_secs_f64() / (self.taps.len() - 1) as f64;
+            let bpm = (60.0 / beat) as f32;
+            self.record("Change tempo".into(), Some(Gesture::Knob(PATCH, TAP_SLOT)), now, |s| s.edit(Edit::SetTempo(bpm)))?;
+        }
+        self.clock = Tempo { bpm: self.patch.bpm, anchor: now, beats_at_anchor: snapped };
+        self.send(EngineMsg::SetTempo(self.clock));
+        Ok(())
+    }
+
+    /// A scene button: recalls scene `k` at once, or on the next beat or bar while the patch quantizes recalls.
+    pub fn request_scene(&mut self, k: usize, now: Instant) -> Result<(), String> {
+        if self.patch.scenes.get(k).is_none_or(Option::is_none) { return Err(format!("Scene {} is empty", k + 1)); }
+        self.pending_scene = None;
+        let Some(unit) = self.patch.quantize.beats() else { return self.recall_scene(k, now) };
+        let beats = self.clock.beats(now);
+        // A press just after the beat counts as on it.
+        if (beats / unit).fract() * unit < QUANTIZE_SLACK { return self.recall_scene(k, now); }
+        self.pending_scene = Some((k, self.clock.instant_of(((beats / unit).floor() + 1.0) * unit)));
+        self.status = format!("Scene {} on the next {}", k + 1, self.patch.quantize.id());
+        Ok(())
+    }
+
+    /// What launching `clip` (0 stops) does to a Clip Bank; `None` for anything else.
+    fn launch(&self, module: ModuleId, clip: usize) -> Option<Launch> {
+        let m = self.patch.module(module).filter(|m| m.def.native() == Some(Native::ClipBank))?;
+        let slot = m.def.slot_index("clip")?;
+        if clip > 0 && m.setting(&clip_key(clip - 1)).is_empty() {
+            return Some(Launch::Empty(format!("Clip {clip} of {} is empty", m.def.name)));
+        }
+        if clip > 0 && m.values[slot] == clip as f32 { return Some(Launch::Restart); }
+        Some(Launch::Set(Edit::SetParam { module, slot: slot as u16, value: clip as f32 }))
+    }
+
+    /// Lands a due quantized recall and moves a running morph to `now`; the frame loop calls it.
     pub fn tick(&mut self, now: Instant) {
+        if let Some((k, at)) = self.pending_scene && now >= at {
+            self.pending_scene = None;
+            // The morph starts on the beat, not on the late frame.
+            let _ = self.recall_scene(k, at);
+        }
         let Some(morph) = &self.morph else { return };
         let t = if morph.seconds <= 0.0 { 1.0 } else { (now.saturating_duration_since(morph.started).as_secs_f32() / morph.seconds).min(1.0) };
         let values: Vec<_> = morph.targets.iter().filter_map(|&(module, slot, from, to)| {
@@ -684,7 +831,14 @@ impl Session {
             return self.edit(Edit::SetMorph(seconds));
         }
         let pressed = match steps { Some(steps) => steps != 0, None => value >= 0.5 };
-        if pressed && usize::from(slot) < SCENES { self.recall_scene(usize::from(slot), Instant::now())?; }
+        if !pressed { return Ok(()); }
+        let now = Instant::now();
+        match slot {
+            s if usize::from(s) < SCENES => self.request_scene(usize::from(s), now)?,
+            TAP_SLOT => self.tap(now)?,
+            s if (COLUMN_SLOT..PATCH_SLOTS).contains(&s) => self.apply_at(Command::LaunchColumn(usize::from(s - COLUMN_SLOT)), now)?,
+            _ => (),
+        }
         Ok(())
     }
 
@@ -703,8 +857,9 @@ impl Session {
             .map(|b| (b.module, b.slot)).collect();
         for (module, slot) in targets {
             let Some(def) = self.patch.module(module).map(|m| m.def.clone()) else { continue };
-            match def.program_action(usize::from(slot)) {
-                Some(action) => if value >= 0.5 { self.program(module, action)? },
+            match def.action(usize::from(slot)) {
+                Some(action) if def.family.is_some() => if value >= 0.5 { self.program(module, action)? },
+                Some(action) => if value >= 0.5 { self.apply(Command::LaunchClip { module, clip: launched_clip(action) })? },
                 None => self.edit(Edit::SetParam { module, slot, value: def.slot_spec(usize::from(slot)).from_unit(value) })?,
             }
         }
@@ -725,15 +880,19 @@ impl Session {
         for (slot, relative) in actions {
             self.patch_action(slot, f32::from(value) / 127.0, relative.then(|| relative_steps(value)))?;
         }
-        let mut actions = Vec::new();
+        let (mut actions, mut launches) = (Vec::new(), Vec::new());
         let targets: Vec<(ModuleId, u16, f32, Option<f32>)> = self.patch.midi.iter().filter(|b| (b.channel, b.cc) == (channel, cc))
             .filter_map(|b| {
                 let module = self.patch.module(b.module)?;
                 let slot = usize::from(b.slot);
-                if let Some(action) = module.def.program_action(slot) {
+                if let Some(action) = module.def.action(slot) {
                     // Buttons act on press; encoders turned down run next and previous the other way.
                     let steps = if b.relative { relative_steps(value) } else { i32::from(value > 0) };
-                    if steps != 0 { actions.push((b.module, if steps < 0 && action < 2 { 1 - action } else { action })); }
+                    if steps != 0 && module.def.family.is_some() {
+                        actions.push((b.module, if steps < 0 && action < 2 { 1 - action } else { action }));
+                    } else if steps != 0 {
+                        launches.push((b.module, launched_clip(action)));
+                    }
                     return None;
                 }
                 let spec = module.def.slot_spec(slot);
@@ -750,6 +909,7 @@ impl Session {
             self.edit(Edit::SetParam { module, slot, value })?;
         }
         for (module, action) in actions { self.program(module, action)?; }
+        for (module, clip) in launches { self.apply(Command::LaunchClip { module, clip })?; }
         Ok(())
     }
 
@@ -1260,5 +1420,98 @@ mod tests {
         let last = Session::new(Some(settings), modules, None);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(next.recent.is_empty() && last.recent.is_empty());
+    }
+
+    #[test]
+    fn taps_set_tempo_and_snap_the_beat() {
+        let mut s = session_with("ramps");
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        for k in 0..5u64 { s.apply_at(Command::Tap, at(k * 400)).unwrap(); }
+        assert!((s.patch.bpm - 150.0).abs() < 0.01, "{}", s.patch.bpm);
+        assert_eq!((s.clock.anchor, s.clock.beats_at_anchor.fract()), (at(1600), 0.0));
+        assert_eq!(s.undo_label().as_deref(), Some("Change tempo"));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.patch.bpm, 120.0);
+        // Half and double keep the beat where it is.
+        for bpm in [60.0, 120.0] {
+            let before = s.clock;
+            s.apply(Command::Edit(Edit::SetTempo(bpm))).unwrap();
+            assert_eq!(s.clock.bpm, bpm);
+            assert!((s.clock.beats_at_anchor - before.beats(s.clock.anchor)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn quantized_recall_waits_for_the_next_bar() {
+        let mut s = session_with("ramps");
+        s.apply(Command::Edit(Edit::SetQuantize(vbash_core::patch::Quantize::Bar))).unwrap();
+        s.apply(Command::ToggleSceneStore).unwrap();
+        s.apply(Command::Scene(0)).unwrap();
+        s.apply(set(1, 0, 0.3)).unwrap();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        s.clock = Tempo::new(120.0, t0);
+        // Beat 5 is inside bar 2: the recall waits for beat 8.
+        s.request_scene(0, at(2500)).unwrap();
+        assert_eq!((s.patch.modules[0].values[0], s.pending_scene), (0.3, Some((0, at(4000)))));
+        s.tick(at(3900));
+        assert_eq!(s.patch.modules[0].values[0], 0.3);
+        s.tick(at(4000));
+        assert_eq!((s.patch.modules[0].values[0], s.pending_scene, s.scene), (0.0, None, Some(0)));
+    }
+
+    #[test]
+    fn clip_launch_columns_and_midi_pads() {
+        let mut s = session_with("clip_bank");
+        add(&mut s, "clip_bank", None);
+        for (module, key) in [(1, "clip1"), (2, "clip1"), (1, "clip2")] {
+            let edit = Edit::SetSetting { module: ModuleId(module), key: key.into(), value: format!("/clips/{key}.mp4") };
+            s.apply(Command::Edit(edit)).unwrap();
+        }
+        let def = s.patch.modules[0].def.clone();
+        assert_eq!((def.midi_slot_count(), def.slot_index("clip.stop")), (def.slot_count() + 9, Some(def.slot_count() + 8)));
+        let clip = def.slot_index("clip").unwrap();
+        let values = |s: &Session| (s.patch.modules[0].values[clip], s.patch.modules[1].values[clip]);
+        s.apply(Command::LaunchColumn(0)).unwrap();
+        assert_eq!(values(&s), (1.0, 1.0));
+        // Bank 2 has no clip 2 and keeps playing clip 1.
+        s.apply(Command::LaunchColumn(1)).unwrap();
+        assert_eq!((values(&s), s.undo_label().as_deref()), ((2.0, 1.0), Some("Launch column 2")));
+        // A MIDI pad learned to Stop stops bank 1 on press.
+        s.apply(Command::LearnMode(true)).unwrap();
+        s.apply(Command::LearnTarget(ModuleId(1), (def.slot_count() + 8) as u16)).unwrap();
+        midi(&mut s, &[127]);
+        s.apply(Command::LearnMode(false)).unwrap();
+        midi(&mut s, &[0]);
+        assert_eq!(values(&s).0, 2.0);
+        midi(&mut s, &[127]);
+        assert_eq!(values(&s).0, 0.0);
+        s.apply(Command::LaunchClip { module: ModuleId(2), clip: 2 }).unwrap();
+        assert_eq!((values(&s).1, s.status.as_str()), (1.0, "Clip 2 of Clip Bank is empty"));
+    }
+
+    #[test]
+    fn edit_warp_opens_outputs_and_clears_with_the_module() {
+        let mut s = session_with("output");
+        s.apply(Command::EditWarp(ModuleId(1))).unwrap();
+        assert_eq!((s.warp_edit, s.output_open), (Some(ModuleId(1)), true));
+        s.apply(Command::EditWarp(ModuleId(1))).unwrap();
+        assert_eq!((s.warp_edit, s.output_open), (None, true));
+        s.apply(Command::EditWarp(ModuleId(1))).unwrap();
+        s.apply(Command::ToggleOutput).unwrap();
+        assert_eq!((s.warp_edit, s.output_open), (None, false));
+        s.apply(Command::EditWarp(ModuleId(1))).unwrap();
+        s.apply(Command::Edit(Edit::Remove(ModuleId(1)))).unwrap();
+        assert_eq!(s.warp_edit, None);
+        // One corner drag is one undo step.
+        add(&mut s, "output", None);
+        let t0 = Instant::now();
+        for (k, corners) in ["0.1 0 1 0 1 1 0 1", "0.2 0 1 0 1 1 0 1"].into_iter().enumerate() {
+            let edit = Edit::SetSetting { module: ModuleId(2), key: WARP_KEY.into(), value: corners.into() };
+            s.apply_at(Command::Edit(edit), t0 + Duration::from_millis(k as u64 * 100)).unwrap();
+        }
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.patch.module(ModuleId(2)).unwrap().setting(WARP_KEY), "");
     }
 }

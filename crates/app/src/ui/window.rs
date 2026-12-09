@@ -11,7 +11,7 @@ use std::{
 
 use gpui_kit::{
     div, point, prelude::*, px, size, AnyElement, AnyWindowHandle, App, Bounds, Context, Entity, EntityId, FocusHandle, Hsla,
-    Keystroke, Menu, SharedString, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+    Keystroke, Menu, ScrollEvent, SharedString, Subscription, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
@@ -19,15 +19,20 @@ use gpui_kit::component::{
     slider::{Slider, SliderEvent, SliderState, SliderValue}, tooltip::Tooltip,
     ActiveTheme, Disableable, GlobalState, Selectable, Sizable, WindowExt,
 };
-use vbash_core::patch::{Edit, ModuleId, MAX_MORPH, MORPH_SLOT, PATCH, SCENES};
+use vbash_core::{
+    def::Native,
+    patch::{Edit, ModuleId, Quantize, COLUMNS, COLUMN_SLOT, MAX_MORPH, MORPH_SLOT, PATCH, SCENES, TAP_SLOT},
+    warp::{self, WARP_KEY},
+};
 use vbash_engine::{EngineMsg, FrameBundle, Format, OscMessage, Stats};
 
 use super::{
-    controls::{button, dim, sender, ChoiceOwner, Owner},
+    controls::{button, dim, sender, Choice, ChoiceOwner, Owner},
     images::{convert, PreviewImages},
     library::{LibraryState, ModuleLibrary},
     menus::{self, *},
     output_window::{displays, OutputWindow},
+    palette,
     patch_view::{binding_label, Devices, PatchView},
     APP_ID,
 };
@@ -39,7 +44,8 @@ use panes::{PaneKind, Panes};
 /// What the scene strip does, for its tooltip.
 const SCENES_HELP: &str = "Scenes save every knob in the patch. Click Store, then a number, to save; click a number to recall it. \
     Recalling glides the knobs there over the Morph time (choices switch halfway). Scenes are saved with the patch, and \
-    MIDI Learn or OSC can bind the scene buttons and Morph.";
+    MIDI Learn or OSC can bind the scene buttons and Morph. Q beat or Q bar holds a recall until the next beat or bar of \
+    the tempo, so scene changes land on the music.";
 
 /// How long the MIDI and OSC lamps stay lit after a message.
 const LAMP: Duration = Duration::from_millis(150);
@@ -432,11 +438,23 @@ impl VbashWindow {
         for (n, (module, display)) in wanted.into_iter().enumerate() {
             if !self.outputs.iter().any(|o| o.module == module) { self.open_output(module, display, n + 1, cx); }
         }
+        // The window of the Output whose warp is being edited shows its corners.
+        let format = self.session.format;
+        let aspect = format.width as f32 / format.height.max(1) as f32;
+        for o in &self.outputs {
+            let Some((_, view)) = &o.window else { continue };
+            let edit = (self.session.warp_edit == Some(o.module)).then(|| {
+                let setting = self.session.patch.module(o.module).map_or("", |m| m.setting(WARP_KEY));
+                (warp::parse(setting).unwrap_or(warp::IDENTITY), aspect)
+            });
+            let _ = view.update(cx, |output, cx| output.set_warp(edit, cx));
+        }
     }
 
     /// Opens output window `number` for an Output module: fullscreen on its display, else a plain window.
     fn open_output(&mut self, module: ModuleId, display: String, number: usize, cx: &mut Context<Self>) {
         let main = cx.entity().downgrade();
+        let main_window = self.main.clone();
         let screen = displays(cx).into_iter().find(|d| d.key == display).map(|d| d.display);
         self.outputs.push(OutputView { module, display: display.clone(), window: None });
         // The new window renders at once, so open it after this update.
@@ -459,7 +477,7 @@ impl VbashWindow {
                     let _ = closing.update(cx, |this, cx| this.output_closed(module, cx));
                     true
                 });
-                cx.new(|cx| OutputWindow::new(window, cx))
+                cx.new(|cx| OutputWindow::new(module, main_window, window, cx))
             });
             let _ = main.update(cx, |this, cx| {
                 let slot = this.outputs.iter_mut().find(|o| o.module == module && o.display == display && o.window.is_none());
@@ -717,13 +735,16 @@ impl VbashWindow {
         let learning = session.learning;
         let learn_text = session.learn.and_then(|(module, slot)| {
             if module == PATCH {
-                return Some(if slot == MORPH_SLOT { "Learning the morph time — move a control".into() }
-                    else { format!("Learning scene {} — press a button", slot + 1) });
+                return Some(match slot {
+                    MORPH_SLOT => "Learning the morph time — move a control".into(),
+                    TAP_SLOT => "Learning tap tempo — press a button".into(),
+                    s if s >= COLUMN_SLOT => format!("Learning column {} — press a button", s - COLUMN_SLOT + 1),
+                    s => format!("Learning scene {} — press a button", s + 1),
+                });
             }
             let module = session.patch.module(module)?;
-            if let Some(action) = module.def.program_action(usize::from(slot)) {
-                let what = ["previous program", "next program", "random program"][action];
-                return Some(format!("Learning {} {what} — press a button", module.def.name));
+            if let Some(action) = module.def.action(usize::from(slot)) {
+                return Some(format!("Learning {} {} — press a button", module.def.name, module.def.action_label(action).to_lowercase()));
             }
             let (param, amount) = module.def.slot_param(usize::from(slot))?;
             Some(format!("Learning {}.{}{} — move a control", module.def.name, param.label, if amount { " amount" } else { "" }))
@@ -793,23 +814,72 @@ impl VbashWindow {
         self.devices_for = open;
     }
 
-    /// Scene buttons, Store, and the morph time: filled buttons hold a scene, the selected one was recalled last.
-    fn scenes(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The tempo: its BPM (scroll to change), TAP, half, double, SYNC to start bar 1 now, and a lamp per beat of the bar.
+    fn tempo(&self, cx: &mut Context<Self>) -> AnyElement {
+        let session = &self.session;
+        let (learning, bpm) = (session.learning, session.patch.bpm);
+        let theme = cx.theme();
+        let (muted, primary, off, value) = (theme.muted_foreground, theme.primary, theme.foreground.opacity(0.15), palette::orange(theme));
+        let readout = div().id("tempo-bpm").test_support().w(px(52.)).flex_none().text_lg().font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(value).child(format!("{bpm:.1}"))
+            .tooltip(|window, cx| Tooltip::new("Scroll to change the tempo, Shift for fine steps").build(window, cx))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                let dy = f32::from(event.delta.pixel_delta(px(16.)).y);
+                if dy == 0.0 { return; }
+                cx.stop_propagation();
+                let step = if event.modifiers.shift { 0.1 } else { 1.0 };
+                let bpm = this.session.patch.bpm + if dy > 0.0 { step } else { -step };
+                this.send(Command::Edit(Edit::SetTempo(bpm)), window, cx);
+            }));
+        let mut tap_tip = "Tap the beat: steady taps set the tempo, and each tap puts a beat on it".to_owned();
+        if let Some(label) = binding_label(&session.patch, PATCH, TAP_SLOT) { tap_tip = format!("{tap_tip} ({label})"); }
+        let tap = button("tempo-tap", "TAP").primary().outline().selected(session.learn == Some((PATCH, TAP_SLOT))).tooltip(tap_tip)
+            .on_click(sender(cx, move || if learning { Command::LearnTarget(PATCH, TAP_SLOT) } else { Command::Tap }));
+        let half = button("tempo-half", "½").ghost().tooltip("Half the tempo")
+            .on_click(sender(cx, move || Command::Edit(Edit::SetTempo(bpm / 2.0))));
+        let double = button("tempo-double", "×2").ghost().tooltip("Double the tempo")
+            .on_click(sender(cx, move || Command::Edit(Edit::SetTempo(bpm * 2.0))));
+        let sync = button("tempo-sync", "SYNC").ghost().tooltip("Start bar 1 now").on_click(sender(cx, || Command::TempoSync));
+        let beat = (session.clock.beats(Instant::now()).floor() as i64).rem_euclid(4);
+        let lamps = (0..4i64).map(|i| div().id(SharedString::from(format!("beat-{}", i + 1))).size(px(8.)).flex_none().rounded_full()
+            .bg(match (beat == i, i) { (true, 0) => palette::pink(), (true, _) => primary, _ => off }));
+        div().flex().items_center().gap_1()
+            .child(div().text_xs().text_color(muted).child("BPM"))
+            .child(readout).child(tap).child(half).child(double).child(sync)
+            .child(div().flex().items_center().gap_1().pl_1().children(lamps))
+            .into_any_element()
+    }
+
+    /// The performance strip: the tempo, scene quantize, the scene buttons with Store and the morph time (filled buttons
+    /// hold a scene, the selected one was recalled last, an outlined one waits for its beat), the clip columns while the
+    /// patch has a Clip Bank, and the cable opacity.
+    fn perform_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tempo = self.tempo(cx);
         let session = &self.session;
         let learning = session.learning;
+        let (ring, border, strip) = { let theme = cx.theme(); (theme.ring, theme.border, theme.foreground.opacity(0.04)) };
+        let options = ["Q off", "Q beat", "Q bar"];
+        let current = options[Quantize::ALL.iter().position(|q| *q == session.patch.quantize).unwrap_or(0)];
+        let quantize = div().w(px(78.)).flex_none().child(
+            Choice::new("tempo-quantize", current, options.iter().map(|o| SharedString::from(*o)).collect())
+                .tooltip("Recall scenes on the next beat or bar")
+                .render(&self.open_choice, cx, |this, k, window, cx| this.send(Command::Edit(Edit::SetQuantize(Quantize::ALL[k])), window, cx)));
         let buttons = (0..SCENES).map(|k| {
             let slot = k as u16;
             let selected = if learning { session.learn == Some((PATCH, slot)) } else { session.scene == Some(k) };
             let mut b = button(format!("scene-{}", k + 1), format!("{}", k + 1)).selected(selected);
             let stored = session.patch.scenes[k].is_some();
             if !stored { b = b.ghost(); }
+            let pending = session.pending_scene.is_some_and(|(p, _)| p == k);
             let mut tip = match (session.scene_store, stored) {
                 (true, _) => format!("Save every knob as scene {}", k + 1),
+                (false, true) if pending => format!("Scene {} lands on the next {}", k + 1, session.patch.quantize.id()),
                 (false, true) => format!("Recall scene {}", k + 1),
                 (false, false) => format!("Scene {} is empty: click Store, then this button", k + 1),
             };
             if let Some(label) = binding_label(&session.patch, PATCH, slot) { tip = format!("{tip} ({label})"); }
-            b.tooltip(tip).on_click(sender(cx, move || if learning { Command::LearnTarget(PATCH, slot) } else { Command::Scene(k) }))
+            div().rounded_md().border_1().border_color(if pending { ring } else { gpui_kit::transparent_black() })
+                .child(b.tooltip(tip).on_click(sender(cx, move || if learning { Command::LearnTarget(PATCH, slot) } else { Command::Scene(k) })))
         }).collect::<Vec<_>>();
         let store = button("scene-store", "Store").selected(session.scene_store)
             .tooltip("Click, then a scene number, to save every knob into it").on_click(sender(cx, || Command::ToggleSceneStore));
@@ -832,10 +902,25 @@ impl VbashWindow {
                     .child(Slider::new(&self.morph_slider).accessibility_label("Morph time")))
                 .into_any_element()
         };
+        let banks = session.patch.modules.iter().any(|m| m.def.native() == Some(Native::ClipBank));
+        let columns = banks.then(|| div().flex().items_center().gap_1().child(dim("Columns", cx)).children((0..COLUMNS).map(|k| {
+            let slot = COLUMN_SLOT + k as u16;
+            let mut tip = format!("Launch clip {} in every Clip Bank that has one (Alt+{})", k + 1, k + 1);
+            if let Some(label) = binding_label(&session.patch, PATCH, slot) { tip = format!("{tip} ({label})"); }
+            // Each column underlined in its pads' colour.
+            div().border_b_2().border_color(palette::pad(k)).child(button(format!("column-{}", k + 1), format!("{}", k + 1)).ghost()
+                .selected(session.learn == Some((PATCH, slot))).tooltip(tip)
+                .on_click(sender(cx, move || if learning { Command::LearnTarget(PATCH, slot) } else { Command::LaunchColumn(k) })))
+        })));
         let cables = button("cable-visibility", self.patch_view.cable_mode.label()).w(px(103.)).flex_none()
             .tooltip(format!("Cycle cable opacity: full, 30%, off ({})", menus::CABLE_SHORTCUT_LABEL))
             .on_click(cx.listener(|this, _, _, cx| this.cycle_cables(cx)));
-        div().flex().items_center().gap_1().child(label).children(buttons).child(store).child(morph).child(cables).into_any_element()
+        div().flex().flex_wrap().items_center().gap_2().px_2().py_1().rounded_md().border_1().border_color(border).bg(strip)
+            .child(tempo).child(quantize)
+            .child(div().flex().items_center().gap_1().child(label).children(buttons).child(store).child(morph))
+            .children(columns)
+            .child(cables)
+            .into_any_element()
     }
 }
 
@@ -844,7 +929,7 @@ impl Render for VbashWindow {
         self.images.drop_retired(window);
         self.refresh_devices();
         let top_bar = self.top_bar(cx);
-        let scenes = self.scenes(cx);
+        let scenes = self.perform_strip(cx);
         let status_bar = self.status_bar(cx);
         let library = self.panes.docked(PaneKind::Library).then(|| self.docked_library(cx));
         let right_column = self.docked_right_column(cx);
@@ -901,6 +986,8 @@ impl VbashWindow {
             }))
             .on_action(cx.listener(|this, _: &ToggleSceneStore, window, cx| this.send(Command::ToggleSceneStore, window, cx)))
             .on_action(cx.listener(|this, scene: &RecallScene, window, cx| this.scene(scene.0, false, window, cx)))
+            .on_action(cx.listener(|this, _: &TapTempo, window, cx| this.send(Command::Tap, window, cx)))
+            .on_action(cx.listener(|this, column: &LaunchColumn, window, cx| this.send(Command::LaunchColumn(column.0), window, cx)))
             .on_action(cx.listener(|this, scene: &StoreScene, window, cx| this.scene(scene.0, true, window, cx)))
             .on_action(cx.listener(|this, pick: &SetResolution, window, cx| {
                 let (width, height) = RESOLUTIONS[pick.0];

@@ -4,6 +4,8 @@
 //! sources (camera, media files), the audio mixer, and the output.
 
 pub mod audio;
+pub mod clip_bank;
+pub mod clock;
 pub mod lfo;
 pub mod media;
 pub mod midi;
@@ -11,7 +13,8 @@ pub mod osc;
 
 use std::collections::BTreeMap;
 
-use vbash_core::def::{Body, Category, ModuleDef, Native, ParamDef, PortDef, PortKind, Scale, SettingDef, SettingKind};
+use vbash_core::def::{clip_key, Body, Category, ModuleDef, Native, ParamDef, PortDef, PortKind, Scale, SettingDef, SettingKind, CLIPS};
+use vbash_core::warp::WARP_KEY;
 
 use crate::gpu::{Gpu, OutputTex};
 use crate::{MediaAction, MediaState};
@@ -38,6 +41,9 @@ pub struct FrameTime {
     pub midi: Vec<midi::MidiEvent>,
     /// OSC messages since the last frame.
     pub osc: Vec<osc::OscMessage>,
+    /// Beats of the tempo clock since beat 1 of bar 1.
+    pub beats: f64,
+    pub bpm: f32,
 }
 
 pub trait ControlModule: Send {
@@ -60,6 +66,8 @@ pub trait SourceModule: Send {
     fn media_action(&mut self, _action: MediaAction) {}
     fn set_media_loop(&mut self, _start: f64, _end: Option<f64>) {}
     fn media_state(&self) -> Option<MediaState> { None }
+    /// Replaces one clip of a Clip Bank.
+    fn set_clip(&mut self, _index: usize, _path: &str) {}
 }
 
 fn param(name: &str, label: &str, min: f32, max: f32, default: f32) -> ParamDef {
@@ -88,7 +96,7 @@ fn def(native: Native, id: &str, name: &str, category: Category, description: &s
 {
     ModuleDef { id: id.into(), name: name.into(), category, description: description.into(), inputs, params, outputs,
         history: None, settings, body: Body::Native(native), revision: 0,
-        audio: matches!(native, Native::Audio | Native::Spectrum), geometry: None, family: None }
+        audio: matches!(native, Native::Audio | Native::Spectrum), geometry: None, family: None, fader: None }
 }
 
 const FIT: [&str; 3] = ["stretch", "contain", "cover"];
@@ -102,6 +110,12 @@ pub fn defs() -> Vec<ModuleDef> {
             Vec::new(),
             vec![rate, choice("shape", "Shape", &["sine", "triangle", "saw", "square", "random"], 0.0), param("phase", "Phase", 0.0, 1.0, 0.0)],
             vec![port("out", PortKind::Control), port("cycle", PortKind::Control)], Vec::new()),
+        def(Native::Clock, "clock", "Clock", Category::Control,
+            "Follows the tempo in the top bar. Trigger fires a one-frame pulse on each step of Division, Gate is high for \
+             the first part of each step (Gate knob), Ramp rises 0 to 1 across each step, and Bar fires on each bar.",
+            Vec::new(),
+            vec![choice("division", "Division", &clock::DIVISIONS, 4.0), param("width", "Gate", 0.05, 0.95, 0.5)],
+            ["trigger", "gate", "ramp", "bar"].iter().map(|n| port(n, PortKind::Control)).collect(), Vec::new()),
         def(Native::Audio, "audio", "Audio", Category::Control,
             "Follows the sound on its audio jack, or the audio input chosen in Settings ▸ Audio Input while that is unpatched: overall \
              level, low, mid and high bands, each auto-ranged to swing 0 to 1 \
@@ -152,6 +166,15 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0)],
             vec![port("out", PortKind::Rgb), port("sound", PortKind::Audio), port("end", PortKind::Control)],
             vec![setting("path", "File", file("Open media", &[]), ""), setting("loop", "Loop Range", SettingKind::Text, "")]),
+        def(Native::ClipBank, "clip_bank", "Clip Bank", Category::Source,
+            "Eight clips in one layer. Click a pad to launch its clip and again to restart it; right-click a pad to choose \
+             its file, Shift+right-click to clear it. The Columns buttons in the top bar launch the same pad in every Clip \
+             Bank. MIDI Learn binds each pad and Stop.",
+            vec![port("play", PortKind::Control), port("restart", PortKind::Control)],
+            vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0),
+                choice("clip", "Clip", &["stop", "1", "2", "3", "4", "5", "6", "7", "8"], 0.0)],
+            vec![port("out", PortKind::Rgb), port("sound", PortKind::Audio), port("end", PortKind::Control)],
+            (0..CLIPS).map(|k| setting(&clip_key(k), &format!("Clip {}", k + 1), file("Open clip", &[]), "")).collect()),
         def(Native::AudioMixer, "audio_mixer", "Audio Mixer", Category::Audio,
             "Mixes four audio inputs. Each gain and the master go from silent at 0 to double at 2; \
              patch control values into them to duck or swell the sound.",
@@ -168,7 +191,8 @@ pub fn defs() -> Vec<ModuleDef> {
             vec![ParamDef { cv: true, ..param("brightness", "Brightness", 0.0, 1.0, 1.0) },
                 ParamDef { cv: true, ..param("hue", "Hue", -0.5, 0.5, 0.0) },
                 ParamDef { cv: true, ..param("saturation", "Saturation", 0.0, 2.0, 1.0) }],
-            vec![port("rec", PortKind::Control)], vec![setting("display", "Display", SettingKind::Display, "")]),
+            vec![port("rec", PortKind::Control)],
+            vec![setting("display", "Display", SettingKind::Display, ""), setting(WARP_KEY, "Warp", SettingKind::Warp, "")]),
         def(Native::Blur, "blur", "Blur", Category::Processor,
             "A soft blur, or a glow that blooms the bright parts back over the image.",
             vec![port("in", PortKind::Rgb)],
@@ -215,6 +239,7 @@ pub fn control(native: Native, settings: &BTreeMap<String, String>) -> Option<(B
     let ok = |module: Box<dyn ControlModule>| Some((module, Ok(())));
     match native {
         Native::Lfo => ok(Box::new(lfo::Lfo::default())),
+        Native::Clock => ok(Box::new(clock::Clock::default())),
         Native::Audio => ok(Box::new(audio::AudioModule::default())),
         Native::Spectrum => ok(Box::new(audio::SpectrumModule::default())),
         Native::Midi => ok(Box::new(midi::MidiModule::default())),
@@ -237,6 +262,7 @@ pub fn source(native: Native, settings: &BTreeMap<String, String>) -> Option<Box
             configure_media_loop(&mut module, settings.get("loop").map_or("", String::as_str));
             Some(Box::new(module))
         }
+        Native::ClipBank => Some(Box::new(clip_bank::ClipBank::new(settings))),
         _ => None,
     }
 }

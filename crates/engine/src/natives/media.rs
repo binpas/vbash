@@ -450,6 +450,14 @@ impl Media {
             wrap_failed: false,
         }))
     }
+
+    /// Stops playback now: a Clip Bank's inactive clips are not prepared, so their pipelines must stop here.
+    pub(crate) fn pause(&mut self) {
+        if let Content::Stream(file) = &mut self.content {
+            file.manual_play = false;
+            file.set_running(false);
+        }
+    }
 }
 
 impl SourceModule for Media {
@@ -515,6 +523,10 @@ impl SourceModule for Media {
         let Content::Stream(file) = &mut self.content else { return };
         match action {
             MediaAction::SetPlaying(playing) => file.manual_play = playing,
+            MediaAction::Restart => {
+                file.manual_play = true;
+                file.request = Some(Request::Restart);
+            }
             MediaAction::Seek(position) => if let Some(position) = timestamp(position) { file.request = Some(Request::Seek(position)); },
         }
     }

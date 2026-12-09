@@ -81,6 +81,8 @@ pub struct Copied {
     preview: bool,
     /// The full-resolution outputs, main first.
     outputs: Vec<ModuleId>,
+    /// The unwarped main image for the recorder was copied.
+    recorded: bool,
     ticket: Arc<Ticket>,
 }
 
@@ -93,6 +95,8 @@ pub struct Images {
     pub main_preview: Option<image::RgbaImage>,
     /// Full-resolution images by Output module, main first.
     pub outputs: Vec<(ModuleId, image::RgbaImage)>,
+    /// The unwarped main image, when the main output window is warped and a recording runs.
+    pub recorded: Option<image::RgbaImage>,
 }
 
 /// The preview atlas layout.
@@ -110,6 +114,7 @@ pub struct ReadbackSet {
     atlas: Option<Readback>,
     preview: Option<Readback>,
     outputs: HashMap<ModuleId, Readback>,
+    record: Option<Readback>,
     copied: Option<Copied>,
 }
 
@@ -122,11 +127,13 @@ pub struct Request<'a> {
     pub preview: Option<&'a wgpu::Texture>,
     /// Full-resolution output textures and their size, main first.
     pub outputs: Vec<(ModuleId, &'a wgpu::Texture, [u32; 2])>,
+    /// The unwarped main image for the recorder, while the main output's window image is warped.
+    pub recorded: Option<(&'a wgpu::Texture, [u32; 2])>,
 }
 
 impl ReadbackSet {
     pub fn new() -> Self {
-        Self { atlas: None, preview: None, outputs: HashMap::new(), copied: None }
+        Self { atlas: None, preview: None, outputs: HashMap::new(), record: None, copied: None }
     }
 
     pub fn busy(&self) -> bool { self.copied.is_some() }
@@ -153,9 +160,15 @@ impl ReadbackSet {
             if buffer.size != size { *buffer = Readback::new(device, size); }
             buffer.copy(encoder, texture, size[1]);
         }
-        if atlas_rows == 0 && request.preview.is_none() && request.outputs.is_empty() { return false; }
+        if let Some((texture, size)) = request.recorded {
+            let buffer = self.record.get_or_insert_with(|| Readback::new(device, size));
+            if buffer.size != size { *buffer = Readback::new(device, size); }
+            buffer.copy(encoder, texture, size[1]);
+        }
+        if atlas_rows == 0 && request.preview.is_none() && request.outputs.is_empty() && request.recorded.is_none() { return false; }
         self.copied = Some(Copied { frame: request.frame, rendered: request.rendered, keys, atlas_rows, preview: request.preview.is_some(),
-            outputs: request.outputs.iter().map(|(id, _, _)| *id).collect(), ticket: Arc::default() });
+            outputs: request.outputs.iter().map(|(id, _, _)| *id).collect(), recorded: request.recorded.is_some(),
+            ticket: Arc::default() });
         true
     }
 
@@ -165,6 +178,7 @@ impl ReadbackSet {
         if copied.atlas_rows > 0 { self.atlas.as_ref().expect("atlas copied").map(&copied.ticket); }
         if copied.preview { self.preview.as_ref().expect("preview copied").map(&copied.ticket); }
         for id in &copied.outputs { if let Some(buffer) = self.outputs.get(id) { buffer.map(&copied.ticket); } }
+        if copied.recorded && let Some(buffer) = &self.record { buffer.map(&copied.ticket); }
     }
 
     pub fn copied_frame(&self) -> Option<u64> { self.copied.as_ref().map(|c| c.frame) }
@@ -193,6 +207,7 @@ impl ReadbackSet {
             let buffer = self.outputs.get(id)?;
             Some((*id, buffer.read(buffer.size[1])?))
         }).collect();
+        let recorded = self.record.as_ref().filter(|_| copied.recorded).and_then(|buffer| buffer.read(buffer.size[1]));
         if failed { return None; }
         let previews = match atlas {
             Some(atlas) => copied.keys.iter().enumerate().map(|(k, key)| {
@@ -201,6 +216,6 @@ impl ReadbackSet {
             }).collect(),
             None => Vec::new(),
         };
-        Some(Images { frame: copied.frame, rendered: copied.rendered, previews, main_preview, outputs })
+        Some(Images { frame: copied.frame, rendered: copied.rendered, previews, main_preview, outputs, recorded })
     }
 }

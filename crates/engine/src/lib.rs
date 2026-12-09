@@ -15,6 +15,7 @@ mod record;
 pub mod registry;
 pub mod shader;
 pub mod text;
+mod warp;
 
 use std::{
     future::Future,
@@ -23,6 +24,7 @@ use std::{
     sync::{mpsc, Arc},
     task::{Context, Poll, Wake, Waker},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use vbash_core::patch::{ModuleId, Patch};
@@ -42,9 +44,36 @@ impl Default for Format {
     fn default() -> Self { Self { width: 1920, height: 1080, fps: 60 } }
 }
 
+/// The tempo clock: `bpm` counting on from beat `beats_at_anchor` at `anchor`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tempo {
+    pub bpm: f32,
+    pub anchor: Instant,
+    pub beats_at_anchor: f64,
+}
+
+impl Tempo {
+    pub fn new(bpm: f32, now: Instant) -> Self { Self { bpm, anchor: now, beats_at_anchor: 0.0 } }
+
+    /// Beats since beat 1 of bar 1; never runs backwards before `anchor`.
+    pub fn beats(&self, at: Instant) -> f64 {
+        self.beats_at_anchor + at.saturating_duration_since(self.anchor).as_secs_f64() * f64::from(self.bpm) / 60.0
+    }
+
+    /// The same beat position at `now`, counting at `bpm` from there.
+    pub fn with_bpm(self, bpm: f32, now: Instant) -> Self { Self { bpm, anchor: now, beats_at_anchor: self.beats(now) } }
+
+    /// When beat `beat` falls; the anchor for beats before it.
+    pub fn instant_of(&self, beat: f64) -> Instant {
+        self.anchor + Duration::from_secs_f64(((beat - self.beats_at_anchor) * 60.0 / f64::from(self.bpm)).max(0.0))
+    }
+}
+
 /// A live command for a Media module; it does not change the saved patch.
 #[derive(Clone, Copy, Debug)]
 pub enum MediaAction {
+    /// Jump to the loop start and play.
+    Restart,
     SetPlaying(bool),
     /// File position in seconds.
     Seek(f64),
@@ -66,6 +95,8 @@ pub enum EngineMsg {
     Load(Arc<Patch>),
     SetParam { module: ModuleId, slot: u16, value: f32 },
     Media { module: ModuleId, action: MediaAction },
+    /// The tempo clock; the app owns it and resends it on every change.
+    SetTempo(Tempo),
     SetFormat(Format),
     /// Read every Output module's full-resolution image back every frame.
     FullReadback(bool),

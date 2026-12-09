@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod clip_pads;
 mod controls;
 mod images;
 mod library;

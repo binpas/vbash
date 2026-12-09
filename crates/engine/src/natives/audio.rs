@@ -652,7 +652,7 @@ mod tests {
         samples.chunks((RATE / FPS) as usize).enumerate().map(|(frame, chunk)| {
             for &sample in chunk { analyzer.push_sample(sample); }
             let t = FrameTime { dt: 1.0 / FPS, time: f64::from(frame as f32 / FPS), audio: Some(analyzer.analyze()), midi: Vec::new(),
-                osc: Vec::new() };
+                osc: Vec::new(), beats: 0.0, bpm: 120.0 };
             let mut out = [0.0; 6];
             module.process(&t, &values, &[], &mut out);
             out
@@ -797,7 +797,8 @@ mod tests {
     #[test]
     fn a_patched_audio_jack_overrides_the_audio_input() {
         let tone: Vec<[f32; 2]> = (0..2048).map(|n| [0.8 * (std::f32::consts::TAU * 1000.0 * n as f32 / RATE as f32).sin(); 2]).collect();
-        let silence = FrameTime { dt: 1.0 / FPS, time: 0.0, audio: Some(AudioLevels::default()), midi: Vec::new(), osc: Vec::new() };
+        let silence = FrameTime { dt: 1.0 / FPS, time: 0.0, audio: Some(AudioLevels::default()), midi: Vec::new(), osc: Vec::new(),
+            beats: 0.0, bpm: 120.0 };
         // Both modules hear a silent audio input; only the patched one hears the 1 kHz tone, in its band.
         let (mut patched, mut unpatched) = (SpectrumModule::default(), SpectrumModule::default());
         let (mut heard, mut unheard) = ([0.0; BANDS], [0.0; BANDS]);

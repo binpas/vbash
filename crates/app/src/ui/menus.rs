@@ -11,7 +11,7 @@ use vbash_engine::Format;
 gpui_kit::actions!(vbash, [CancelLearn, ToggleFullscreen, LeaveFullscreen, NewPatch, OpenPatch, SavePatch, SavePatchAs, Quit,
     ClearRecent, Undo, Redo, DuplicateModule, ResetModule, DeleteModule, ToggleCollapsed, FindModule, ToggleLibrary,
     ToggleInspector, ToggleMainPreview, ToggleOutput, ToggleRecording, ToggleRecordFromStart, ToggleLearn, ToggleSceneStore,
-    ShowShortcuts, About, CheckForUpdates, ToggleUpdateChecks, ToggleModuleDisplays, CycleCables]);
+    ShowShortcuts, About, CheckForUpdates, ToggleUpdateChecks, ToggleModuleDisplays, CycleCables, TapTempo]);
 
 /// Opens a patch file: a recent one or a bundled example.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -27,6 +27,11 @@ pub struct RecallScene(pub usize);
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = vbash, no_json)]
 pub struct StoreScene(pub usize);
+
+/// Launches clip `k + 1` in every Clip Bank (0-based column).
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = vbash, no_json)]
+pub struct LaunchColumn(pub usize);
 
 /// Renders at `RESOLUTIONS[k]`.
 #[derive(Clone, PartialEq, Debug, Action)]
@@ -94,6 +99,9 @@ shortcuts! {
     key!("l"), "MIDI learn" => ToggleLearn;
     key!("1"), "Recall scenes 1–8 (1 … 8)" => RecallScene(0);
     key!("shift-1"), "Store scenes 1–8 (1 … 8)" => StoreScene(0);
+    key!("t"), "Tap tempo" => TapTempo;
+    // Not bare digits: a binding at the window's context would also fire while a text setting has focus.
+    "alt-1", "Launch clip columns 1–8 (1 … 8)" => LaunchColumn(0);
     key!("b"), "Show or hide the library" => ToggleLibrary;
     key!("i"), "Show or hide the inspector" => ToggleInspector;
     key!("k"), "Cycle cable visibility: full, 30%, off" => CycleCables;
@@ -111,6 +119,9 @@ pub(super) fn bind_keys(cx: &mut gpui_kit::App) {
         KeyBinding::new(RECALL[k], RecallScene(k), Some(MAIN)),
         KeyBinding::new(STORE[k], StoreScene(k), Some(MAIN)),
     ]));
+    // Column 1 is in the table above too.
+    const COLUMNS: [&str; 8] = ["alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8"];
+    cx.bind_keys((1..8).map(|k| KeyBinding::new(COLUMNS[k], LaunchColumn(k), Some(MAIN))));
     cx.bind_keys([
         KeyBinding::new("f", ToggleFullscreen, Some("OutputWindow")),
         KeyBinding::new("escape", LeaveFullscreen, Some("OutputWindow")),
@@ -187,6 +198,7 @@ pub(super) fn menus(state: &MenuState) -> Vec<Menu> {
 
     let scenes = (0..vbash_core::patch::SCENES).map(|k| item(format!("Scene {}", k + 1), RecallScene(k))).collect::<Vec<_>>();
     let store = (0..vbash_core::patch::SCENES).map(|k| item(format!("Scene {}", k + 1), StoreScene(k))).collect::<Vec<_>>();
+    let columns = (0..vbash_core::patch::COLUMNS).map(|k| item(format!("Column {}", k + 1), LaunchColumn(k))).collect::<Vec<_>>();
     let perform = vec![
         item("Output", ToggleOutput).checked(state.output),
         item(if state.recording { "Stop Recording" } else { "Record" }, ToggleRecording).checked(state.recording),
@@ -197,6 +209,9 @@ pub(super) fn menus(state: &MenuState) -> Vec<Menu> {
         MenuItem::submenu(Menu::new("Recall Scene").items(scenes)),
         MenuItem::submenu(Menu::new("Store Scene").items(store)),
         item("Store Mode", ToggleSceneStore).checked(state.scene_store),
+        MenuItem::separator(),
+        item("Tap Tempo", TapTempo),
+        MenuItem::submenu(Menu::new("Launch Column").items(columns)),
     ];
 
     let resolutions = RESOLUTIONS.iter().enumerate().map(|(k, &(w, h))|

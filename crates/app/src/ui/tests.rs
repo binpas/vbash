@@ -372,3 +372,51 @@ fn built_in_faceplates_align_controls_and_keep_patch_points_inside_the_plate(cx:
         send(cx, handle, &main, Command::Edit(Edit::Remove(module)));
     }
 }
+
+#[gpui_kit::test]
+fn tempo_buttons_halve_and_double_the_tempo(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| window.click("tempo-double", cx));
+    assert_eq!(read(cx, &main, |s| s.patch.bpm), 240.0);
+    act(cx, handle, |window, cx| {
+        window.render_frame(cx);
+        window.click("tempo-half", cx);
+    });
+    assert_eq!(read(cx, &main, |s| s.patch.bpm), 120.0);
+}
+
+#[gpui_kit::test]
+fn clip_pads_and_columns_launch_clips(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let bank = read(cx, &main, |s| s.registry.get("clip_bank").unwrap());
+    send(cx, handle, &main, Command::Edit(Edit::Add { kind: bank, position: None }));
+    send(cx, handle, &main, Command::Edit(Edit::SetSetting { module: ModuleId(1), key: "clip1".into(), value: "/clips/a.mp4".into() }));
+    let clip = |cx: &mut TestAppContext| read(cx, &main, |s| {
+        let m = &s.patch.modules[0];
+        m.values[m.def.slot_index("clip").unwrap()]
+    });
+    act(cx, handle, |window, cx| window.click("clip-pad-1-0", cx));
+    assert_eq!(clip(cx), 1.0);
+    // Column 1 finds clip 1 playing already and restarts it.
+    act(cx, handle, |window, cx| {
+        window.render_frame(cx);
+        window.click("column-1", cx);
+    });
+    assert_eq!((clip(cx), read(cx, &main, |s| s.undo_label())), (1.0, Some("Launch clip 1".to_owned())));
+    act(cx, handle, |window, cx| {
+        window.render_frame(cx);
+        window.click("clip-stop-1", cx);
+    });
+    assert_eq!(clip(cx), 0.0);
+}
+
+#[gpui_kit::test]
+fn editing_an_outputs_warp_opens_its_window(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let output = read(cx, &main, |s| s.registry.get("output").unwrap());
+    send(cx, handle, &main, Command::Edit(Edit::Add { kind: output, position: None }));
+    act(cx, handle, |window, cx| window.click("setting-1-warp-edit", cx));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    assert_eq!(read(cx, &main, |s| (s.warp_edit, s.output_open)), (Some(ModuleId(1)), true));
+}

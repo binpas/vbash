@@ -106,9 +106,22 @@ Audio-device latency can still vary.
 - OSC arrives on UDP port 9000 by default (**Settings ▸ OSC Port**). The MIDI and OSC modules turn notes, controllers and
   OSC addresses into control signals; OSC Out sends four control values to another app.
 - **Scenes** save every knob. Click **Store**, then a number, to save; click a number to recall it. Recalls glide over the
-  **Morph** time.
+  **Morph** time. **Q beat** or **Q bar** holds a recall until the next beat or bar of the tempo.
 
 The status bar's MIDI and OSC lamps flash as messages arrive.
+
+### Tempo, clips and projection
+
+- The top bar keeps a **tempo**: tap **TAP** on the beat (two or more steady taps set the BPM, each tap moves the beat
+  onto it), scroll the BPM to change it (Shift for fine steps), halve or double it, or press **SYNC** to start bar 1 now.
+  The lamps show the beat of the bar. The **Clock** module turns it into triggers, gates and ramps; shaders read
+  `vb_beats()` and `vb_bpm()`.
+- A **Clip Bank** holds eight clips in one layer. Click a pad to launch its clip and again to restart it; right-click a
+  pad to choose its file, Shift+right-click to clear it. **Columns** in the top bar launch the same pad in every Clip
+  Bank; banks without a clip there keep playing. MIDI Learn binds TAP, the columns, each pad and Stop.
+- The **A/B Mixer** stacks two layers on each of two buses, with opacity and blend modes, and crossfades between them.
+- An Output's **Warp ▸ Edit** shows the image's four corners in its output window: drag them to map the image onto a
+  projection surface. **Reset** puts them back. Recordings and the Main Preview stay unwarped.
 
 ### Keyboard shortcuts
 
@@ -121,6 +134,7 @@ On macOS, use Cmd where this says Ctrl. **Help ▸ Keyboard Shortcuts** lists th
 | Ctrl+F | Find a module to add |
 | Ctrl+D / Delete / Ctrl+M | Duplicate, delete, collapse the selected module |
 | Ctrl+1…8 / Ctrl+Shift+1…8 | Recall, store a scene |
+| Ctrl+T / Alt+1…8 | Tap the tempo, launch a clip column |
 | Ctrl+R / Ctrl+Shift+R | Start or stop recording, toggle From start |
 | Ctrl+K | Cycle wires: full, 30%, hidden |
 | Ctrl+Shift+O | Output windows on or off |
@@ -181,9 +195,11 @@ fn render(uv: vec2f) -> Out {
 - Each input `name` becomes `in_name(uv)` (a float for mono, a `vec3f` for rgb) and `patched_name()`.
 - Each param becomes `p_name(uv)`. With `cv = true` it gets a CV jack, and `p_name` already includes what's patched into
   it.
-- `vb_time()`, `vb_aspect()`, `vb_resolution()`, `vb_frame()` and `luma(rgb)` are always there. `history = { output =
-  "out", frames = 1 }` adds `history(k, uv)` for feedback; `audio = true` adds the music: `audio_level()`, `audio_low()`,
-  `audio_beat()`, `audio_spectrum(f)` and more.
+- `vb_time()`, `vb_beats()`, `vb_bpm()`, `vb_aspect()`, `vb_resolution()`, `vb_frame()` and `luma(rgb)` are always there.
+  `history = { output = "out", frames = 1 }` adds `history(k, uv)` for feedback; `audio = true` adds the music:
+  `audio_level()`, `audio_low()`, `audio_beat()`, `audio_spectrum(f)` and more. `fader = "name"` draws a continuous param
+  as an A/B crossfader between two buses: the inputs alternate between bus A and bus B, and params named
+  `<anything>_<input>` sit beside their input.
 - Categories: `source`, `generator`, `processor`, `color`, `key`, `feedback`, `control`, `output`.
 
 The built-in modules in [`crates/engine/modules`](crates/engine/modules) are worked examples of everything the header can

@@ -75,10 +75,12 @@ pub enum SettingKind {
     Display,
     /// An installed font family; empty for the default sans-serif.
     Font,
+    /// Four output corners for projection mapping (see [`crate::warp`]), edited in the output window.
+    Warp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Native { Lfo, Audio, Spectrum, Midi, Osc, OscOut, Camera, Media, Output, Blur, Text, Model, AudioMixer }
+pub enum Native { Lfo, Clock, Audio, Spectrum, Midi, Osc, OscOut, Camera, Media, ClipBank, Output, Blur, Text, Model, AudioMixer }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
@@ -164,6 +166,13 @@ pub enum Family { Gen, Efx, Mix, Rast, Scope, Trigger }
 pub const PROGRAM_PARAMS: [&str; 4] = ["a", "b", "c", "speed"];
 /// The MIDI-learnable program actions, as slot names after a program's slots: previous, next, random.
 pub const PROGRAM_ACTIONS: [&str; 3] = ["program.prev", "program.next", "program.random"];
+/// How many clips a Clip Bank holds.
+pub const CLIPS: usize = 8;
+/// The MIDI-learnable Clip Bank actions, as slot names after its slots: launch clip 1 to 8, then stop.
+pub const CLIP_ACTIONS: [&str; 9] = ["clip.1", "clip.2", "clip.3", "clip.4", "clip.5", "clip.6", "clip.7", "clip.8", "clip.stop"];
+
+/// The Clip Bank setting that holds clip `k` (0-based).
+pub fn clip_key(k: usize) -> String { format!("clip{}", k + 1) }
 
 impl Family {
     pub const ALL: [Family; 6] = [Self::Gen, Self::Efx, Self::Mix, Self::Rast, Self::Scope, Self::Trigger];
@@ -236,6 +245,8 @@ pub struct ModuleDef {
     pub geometry: Option<Geometry>,
     /// Set for programs.
     pub family: Option<Family>,
+    /// The param drawn as an A/B crossfader on the faceplate.
+    pub fader: Option<usize>,
 }
 
 /// The range and stepping of one param slot.
@@ -323,14 +334,14 @@ impl ModuleDef {
         self.cv_params().nth(slot.checked_sub(self.params.len())?).map(|(_, p)| (p, true))
     }
 
-    /// The file key of a slot: the param name, `<name>.amount`, or a program action.
+    /// The file key of a slot: the param name, `<name>.amount`, or an action.
     pub fn slot_name(&self, slot: usize) -> Option<String> {
-        if let Some(action) = self.program_action(slot) { return Some(PROGRAM_ACTIONS[action].into()); }
+        if let Some(action) = self.action(slot) { return Some(self.actions()[action].into()); }
         self.slot_param(slot).map(|(p, amount)| if amount { format!("{}.amount", p.name) } else { p.name.clone() })
     }
 
     pub fn slot_index(&self, key: &str) -> Option<usize> {
-        if self.family.is_some() && let Some(k) = PROGRAM_ACTIONS.iter().position(|a| *a == key) {
+        if let Some(k) = self.actions().iter().position(|a| *a == key) {
             return Some(self.slot_count() + k);
         }
         if let Some(name) = key.strip_suffix(".amount") {
@@ -344,16 +355,29 @@ impl ModuleDef {
         self.cv_params().position(|(k, _)| k == param).map(|k| self.params.len() + k)
     }
 
-    /// The program action a MIDI slot past the knob slots triggers, as an index into [`PROGRAM_ACTIONS`].
-    pub fn program_action(&self, slot: usize) -> Option<usize> {
-        let k = slot.checked_sub(self.slot_count())?;
-        (self.family.is_some() && k < PROGRAM_ACTIONS.len()).then_some(k)
+    /// The MIDI-learnable actions after the knob slots: a program's [`PROGRAM_ACTIONS`] or a Clip Bank's [`CLIP_ACTIONS`].
+    pub fn actions(&self) -> &'static [&'static str] {
+        if self.family.is_some() { &PROGRAM_ACTIONS }
+        else if self.native() == Some(Native::ClipBank) { &CLIP_ACTIONS }
+        else { &[] }
     }
 
-    /// How many slots a MIDI binding can target: the knob slots, then a program's actions.
-    pub fn midi_slot_count(&self) -> usize {
-        self.slot_count() + if self.family.is_some() { PROGRAM_ACTIONS.len() } else { 0 }
+    /// The action a MIDI slot past the knob slots triggers, as an index into [`ModuleDef::actions`].
+    pub fn action(&self, slot: usize) -> Option<usize> {
+        let k = slot.checked_sub(self.slot_count())?;
+        (k < self.actions().len()).then_some(k)
     }
+
+    /// What an action does, for the panel and MIDI Learn.
+    pub fn action_label(&self, action: usize) -> String {
+        if self.family.is_some() {
+            return ["Previous program", "Next program", "Random program"].get(action).copied().unwrap_or_default().to_owned();
+        }
+        if action < CLIPS { format!("Clip {}", action + 1) } else { "Stop".to_owned() }
+    }
+
+    /// How many slots a MIDI binding can target: the knob slots, then the actions.
+    pub fn midi_slot_count(&self) -> usize { self.slot_count() + self.actions().len() }
 
     pub fn default_values(&self) -> Vec<f32> { (0..self.slot_count()).map(|s| self.slot_spec(s).default).collect() }
 }
@@ -380,6 +404,8 @@ struct Header {
     family: Option<String>,
     #[serde(default)]
     labels: Option<Vec<String>>,
+    #[serde(default)]
+    fader: Option<String>,
     #[serde(default)]
     inputs: Vec<PortHeader>,
     #[serde(default)]
@@ -532,6 +558,11 @@ fn build(source: &str) -> Result<ModuleDef, String> {
             if let Some(p) = params.iter_mut().find(|p| p.name == name) { p.label = label; }
         }
     }
+    let fader = header.fader.map(|name| match params.iter().position(|p| p.name == name) {
+        None => Err(format!("fader param '{name}' does not exist")),
+        Some(i) if params[i].integer => Err(format!("fader param '{name}' must be a continuous param")),
+        Some(i) => Ok(i),
+    }).transpose()?;
     let history = header.history.map(|h| {
         let source = match (h.input, h.output) {
             (Some(name), None) if inputs.iter().any(|p| p.name == name) => HistorySource::Input(name),
@@ -544,7 +575,8 @@ fn build(source: &str) -> Result<ModuleDef, String> {
         Ok(History { source, frames: h.frames })
     }).transpose()?;
     Ok(ModuleDef { id: header.id, name: header.name, category, description: header.description, inputs, params, outputs,
-        history, settings: Vec::new(), body: Body::Shader(source.to_owned()), revision: 0, audio: header.audio, geometry, family })
+        history, settings: Vec::new(), body: Body::Shader(source.to_owned()), revision: 0, audio: header.audio, geometry, family,
+        fader })
 }
 
 /// Checks a program against its family's interface.
@@ -691,6 +723,9 @@ fn module(uv: vec2f) -> Out { var o: Out; return o; }
         rejects("default = 0.5", "default = 2", "default is out of range");
         rejects("choices = [\"one\", \"two\"]", "choices = [\"one\", \"two\"]\n//! cv = true", "a choice param cannot have cv");
         rejects("description", "colour = 1\n//! description", "unknown field");
+        rejects("description", "fader = \"nope\"\n//! description", "fader param 'nope' does not exist");
+        rejects("description", "fader = \"mode\"\n//! description", "fader param 'mode' must be a continuous param");
+        assert_eq!(with("description", "fader = \"mix\"\n//! description").unwrap().fader, Some(0));
         let outputs = (0..5).map(|k| format!("//! [[outputs]]\n//! name = \"o{k}\"\n//! kind = \"mono\"\n")).collect::<String>();
         rejects("//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n", &outputs, "a module needs 1 to 4 outputs");
         rejects("//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n", "", "a module needs 1 to 4 outputs");

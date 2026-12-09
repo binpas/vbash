@@ -25,7 +25,7 @@ const NO_MONITOR: &str = "Cannot listen to the system output here; choose an inp
 /// The device setting that hears the patch itself: the main Output module's audio jack, which then also plays
 /// through the speakers.
 pub const OUTPUT: &str = "Output";
-/// The rate of the patch's sound: Media modules, the Audio Mixer and the Output's audio jack.
+/// The rate of the patch's sound: file playback, the Audio Mixer and the Output's audio jack.
 pub const RATE: u32 = 48000;
 /// Queue enough to bridge a render frame, but don't accumulate old patch audio.
 const SPEAKER_PRIME: usize = RATE as usize * 30 / 1000;

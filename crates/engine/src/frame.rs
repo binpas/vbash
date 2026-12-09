@@ -13,6 +13,7 @@ use vbash_core::{
     def::{clip_key, Family, HistorySource, ModuleDef, Native, PortKind, CLIPS, MAX_VERTICES},
     graph,
     patch::{ModuleId, Patch, DEFAULT_BPM, PATCH},
+    timeline::{Timeline, LOOP_KEY, TIMELINE_KEY},
     warp::{self, WARP_KEY},
 };
 
@@ -23,9 +24,10 @@ use crate::{
     natives::{
         self,
         audio::{AudioInput, AudioSource, Beat, Follower, OutputSound, SpectrumLevels, Speaker, OUTPUT, RATE, SPECTRUM, SYSTEM_OUTPUT, WAVE},
-        midi::MidiEvent, osc::OscMessage, AudioLevels, ControlModule, FrameTime, SourceModule,
+        midi::MidiEvent, osc::OscMessage, AudioLevels, ControlModule, FrameTime, SourceFrame, SourceModule,
     },
     readback::{tile_rect, Images, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
+    reader::{FrameCache, DEFAULT_BUDGET},
     record::Recorder,
     shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, TEMPO_SLOT, TRIGGER_SLOT, UNIFORM_SLOTS},
     model::{ModelInst, ModelParams},
@@ -288,6 +290,8 @@ impl AudioFeed {
 
 pub struct Renderer {
     gpu: Gpu,
+    /// The shared, bounded cache of decoded file frames.
+    clip_cache: FrameCache,
     format: Format,
     patch: Patch,
     order: Vec<ModuleId>,
@@ -368,7 +372,8 @@ impl Renderer {
         let main = main_texture(&gpu.device, size);
         let readback = [ReadbackSet::new(), ReadbackSet::new()];
         let now = Instant::now();
-        Self { gpu, format, patch: Patch::default(), order: Vec::new(), feeds: HashMap::new(), slots: HashMap::new(),
+        Self { gpu, clip_cache: FrameCache::new(DEFAULT_BUDGET), format, patch: Patch::default(), order: Vec::new(),
+            feeds: HashMap::new(), slots: HashMap::new(),
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, output_sound: OutputSound::default(), speaker: None,
             sounds: HashMap::new(), sound_clock: 0.0, out_sound: Vec::new(), main, outputs: Vec::new(), warped: HashMap::new(),
             atlas: None, main_preview: None, module_previews: false, show_main_preview: true, readback,
@@ -397,7 +402,9 @@ impl Renderer {
                 }
             }
             let started = Instant::now();
-            self.render_frame(&frames);
+            // Start the pacing grid on the first recorded frame. Keeping the previous phase can delay every
+            // source frame by almost one period relative to sound, even though both start at the same position.
+            if let Some(anchor) = self.render_frame(&frames) { deadline = anchor; }
             self.frame_ms = started.elapsed().as_secs_f32() * 1000.0;
             let period = Duration::from_secs_f64(1.0 / f64::from(self.format.fps.max(1)));
             deadline += period;
@@ -459,9 +466,8 @@ impl Renderer {
             EngineMsg::Shutdown => (),
         }
     }
-
-    /// The longest a recording from the start waits for the movies to rewind.
-    const RESTART_WAIT: Duration = Duration::from_secs(1);
+    /// Bound the preroll wait without silently recording a missing first picture or sound block.
+    const RESTART_WAIT: Duration = Duration::from_secs(5);
 
     fn start_recording(&mut self, path: std::path::PathBuf) {
         if let Some(old) = self.recorder.take() { old.stop(self.events.clone()); }
@@ -530,13 +536,13 @@ impl Renderer {
         for m in &patch.modules {
             if let Some(slot) = self.slots.get_mut(&m.id).filter(|s| s.kind == m.kind && s.revision == m.def.revision) {
                 if slot.settings == m.settings { continue; }
-                // Loop edits update an open player without reopening the file or disturbing live transport.
-                let without_loop = |(key, _): &(&String, &String)| key.as_str() != "loop";
-                if m.def.native() == Some(Native::Media)
-                    && slot.settings.iter().filter(without_loop).eq(m.settings.iter().filter(without_loop))
-                    && let Instance::Source { module, .. } = &mut slot.instance
-                {
-                    natives::configure_media_loop(module.as_mut(), m.setting("loop"));
+                if m.def.native() == Some(Native::Timeline) && let Instance::Source { module, .. } = &mut slot.instance {
+                    if slot.settings.get(TIMELINE_KEY) != m.settings.get(TIMELINE_KEY) {
+                        module.set_timeline(Timeline::parse(m.setting(TIMELINE_KEY)));
+                    }
+                    if slot.settings.get(LOOP_KEY) != m.settings.get(LOOP_KEY) {
+                        module.set_media_loop(m.setting(LOOP_KEY));
+                    }
                     slot.settings.clone_from(&m.settings);
                     continue;
                 }
@@ -564,7 +570,7 @@ impl Renderer {
                     let (module, result) = natives::control(native, &m.settings_with_defaults()).expect("a control native");
                     (Instance::Control { module, outputs: vec![0.0; m.def.outputs.len()] }, result)
                 }
-                Some(native @ (Native::Camera | Native::Media | Native::ClipBank)) => {
+                Some(native @ (Native::Camera | Native::Timeline | Native::ClipBank)) => {
                     let module = natives::source(native, &m.settings_with_defaults()).expect("a source native");
                     let out = OutputTex::field(&self.gpu.device, size);
                     clear(&mut encoder, &out.view, 0.0);
@@ -750,7 +756,7 @@ impl Renderer {
         self.gpu.model.run(encoder, inst, values[0].round() as usize, path, texture.as_ref(), &self.gpu.dummy.view, &params)
     }
 
-    fn render_frame(&mut self, frames: &async_channel::Sender<FrameBundle>) {
+    fn render_frame(&mut self, frames: &async_channel::Sender<FrameBundle>) -> Option<Instant> {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
         self.last = now;
@@ -769,13 +775,14 @@ impl Renderer {
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let mut events = Vec::new();
         let recording_sound = self.recorder.as_ref().is_some_and(Recorder::records_audio);
+        let record_patch_sound = self.audio_device == OUTPUT;
         self.recorded_sound.clear();
         let mut input = self.audio.as_mut().and_then(|source| { source.poll(); source.input() });
-        let audio = input.as_mut().map(|input| input.analyze(recording_sound.then_some(&mut self.recorded_sound)));
+        let audio = input.as_mut().map(|input| input.analyze((recording_sound && !record_patch_sound).then_some(&mut self.recorded_sound)));
         self.input_level = audio.as_ref().map(|levels| levels.level);
         let rate = input.as_ref().map(|input| input.sample_rate);
         if self.shaders_hear { self.feed.update(input.as_deref(), audio, dt, time, &self.gpu); }
-        if let Some(recorder) = &mut self.recorder {
+        if !record_patch_sound && let Some(recorder) = &mut self.recorder {
             recorder.push_audio(rate.map(|rate| (self.recorded_sound.as_slice(), rate)), now);
         }
         let audio_error = self.audio.as_ref().and_then(AudioSource::error).map(str::to_owned);
@@ -813,10 +820,11 @@ impl Renderer {
                 }
                 2 => {
                     let inputs = self.control_inputs(id, &def);
+                    let source_frame = SourceFrame { gpu: &self.gpu, cache: &self.clip_cache, bpm: frame_time.bpm, samples: block,
+                        hold: self.pending_recording.is_some() };
                     let slot = self.slots.get_mut(&id).expect("slot exists");
                     if let Instance::Source { module, out, controls } = &mut slot.instance {
-                        let result = module.prepare(&self.gpu, &mut encoder, &values, &inputs, out, controls);
-                        if result.is_err() { clear(&mut encoder, &out.view, 0.0); }
+                        let result = module.prepare(&source_frame, &mut encoder, &values, &inputs, out, controls);
                         // Always drawn, so a file's sound keeps pace even while its jack is unpatched.
                         if let Some(j) = def.outputs.iter().position(|p| p.kind == PortKind::Audio) {
                             let mut sound = self.sounds.remove(&(id, j as u8)).unwrap_or_default();
@@ -838,12 +846,28 @@ impl Renderer {
             }
         }
         self.send_output_sound(block);
-        // A recording from the start begins once every movie shows its beginning again.
+        // Patch audio already ends at this frame's picture. Recording the analyser's ring would add one frame of latency.
+        if record_patch_sound && recording_sound && let Some(recorder) = &mut self.recorder {
+            recorder.push_audio(Some((bytemuck::cast_slice(&self.out_sound), RATE)), now);
+        }
+        // Keep all sources at the start until both preroll and a first video readback slot are ready.
+        let set = (self.frame % 2) as usize;
+        let mut rendered = now;
         if let Some((_, asked)) = &self.pending_recording {
-            let rewound = self.slots.values().all(|s| match &s.instance { Instance::Source { module, .. } => module.restarted(), _ => true });
-            if rewound || asked.elapsed() > Self::RESTART_WAIT {
+            let rewound = self.slots.values().all(|s| match &s.instance {
+                Instance::Source { module, .. } => module.restarted(), _ => true,
+            });
+            if rewound && !self.readback[set].busy() {
                 let (path, _) = self.pending_recording.take().expect("checked above");
                 self.start_recording(path);
+                if self.recorder.is_some() {
+                    rendered = Instant::now();
+                    self.last = rendered;
+                    self.sound_clock = 0.0;
+                }
+            } else if asked.elapsed() > Self::RESTART_WAIT {
+                let (path, _) = self.pending_recording.take().expect("checked above");
+                self.push_event(EngineEvent::RecordingStopped { path, error: Some("Timeline sources did not rewind in time".into()) });
             }
         }
         self.write_history(&mut encoder);
@@ -854,7 +878,6 @@ impl Renderer {
         }
         self.draw_outputs(&mut encoder);
         let preview_frame = self.frame % 2 == 0;
-        let set = (self.frame % 2) as usize;
         let recording = self.recorder.is_some();
         let copied = if !self.readback[set].busy() && (preview_frame || recording || self.full_readback) {
             let tiles = if preview_frame && self.module_previews && !self.order.is_empty() {
@@ -875,7 +898,7 @@ impl Renderer {
                 .map(|(id, tex)| (*id, window_texture(&self.warped, *id, tex), size));
             let request = Request {
                 frame: self.frame,
-                rendered: now,
+                rendered,
                 atlas,
                 preview,
                 outputs: main.into_iter().chain(others).collect(),
@@ -891,6 +914,7 @@ impl Renderer {
         self.frame_times.retain(|t| now.duration_since(*t) < Duration::from_secs(1));
         self.collect(frames, now);
         self.frame += 1;
+        (rendered != now).then_some(rendered)
     }
 
     fn run_shader(&mut self, id: ModuleId, def: &ModuleDef, values: &[f32], time: f64, size: [u32; 2], encoder: &mut wgpu::CommandEncoder) {

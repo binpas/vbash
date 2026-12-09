@@ -83,12 +83,23 @@ pub fn is_still(path: &Path) -> bool {
 
 /// A reader for `path` whose frames go into `cache`.
 pub fn open(path: &Path, cache: &FrameCache) -> Result<Box<dyn MediaReader>, String> {
-    let key = SourceKey::of(path)?;
+    open_key(path, cache, SourceKey::of(path)?)
+}
+
+fn open_key(path: &Path, cache: &FrameCache, key: SourceKey) -> Result<Box<dyn MediaReader>, String> {
     if is_still(path) {
         Ok(Box::new(still::StillReader::open(path, cache.clone(), key)?))
     } else {
         Ok(Box::new(gst_reader::GstReader::open(path, cache.clone(), key)?))
     }
+}
+
+/// Probes the file's duration in seconds for a new Timeline clip. Blocks while opening the source.
+pub fn clip_length(path: &Path) -> Result<f64, String> {
+    let reader = open(path, &FrameCache::new(0))?;
+    if is_still(path) { return Ok(vbash_core::timeline::STILL_LENGTH); }
+    reader.info().duration.filter(|&ns| ns > 0).map(|ns| ns as f64 / 1e9)
+        .ok_or_else(|| format!("{}: no duration reported", path.display()))
 }
 
 /// Nanoseconds as frames at [`crate::natives::audio::RATE`], to the nearest frame.

@@ -22,6 +22,7 @@ use gpui_kit::component::{
 use vbash_core::{
     def::Native,
     patch::{Edit, ModuleId, Quantize, COLUMNS, COLUMN_SLOT, MAX_MORPH, MORPH_SLOT, PATCH, SCENES, TAP_SLOT},
+    timeline::{Timeline, TIMELINE_KEY},
     warp::{self, WARP_KEY},
 };
 use vbash_engine::{EngineMsg, FrameBundle, Format, OscMessage, Stats};
@@ -34,6 +35,7 @@ use super::{
     output_window::{displays, OutputWindow},
     palette,
     patch_view::{binding_label, Devices, PatchView},
+    timeline::clip_options,
     APP_ID,
 };
 use crate::{midi::Midi, osc::OscListener, session::{Command, Session}, update::{self, Installer, Release}, watch::watch};
@@ -90,6 +92,8 @@ pub(super) struct VbashWindow {
     _watcher: Option<notify::RecommendedWatcher>,
     title: String,
     choosing: bool,
+    /// A pending clip picker must not apply to a different patch or to a module ID reused after undo.
+    patch_epoch: u64,
     morph_slider: Entity<SliderState>,
     _morph_changed: Subscription,
     /// A release newer than this build, once a check found one.
@@ -158,7 +162,12 @@ impl Owner for VbashWindow {
         if !matches!(&cmd, Command::Edit(Edit::SetParam { .. })) {
             self.inspector_generation = self.inspector_generation.wrapping_add(1);
         }
-        if let Err(error) = self.session.apply(cmd) { self.session.status = error; }
+        let replaces_patch = matches!(&cmd, Command::New | Command::Open(_) | Command::Undo | Command::Redo);
+        match self.session.apply(cmd) {
+            Ok(()) if replaces_patch => self.patch_epoch = self.patch_epoch.wrapping_add(1),
+            Ok(()) => (),
+            Err(error) => self.session.status = error,
+        }
         if reload_library {
             self.panes.reload_library(&self.session.registry.entries, cx);
         }
@@ -179,6 +188,65 @@ impl Owner for VbashWindow {
                 if let Some(value) = file { this.send(Command::Edit(Edit::SetSetting { module, key, value }), window, cx); }
             });
         }).detach();
+    }
+
+    fn pick_timeline_clip(&mut self, module: ModuleId, lane: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choosing { return; }
+        let sources = match self.session.timeline_sources(module, lane) {
+            Ok(sources) => sources,
+            Err(error) => {
+                self.session.status = error;
+                self.follow_up(window, cx);
+                return;
+            }
+        };
+        self.choosing = true;
+        let epoch = self.patch_epoch;
+        let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title(format!("Append clip to Lane {}", lane + 1));
+        if let Some(dir) = &self.session.file_dir { dialog = dialog.set_directory(dir); }
+        cx.spawn_in(window, async move |this, cx| {
+            let result = if let Some(file) = dialog.pick_file().await {
+                Some(cx.background_executor().spawn(async move {
+                    let path = file.path();
+                    let name = path.to_str().ok_or("The clip's path is not valid UTF-8")?.to_owned();
+                    let length = vbash_engine::reader::clip_length(path)?;
+                    let lengths = sources.into_iter().map(|(key, source)| {
+                        let length = if source == path { length } else { vbash_engine::reader::clip_length(&source)? };
+                        Ok((key, length))
+                    }).collect::<Result<_, String>>()?;
+                    Ok::<_, String>(Command::AppendTimelineClip { module, lane, path: name, length, lengths })
+                }).await)
+            } else { None };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.choosing = false;
+                if this.patch_epoch != epoch || this.session.patch.module(module).is_none() { return; }
+                match result {
+                    Some(Ok(cmd)) => this.send(cmd, window, cx),
+                    Some(Err(error)) => {
+                        this.session.status = error;
+                        this.follow_up(window, cx);
+                    }
+                    None => (),
+                }
+            });
+        }).detach();
+    }
+
+    fn timeline_clip_options(&mut self, module: ModuleId, lane: usize, clip: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = self.session.patch.module(module) else { return };
+        let setting = m.setting(TIMELINE_KEY).to_owned();
+        let timeline = Timeline::parse(&setting);
+        let (view, epoch) = (cx.weak_entity(), self.patch_epoch);
+        clip_options(timeline, lane, clip, window, cx, move |timeline, window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                if this.patch_epoch == epoch && this.session.patch.module(module).is_some_and(|m| m.setting(TIMELINE_KEY) == setting) {
+                    this.send(Command::Edit(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value: timeline.to_setting() }), window, cx);
+                } else {
+                    this.session.status = "The timeline changed while editing clip options".into();
+                    this.follow_up(window, cx);
+                }
+            });
+        });
     }
 }
 
@@ -221,7 +289,7 @@ impl VbashWindow {
             _pane_closed: pane_closed, inspector_generation: 0, outputs: Vec::new(),
             devices: Devices::default(), devices_for: None, audio_inputs: Vec::new(),
             stats: Stats::default(), recording_since: None, record_from_start: false, midi: None, last_midi: None, osc: None, osc_bound: 0, osc_tx: None,
-            last_osc: None, _watcher: None, title: String::new(), choosing: false,
+            last_osc: None, _watcher: None, title: String::new(), choosing: false, patch_epoch: 0,
             morph_slider, _morph_changed: morph_changed,
             update: None, update_progress: None, checking_update: false, update_file: None };
         this.follow_up(window, cx);
@@ -730,7 +798,7 @@ impl VbashWindow {
         if recording { record = record.danger(); }
         let record_from_start = Checkbox::new("record-from-start").small().flex_none().label("From start")
             .accessibility_label("Record from start").checked(self.record_from_start).disabled(recording)
-            .tooltip("When Record is pressed, restart each Media module at its loop-in point (or the beginning)")
+            .tooltip("When Record is pressed, restart each Timeline at its loop-in point (or the beginning)")
             .on_change(cx.listener(|this, checked: &bool, _, cx| this.set_record_from_start(*checked, cx)));
         let learning = session.learning;
         let learn_text = session.learn.and_then(|(module, slot)| {

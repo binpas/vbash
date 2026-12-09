@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use serde::{Deserialize, Serialize};
 
 use crate::def::{ModuleDef, Native, PortKind};
+use crate::timeline::{Timeline, TIMELINE_KEY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ModuleId(pub u32);
@@ -466,7 +467,8 @@ impl Patch {
     pub fn from_json(text: &str, lookup: impl Fn(&str) -> Option<Arc<ModuleDef>>) -> Result<Patch, String> {
         let probe: VersionProbe = serde_json::from_str(text).map_err(|e| format!("Invalid patch file: {e}"))?;
         if probe.version != 1 { return Err(format!("Unsupported patch version {}", probe.version)); }
-        let wire: WirePatch = serde_json::from_str(text).map_err(|e| format!("Invalid patch file: {e}"))?;
+        let mut wire: WirePatch = serde_json::from_str(text).map_err(|e| format!("Invalid patch file: {e}"))?;
+        wire.modules.iter_mut().for_each(migrate_media);
         let mut unknown: Vec<&str> = wire.modules.iter().filter(|m| lookup(&m.kind).is_none()).map(|m| m.kind.as_str()).collect();
         if !unknown.is_empty() {
             unknown.sort_unstable();
@@ -484,7 +486,7 @@ impl Patch {
             }).collect();
             let settings = w.settings.iter().filter(|(k, _)| def.settings.iter().any(|s| &s.key == *k))
                 .map(|(k, v)| (k.clone(), v.clone())).collect();
-            // The def's id, not the file's kind, so renamed modules (movie → media) save under their new name.
+            // The def's id, not the file's kind, so a module whose kind has another name now saves under it.
             patch.modules.push(Module { id: ModuleId(w.id), kind: def.id.clone(), def, values, settings, position: w.position,
                 collapsed: w.collapsed });
         }
@@ -556,6 +558,15 @@ fn is_default_bpm(v: &f32) -> bool { *v == DEFAULT_BPM }
 struct WireScene {
     slot: usize,
     values: BTreeMap<String, BTreeMap<String, f32>>,
+}
+
+/// Media (Movie before it played audio files) became the Timeline: its file is the timeline's one clip, and its
+/// params, jacks, loop range and bindings keep their names.
+fn migrate_media(module: &mut WireModule) {
+    if module.kind != "media" && module.kind != "movie" { return; }
+    module.kind = "timeline".into();
+    let timeline = Timeline::single(&module.settings.remove("path").unwrap_or_default()).to_setting();
+    if !timeline.is_empty() { module.settings.insert(TIMELINE_KEY.into(), timeline); }
 }
 
 #[derive(Serialize, Deserialize)]

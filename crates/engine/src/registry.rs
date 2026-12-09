@@ -116,9 +116,8 @@ impl Registry {
         defs
     }
 
-    /// The def of a module kind. `movie`, Media's name before it also played audio files, still finds it.
+    /// The def of a module kind by its current ID. Saved legacy IDs are migrated by `Patch::from_json`.
     pub fn get(&self, id: &str) -> Option<Arc<ModuleDef>> {
-        let id = if id == "movie" { "media" } else { id };
         self.entries.get(id).and_then(|e| e.def.clone())
     }
 
@@ -217,7 +216,56 @@ mod tests {
         let registry = Registry::builtins();
         assert!(registry.entries.values().all(|e| e.error.is_none()));
         assert_eq!(registry.entries.len(), BUILTIN.len() + natives::defs().len());
-        assert_eq!(registry.get("movie").unwrap().id, "media");
+    }
+
+    #[test]
+    fn legacy_media_patches_keep_their_file_range_cables_and_bindings() {
+        use vbash_core::patch::{Cable, MidiBinding, ModuleId, OscBinding, Patch};
+        use vbash_core::timeline::{Timeline, LOOP_KEY, TIMELINE_KEY};
+
+        let registry = Registry::builtins();
+        for kind in ["media", "movie"] {
+            assert!(registry.get(kind).is_none());
+            let original = r#"{
+                "version": 1,
+                "modules": [
+                    {"id": 1, "kind": "LEGACY", "params": {"speed": 2}, "settings": {"path": "/a clip.mp4", "loop": "0.5,2"}},
+                    {"id": 2, "kind": "output"},
+                    {"id": 3, "kind": "clock"},
+                    {"id": 4, "kind": "lfo"}
+                ],
+                "cables": [
+                    {"from":{"module":1,"port":"out"}, "to":{"module":2,"port":"in"}},
+                    {"from":{"module":1,"port":"sound"}, "to":{"module":2,"port":"audio"}},
+                    {"from":{"module":3,"port":"gate"}, "to":{"module":1,"port":"play"}},
+                    {"from":{"module":3,"port":"trigger"}, "to":{"module":1,"port":"restart"}},
+                    {"from":{"module":1,"port":"end"}, "to":{"module":4,"port":"rate"}}
+                ],
+                "midi": [{"channel":1,"cc":7,"module":1,"param":"speed"}],
+                "osc": [{"address":"/fit","module":1,"param":"fit"}]
+            }"#.replace("LEGACY", kind);
+            let read = |text: &str| Patch::from_json(text, |id| registry.get(id)).unwrap();
+            let patch = read(&original);
+            let (media, output, clock, lfo) = (ModuleId(1), ModuleId(2), ModuleId(3), ModuleId(4));
+            let module = patch.module(media).unwrap();
+            assert_eq!(module.kind, "timeline");
+            assert_eq!(Timeline::parse(module.setting(TIMELINE_KEY)), Timeline::single("/a clip.mp4"));
+            assert!(!module.settings.contains_key("path"));
+            assert_eq!(module.setting(LOOP_KEY), "0.5,2");
+            assert_eq!(module.values[0], 2.0);
+            assert_eq!(patch.cables, [
+                Cable { from: (media, 0), to: (output, 0) },
+                Cable { from: (media, 1), to: (output, 1) },
+                Cable { from: (clock, 1), to: (media, 0) },
+                Cable { from: (clock, 0), to: (media, 1) },
+                Cable { from: (media, 2), to: (lfo, 0) },
+            ]);
+            assert_eq!(patch.midi, [MidiBinding { channel: 1, cc: 7, module: media, slot: 0, relative: false }]);
+            assert_eq!(patch.osc, [OscBinding { address: "/fit".into(), module: media, slot: 1 }]);
+            let saved = patch.to_json();
+            assert!(saved.contains(r#""kind": "timeline""#));
+            assert_eq!(read(&saved).to_json(), saved);
+        }
     }
 
     #[test]

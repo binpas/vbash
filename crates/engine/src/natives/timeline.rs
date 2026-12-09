@@ -1,0 +1,529 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Timeline and Clip Bank share one sample-clocked transport. Decoder workers only follow clips near its head.
+
+use std::path::Path;
+
+use vbash_core::timeline::{Clip, Timeline, LANES};
+
+use super::{audio::RATE, SourceFrame, SourceModule};
+use crate::{gpu::{clear, Fit, Gpu, OutputTex}, reader::{FrameCache, MediaInfo, Prefetcher}, MediaAction, MediaState};
+
+const HZ: f64 = RATE as f64;
+const LOOKAHEAD: f64 = 0.25;
+const MIN_LOOP: f64 = 0.02;
+const TIME_EPSILON: f64 = 1e-10;
+const END: usize = 2;
+
+fn ns(seconds: f64) -> i64 { (seconds * 1e9).round() as i64 }
+fn seconds(ns: i64) -> f64 { ns as f64 / 1e9 }
+
+fn wrap_offset(offset: f64, period: f64) -> f64 {
+    let phase = offset.rem_euclid(period);
+    if period - phase < TIME_EPSILON { 0.0 } else { phase }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Range { start: f64, end: Option<f64> }
+
+impl Range {
+    fn parse(setting: &str) -> Self {
+        let (start, end) = setting.split_once(',').unwrap_or_default();
+        let start = start.parse::<f64>().ok().filter(|s| s.is_finite()).unwrap_or_default().max(0.0);
+        let end = end.parse::<f64>().ok().filter(|s| s.is_finite()).map(|s| s.max(0.0));
+        Self { start, end }
+    }
+
+    fn within(self, duration: Option<f64>) -> Self {
+        let end = self.end.map(|end| duration.map_or(end, |d| d.min(end)));
+        if end.or(duration).is_some_and(|end| end - self.start < MIN_LOOP) { Self::default() }
+        else { Self { start: self.start, end } }
+    }
+
+    fn contains(self, at: f64) -> bool { at >= self.start && self.end.is_none_or(|end| at < end) }
+
+    fn advance(self, at: f64, distance: f64) -> (f64, bool) {
+        let to = at + distance;
+        match self.end.filter(|&end| to >= end - TIME_EPSILON && end > self.start) {
+            Some(end) => (self.start + wrap_offset(to - end, end - self.start), true),
+            None => (to, false),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    start: f64,
+    /// Placement end, which may include silent/transparent time beyond a non-looped source.
+    end: f64,
+    source_in: f64,
+    source_out: f64,
+    speed: f64,
+    looping: bool,
+}
+
+impl Span {
+    fn new(clip: &Clip, info: Option<&MediaInfo>, bpm: f32) -> Self {
+        let start = clip.start_at(bpm);
+        let source_in = clip.offset.max(0.0);
+        let file_end = info.and_then(|info| info.duration).map_or(f64::INFINITY, seconds);
+        let source_out = clip.source_out.unwrap_or(file_end).min(file_end).max(source_in);
+        let speed = clip.rate();
+        let end = if clip.length.is_some() { clip.end_at(bpm).expect("explicit length") }
+            else { start + (source_out - source_in) / speed };
+        Self { start, end, source_in, source_out, speed, looping: clip.loop_source && source_out.is_finite() && source_out > source_in }
+    }
+
+    fn active_end(self) -> f64 {
+        if self.looping { self.end }
+        else { self.end.min(self.start + (self.source_out - self.source_in) / self.speed) }
+    }
+
+    fn intersects(self, from: f64, to: f64) -> bool {
+        self.start <= to + TIME_EPSILON && from.max(self.start) < self.active_end()
+    }
+
+    fn source_at(self, at: f64) -> f64 {
+        let offset = (at - self.start).max(0.0) * self.speed;
+        self.source_in + if self.looping { wrap_offset(offset, self.source_out - self.source_in) } else { offset }
+    }
+
+    fn crossed_source_loop(self, from: f64, to: f64) -> bool {
+        if !self.looping { return false; }
+        let period = (self.source_out - self.source_in) / self.speed;
+        let lap = |at: f64| ((at - self.start + TIME_EPSILON) / period).floor();
+        lap(from) != lap(to)
+    }
+}
+
+#[derive(Default)]
+struct ClipRead {
+    worker: Option<Prefetcher>,
+    info: Option<MediaInfo>,
+    error: Option<String>,
+    texture: Option<OutputTex>,
+    shown: Option<(i64, i64)>,
+    asked: Option<i64>,
+}
+
+impl ClipRead {
+    fn activate(&mut self, path: &str, cache: &FrameCache, wanted: bool) {
+        if !wanted {
+            self.worker = None;
+            self.texture = None;
+            self.invalidate_picture();
+        } else if self.worker.is_none() && self.error.is_none() {
+            match Prefetcher::spawn(Path::new(path), cache) {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => self.error = Some(error),
+            }
+        }
+        if let Some(worker) = &self.worker {
+            if self.info.is_none() { self.info = worker.info(); }
+            if self.error.is_none() { self.error = worker.error(); }
+        }
+    }
+
+    fn invalidate_picture(&mut self) { self.shown = None; self.asked = None; }
+
+    fn video_time(&self, at: f64) -> i64 {
+        let at = ns(at);
+        self.info.as_ref().and_then(|i| i.duration).map_or(at, |duration| at.min((duration - 1).max(0)))
+    }
+
+    fn prefetch(&self, video: Option<(f64, f64)>, audio: f64, audio_lead: f64, prime: Option<f64>) {
+        let (Some(worker), Some(info)) = (&self.worker, &self.info) else { return };
+        if let Some((at, ahead)) = video.filter(|_| info.video.is_some()) {
+            let time = self.video_time(at);
+            let end = self.video_time(at + ahead);
+            worker.want(time, end.saturating_sub(time));
+            if let Some(target) = prime { worker.prime_video(self.video_time(target)); }
+        }
+        if info.audio {
+            worker.want_audio_span(ns(audio), ns(audio_lead));
+            if let Some(target) = prime { worker.prime_audio(ns(target)); }
+        }
+    }
+
+    /// Whether the requested picture has arrived, not just a hold of the last picture in the same clip.
+    fn picture(&mut self, gpu: &Gpu, position: f64, opacity: f32, allow_hold: bool) -> (Option<&OutputTex>, bool) {
+        let (Some(worker), Some(info)) = (&self.worker, &self.info) else { return (None, false) };
+        if info.video.is_none() || opacity == 0.0 { return (None, true); }
+        let at = self.video_time(position);
+        if self.shown.is_some_and(|(start, end)| (start..end).contains(&at)) {
+            self.asked = Some(at);
+            return (self.texture.as_ref(), true);
+        }
+        let hold = allow_hold && self.asked.is_some_and(|prev| at >= prev)
+            && self.shown.is_some_and(|(_, end)| at.saturating_sub(end) <= ns(LOOKAHEAD));
+        self.asked = Some(at);
+        let Some(frame) = worker.frame(at) else {
+            if !hold { self.shown = None; }
+            return (self.texture.as_ref().filter(|_| hold), false);
+        };
+        let size = [frame.width, frame.height];
+        if self.texture.as_ref().is_none_or(|t| t.size != size) { self.texture = Some(OutputTex::upload(&gpu.device, size)); }
+        if let Some(texture) = &self.texture { texture.write_rgba(&gpu.queue, &frame.rgba, frame.width * 4); }
+        self.shown = Some((frame.pts, frame.end()));
+        (self.texture.as_ref(), true)
+    }
+
+    fn audio_ready(&self, position: f64) -> bool {
+        self.info.as_ref().is_some_and(|i| !i.audio || self.worker.as_ref().is_some_and(|r| r.audio_ready(ns(position))))
+    }
+}
+
+/// Warm just the next clip beyond the immediate audio span; dense edits don't open a worker for every future cut.
+fn next_clip(clips: &[Clip], reads: &[ClipRead], last: f64, horizon: f64, bpm: f32) -> Option<usize> {
+    clips.iter().zip(reads).enumerate().filter_map(|(index, (clip, read))| {
+        let span = Span::new(clip, read.info.as_ref(), bpm);
+        (span.start > last && span.intersects(last, horizon)).then_some((index, span.start))
+    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(index, _)| index)
+}
+
+#[derive(Clone, Copy)]
+enum Jump { Seek(f64), Restart }
+
+/// The interval of the current audio block, whose endpoint is the shown picture.
+#[derive(Clone, Copy)]
+struct Block {
+    start: f64,
+    step: f64,
+    range: Range,
+    bpm: f32,
+}
+
+/// The same player serves a whole Timeline or one Clip Bank pad.
+pub(super) struct Player {
+    timeline: Timeline,
+    readers: [Vec<ClipRead>; LANES],
+    playing: [Option<usize>; LANES],
+    active: [Option<usize>; LANES],
+    pos: f64,
+    duration: Option<f64>,
+    markers: Range,
+    manual_play: bool,
+    restart_held: bool,
+    jump: Option<Jump>,
+    waiting: bool,
+    block: Option<Block>,
+    scratch: Vec<[f32; 2]>,
+}
+
+impl Player {
+    pub(super) fn new(timeline: Timeline) -> Self {
+        let mut player = Self {
+            timeline: Timeline::default(), readers: std::array::from_fn(|_| Vec::new()), active: [None; LANES],
+            playing: [None; LANES], pos: 0.0, duration: None, markers: Range::default(), manual_play: true, restart_held: false,
+            jump: Some(Jump::Restart), waiting: false, block: None, scratch: Vec::new(),
+        };
+        player.set_timeline(timeline);
+        player
+    }
+
+    fn range(&self) -> Range { self.markers.within(self.duration) }
+
+    fn discontinuity(&mut self) {
+        self.active.fill(None);
+        self.playing.fill(None);
+        self.waiting = true;
+        for read in self.readers.iter_mut().flatten() { read.invalidate_picture(); }
+    }
+
+    fn extent(&self, bpm: f32) -> Option<f64> {
+        self.timeline.lanes.iter().zip(&self.readers).flat_map(|(lane, readers)| lane.clips.iter().zip(readers))
+            .try_fold(0.0_f64, |end, (clip, read)| {
+                let clip_end = Span::new(clip, read.info.as_ref(), bpm).end;
+                clip_end.is_finite().then(|| end.max(clip_end))
+            }).filter(|d| *d > 0.0)
+    }
+}
+
+impl SourceModule for Player {
+    fn prepare(&mut self, frame: &SourceFrame<'_>, encoder: &mut wgpu::CommandEncoder, values: &[f32],
+        inputs: &[Option<f32>], out: &OutputTex, controls: &mut [f32]) -> Result<(), String> {
+        let gpu = frame.gpu;
+        controls.fill(0.0);
+        clear(encoder, &out.view, 0.0);
+        self.block = None;
+        let gate = inputs[0].is_none_or(|input| input >= 0.5);
+        let restart = inputs[1].is_some_and(|input| input >= 0.5);
+        let rising = restart && !self.restart_held;
+        self.restart_held = restart;
+        let speed = f64::from(values[0].clamp(0.0, 4.0));
+        let run = self.manual_play && gate && speed >= 0.01;
+        let step = if run { speed / HZ } else { 0.0 };
+        let distance = step * frame.samples as f64;
+        self.duration = self.extent(frame.bpm);
+        let markers = self.range();
+        // Record from start may raise the connected Restart jack one frame after the explicit rewind.
+        if rising && self.jump.is_none() && self.pos != markers.start {
+            self.jump = Some(Jump::Restart);
+        }
+        let jump = self.jump.take();
+        if let Some(jump) = jump {
+            self.pos = match jump {
+                Jump::Restart => markers.start,
+                Jump::Seek(at) => self.duration.map_or(at, |d| at.min((d - 1e-9).max(0.0))),
+            };
+            self.discontinuity();
+        }
+        let mut play = markers;
+        play.end = play.end.or(self.duration);
+        if run && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(); }
+
+        // Keep the current block's clips (including both sides of a wrap) and a bounded set of upcoming clips.
+        let lead = if run { distance + LOOKAHEAD * speed } else { 0.0 };
+        let ahead = self.pos + lead;
+        let near_loop = run && play.end.is_some_and(|end| ahead >= end);
+        let loop_ahead = play.end.map_or(play.start, |end| play.start + (ahead - end).max(0.0));
+        let loop_last = play.end.map_or(play.start, |end| play.start + (self.pos + distance - end).max(0.0));
+        let before_out = |to: f64| play.end.map_or(to, |end| to.min(end - 1e-9));
+        let last = before_out(self.pos + distance).max(self.pos);
+        for (lane, reads) in self.timeline.lanes.iter().zip(&mut self.readers) {
+            let next = next_clip(&lane.clips, reads, last, before_out(ahead), frame.bpm);
+            let on_wrap = near_loop.then(|| next_clip(&lane.clips, reads, loop_last, before_out(loop_ahead), frame.bpm)).flatten();
+            for (i, (clip, read)) in lane.clips.iter().zip(reads).enumerate() {
+                let span = Span::new(clip, read.info.as_ref(), frame.bpm);
+                let near = span.intersects(self.pos, last) || Some(i) == next || Some(i) == on_wrap
+                    || (near_loop && span.intersects(play.start, before_out(loop_last)));
+                read.activate(&clip.path, frame.cache, near);
+            }
+        }
+        self.duration = self.extent(frame.bpm);
+        let updated = self.range();
+        if matches!(jump, Some(Jump::Restart)) && markers.start != updated.start {
+            self.pos = updated.start;
+            self.jump = Some(Jump::Restart);
+        }
+        play = Range { start: updated.start, end: updated.end.or(self.duration) };
+        if run && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(); }
+        if !run && self.waiting && let Some(duration) = self.duration {
+            self.pos = self.pos.min((duration - 1e-9).max(0.0));
+        }
+        let from = self.pos;
+        let advancing = run && !frame.hold && !self.waiting;
+        let (to, wrapped) = if advancing { play.advance(from, distance) } else { (from, false) };
+        self.pos = to;
+        if advancing { self.block = Some(Block { start: from, step, range: play, bpm: frame.bpm }); }
+        controls[END] = f32::from(u8::from(wrapped));
+
+        let fit = Fit::from_choice(values[1]);
+        let checking_preroll = self.waiting || frame.hold;
+        let mut ready = self.jump.is_none();
+        let mut error = None;
+        for (lane_n, (lane, reads)) in self.timeline.lanes.iter().zip(&mut self.readers).enumerate().rev() {
+            let opacity = lane.opacity.clamp(0.0, 1.0);
+            // Last start wins if a tempo change makes two beat-pinned placements overlap.
+            let mut selected = None;
+            for (i, (clip, read)) in lane.clips.iter().zip(reads.iter()).enumerate() {
+                let span = Span::new(clip, read.info.as_ref(), frame.bpm);
+                if span.intersects(to, to) && selected.is_none_or(|(_, previous): (usize, Span)| span.start >= previous.start) {
+                    selected = Some((i, span));
+                }
+                if read.worker.is_none() { continue; }
+                let loop_target = (near_loop && span.intersects(play.start, loop_ahead)).then(|| play.start.max(span.start));
+                let next = to.max(span.start);
+                let Some(main) = (next < span.active_end() && next - to <= lead).then_some(next).or(loop_target) else { continue };
+                let before = from.max(span.start);
+                let audio = if before < span.active_end() && before - from <= lead { before } else { main };
+                let (source, audio) = (span.source_at(main), span.source_at(audio));
+                let trim_range = (span.source_out - audio) / span.speed;
+                let trim_target = (span.looping && trim_range <= lead).then_some(span.source_in);
+                let global_first = play.end.is_some_and(|end| end - from <= trim_range);
+                let loop_target = loop_target.map(|p| span.source_at(p));
+                let prime = if global_first { loop_target.or(trim_target) } else { trim_target.or(loop_target) };
+                let prime = prime.filter(|&p| (audio - p).abs() > 1e-9);
+                // Do not ask the video decoder past the trim, even if its lead extends beyond it.
+                let video_ahead = if run { ((span.source_out - source) - 1e-9).clamp(0.0, LOOKAHEAD) } else { 0.0 };
+                read.prefetch((opacity > 0.0).then_some((source, video_ahead)), audio, 0.12 * speed * span.speed, prime);
+            }
+            let previous = self.active[lane_n];
+            self.active[lane_n] = selected.map(|(i, _)| i);
+            let playing = selected.filter(|_| advancing).map(|(i, _)| i);
+            let started = playing.is_some() && (self.playing[lane_n] != playing || wrapped);
+            self.playing[lane_n] = playing;
+            let base = 3 + 3 * lane_n;
+            if let Some(ports) = controls.get_mut(base..base + 3) {
+                ports.copy_from_slice(&[f32::from(u8::from(playing.is_some())), f32::from(u8::from(started)),
+                    selected.map_or(0.0, |(i, _)| (i + 1) as f32)]);
+            }
+            let Some((i, span)) = selected else { continue };
+            let read = &mut reads[i];
+            if let Some(failure) = &read.error {
+                if error.is_none() { error = Some(failure.clone()); }
+                ready &= !frame.hold;
+                continue;
+            }
+            let source = span.source_at(to);
+            let audio_ready = !checking_preroll || read.audio_ready(source);
+            let continuous = !wrapped && previous == Some(i) && !span.crossed_source_loop(from, to);
+            let (texture, exact) = read.picture(gpu, source, opacity, continuous);
+            if let Some(texture) = texture { gpu.blitter.layer(encoder, texture, out.target(), fit, opacity); }
+            ready &= exact && audio_ready;
+        }
+        if frame.hold || self.waiting { self.waiting = !ready; }
+        error.map_or(Ok(()), Err)
+    }
+
+    fn sound(&mut self, out: &mut [[f32; 2]]) {
+        out.fill([0.0; 2]);
+        let Some(block) = self.block else { return };
+        for (lane, reads) in self.timeline.lanes.iter().zip(&self.readers) {
+            let scratch = &mut self.scratch;
+            audio_segments(&lane.clips, reads, block, out.len(), |part, read, source, span| {
+                let Some(reader) = read.worker.as_ref().filter(|_| read.info.as_ref().is_some_and(|info| info.audio)) else { return };
+                mix(scratch, &mut out[part], source, span.source_out, block.step * HZ * span.speed,
+                    |at, samples| { reader.audio(at, samples); });
+            });
+        }
+    }
+
+    fn restart(&mut self) { self.manual_play = true; self.jump = Some(Jump::Restart); }
+
+    fn restarted(&self) -> bool { !self.waiting && self.jump.is_none() }
+
+    fn media_action(&mut self, action: MediaAction) {
+        match action {
+            MediaAction::SetPlaying(play) => self.manual_play = play,
+            MediaAction::Seek(at) if at.is_finite() => self.jump = Some(Jump::Seek(at.max(0.0))),
+            MediaAction::Seek(_) => (),
+            MediaAction::Restart => self.restart(),
+        }
+    }
+
+    fn set_media_loop(&mut self, setting: &str) { self.markers = Range::parse(setting); }
+
+    fn set_timeline(&mut self, timeline: Timeline) {
+        let mut changed = false;
+        for (k, reads) in self.readers.iter_mut().enumerate() {
+            let clips = timeline.lanes.get(k).map_or(&[][..], |lane| lane.clips.as_slice());
+            let old = self.timeline.lanes.get(k).map_or(&[][..], |lane| lane.clips.as_slice());
+            changed |= clips != old;
+            reads.resize_with(clips.len(), ClipRead::default);
+            for (i, (read, clip)) in reads.iter_mut().zip(clips).enumerate() {
+                if old.get(i).is_none_or(|old| old.path != clip.path) { *read = ClipRead::default(); }
+            }
+        }
+        self.timeline = timeline;
+        if changed { self.discontinuity(); }
+    }
+
+    fn media_state(&self) -> Option<MediaState> {
+        if self.readers.iter().all(Vec::is_empty) { return None; }
+        let range = self.range();
+        Some(MediaState { position: self.pos, duration: self.duration, playing: self.manual_play,
+            loop_start: range.start, loop_end: range.end })
+    }
+}
+
+/// Visit contiguous spans of source samples on a lane, skipping gaps. Cut at every clip, trim or timeline wrap.
+fn audio_segments(clips: &[Clip], reads: &[ClipRead], block: Block, len: usize,
+    mut visit: impl FnMut(std::ops::Range<usize>, &ClipRead, f64, Span))
+{
+    let mut i = 0;
+    while i < len {
+        let (at, _) = block.range.advance(block.start, i as f64 * block.step);
+        let mut until = block.range.end.unwrap_or(f64::INFINITY);
+        let mut selected = None;
+        for (clip, read) in clips.iter().zip(reads) {
+            let span = Span::new(clip, read.info.as_ref(), block.bpm);
+            if at < span.start { until = until.min(span.start); }
+            else if span.intersects(at, at) && selected.is_none_or(|(old, _): (Span, &ClipRead)| span.start >= old.start) {
+                selected = Some((span, read));
+            }
+        }
+        if let Some((span, read)) = selected {
+            let source = span.source_at(at);
+            until = until.min(span.active_end()).min(at + (span.source_out - source) / span.speed);
+            let count = block_count(at, until, block.step, len - i);
+            visit(i..i + count, read, source, span);
+            i += count;
+        } else {
+            i += block_count(at, until, block.step, len - i);
+        }
+    }
+}
+
+/// Count samples strictly before a boundary, ignoring round-off on a sample-aligned cut.
+fn block_count(at: f64, until: f64, step: f64, limit: usize) -> usize {
+    (((until - at) / step - 1e-7).ceil() as usize).clamp(1, limit)
+}
+
+fn mix(scratch: &mut Vec<[f32; 2]>, out: &mut [[f32; 2]], source: f64, source_out: f64, rate: f64,
+    mut read: impl FnMut(i64, &mut [[f32; 2]]))
+{
+    let limit = (source_out * HZ - 1e-7).ceil();
+    let sample = source * HZ;
+    if (rate - 1.0).abs() < 1e-9 {
+        // Sample-aligned 1x blocks read straight through without interpolation or clock jitter.
+        let first = sample.round();
+        let count = ((limit - first) as usize).min(out.len());
+        if count == 0 { return; }
+        scratch.resize(count, [0.0; 2]);
+        read(ns(first / HZ), scratch);
+        for (dst, src) in out.iter_mut().zip(scratch.iter()) { dst[0] += src[0]; dst[1] += src[1]; }
+    } else {
+        let first = sample.floor();
+        let phase = sample - first;
+        let count = (phase + (out.len() - 1) as f64 * rate).floor() as usize + 2;
+        let count = count.min(((limit - first) as usize).max(1));
+        scratch.resize(count, [0.0; 2]);
+        read(ns(first / HZ), scratch);
+        for (i, dst) in out.iter_mut().enumerate() {
+            let p = phase + i as f64 * rate;
+            let a = (p as usize).min(count - 1);
+            let b = (a + 1).min(count - 1);
+            let x = p.fract() as f32;
+            for (channel, dst) in dst.iter_mut().enumerate() {
+                *dst += (scratch[b][channel] - scratch[a][channel]).mul_add(x, scratch[a][channel]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_crosses_a_source_loop_timeline_out_and_a_gap_in_one_block() {
+        let mut clip = Clip::new("tone".into());
+        clip.start = 0.25;
+        clip.start_beat = Some(1.0);
+        clip.offset = 1.0 / HZ;
+        clip.source_out = Some(3.0 / HZ);
+        clip.length = Some(10.0 / HZ);
+        clip.loop_source = true;
+        let block = Block {
+            start: 0.5 + 1.0 / HZ,
+            step: 1.0 / HZ,
+            range: Range { start: 0.5 - 1.0 / HZ, end: Some(0.5 + 4.0 / HZ) },
+            bpm: 120.0,
+        };
+        let mut out = [[0.0; 2]; 7];
+        let mut scratch = Vec::new();
+        audio_segments(&[clip], &[ClipRead::default()], block, out.len(), |part, _, source, span| {
+            mix(&mut scratch, &mut out[part], source, span.source_out, 1.0, ramp);
+        });
+        assert_eq!(out, [[2.0, -2.0], [1.0, -1.0], [2.0, -2.0], [0.0; 2], [1.0, -1.0], [2.0, -2.0], [1.0, -1.0]]);
+    }
+
+    #[test]
+    fn rate_change_interpolates_both_channels_without_reading_past_out() {
+        let mut out = [[1.0; 2]; 4];
+        mix(&mut Vec::new(), &mut out, 0.5 / HZ, 2.0 / HZ, 0.4, ramp);
+        for ([l, r], sample) in out.into_iter().zip([0.5, 0.9, 1.0, 1.0]) {
+            assert!((l - (1.0 + sample)).abs() < 1e-6);
+            assert!((r - (1.0 - sample)).abs() < 1e-6);
+        }
+    }
+
+    fn ramp(at: i64, out: &mut [[f32; 2]]) {
+        let first = (seconds(at) * HZ).round() as usize;
+        for (index, sample) in out.iter_mut().enumerate() {
+            let value = (first + index) as f32;
+            *sample = [value, -value];
+        }
+    }
+}

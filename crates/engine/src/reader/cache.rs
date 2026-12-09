@@ -26,8 +26,8 @@ impl SourceKey {
     }
 }
 
-/// The cache's budget unless the caller picks one: about 64 frames of 1080p.
-pub const DEFAULT_BUDGET: usize = 512 << 20;
+/// The cache's budget unless the caller picks one: about 129 frames of 1080p.
+pub const DEFAULT_BUDGET: usize = 1 << 30;
 
 /// Decoded frames by source and time. Clones share one cache.
 #[derive(Clone)]

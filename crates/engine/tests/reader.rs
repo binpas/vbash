@@ -132,4 +132,44 @@ fn the_prefetcher_fills_its_window_without_blocking() {
     assert!(prefetcher.info().is_some_and(|info| info.video.is_some()));
     // Nothing far ahead was decoded.
     assert!(prefetcher.frame(SECOND * 5 / 2).is_none());
+
+    prefetcher.want(10 * SECOND, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let last = loop {
+        if let Some(frame) = prefetcher.frame(10 * SECOND) { break frame; }
+        assert!(Instant::now() < deadline, "last frame not ready: {:?}", prefetcher.error());
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(last.pts, sequential().last().unwrap().0);
+}
+
+#[test]
+#[ignore = "needs gop.mp4 and GStreamer plugins"]
+fn priming_a_loop_in_keeps_sound_on_both_sides_of_the_jump() {
+    let reader = Prefetcher::spawn(&fixture(), &FrameCache::new(DEFAULT_BUDGET)).unwrap();
+    let (from, to) = (SECOND * 2, SECOND / 4);
+    reader.want_audio_span(from, SECOND);
+    reader.prime_audio(to);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut fast = [[0.0; 2]; 256];
+    while !reader.audio_ready(from) || !reader.audio_ready(to)
+        || !reader.audio(from + SECOND * 9 / 10, &mut fast)
+        || !reader.audio(to + SECOND * 7 / 10, &mut fast)
+    {
+        assert!(Instant::now() < deadline, "sound not ready: {:?}", reader.error());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut tail = [[0.0; 2]; 256];
+    let mut head = [[0.0; 2]; 256];
+    assert!(reader.audio(from, &mut tail));
+    assert!(reader.audio(to, &mut head));
+    assert!(head.iter().any(|[l, _]| l.abs() > 0.1));
+    assert!(tail.iter().any(|[l, _]| l.abs() > 0.1));
+
+    reader.want_audio(to);
+    let mut after_jump = [[0.0; 2]; 256];
+    assert!(reader.audio(to, &mut after_jump));
+    assert_eq!(after_jump, head, "the jump uses the same buffered samples");
+    assert!(reader.audio(from, &mut after_jump));
+    assert_eq!(after_jump, tail, "the old window is still available to finish mixing the wrap");
 }

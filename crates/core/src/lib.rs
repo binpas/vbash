@@ -6,4 +6,5 @@
 pub mod def;
 pub mod graph;
 pub mod patch;
+pub mod timeline;
 pub mod warp;

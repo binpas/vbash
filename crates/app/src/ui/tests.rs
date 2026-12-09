@@ -349,6 +349,12 @@ fn built_in_faceplates_align_controls_and_keep_patch_points_inside_the_plate(cx:
                 }
 
                 if !collapsed {
+                    if def.native() == Some(vbash_core::def::Native::Timeline) {
+                        for lane in 0..vbash_core::timeline::LANES {
+                            let key = gpui_kit::SharedString::from(format!("timeline-lane-{id}-{lane}"));
+                            inside(&key, window.find(key.clone()));
+                        }
+                    }
                     let slot_center = |slot, prefix| {
                         let key = gpui_kit::SharedString::from(format!("{prefix}-{id}-{slot}"));
                         inside(&key, window.find(key.clone()))

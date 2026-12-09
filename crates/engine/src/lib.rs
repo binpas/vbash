@@ -70,17 +70,17 @@ impl Tempo {
     }
 }
 
-/// A live command for a Media module; it does not change the saved patch.
+/// A live command for a timeline transport or active pad; it does not change the saved patch.
 #[derive(Clone, Copy, Debug)]
 pub enum MediaAction {
     /// Jump to the loop start and play.
     Restart,
     SetPlaying(bool),
-    /// File position in seconds.
+    /// Transport position in seconds.
     Seek(f64),
 }
 
-/// The current transport of a timed Media source. Times are in seconds.
+/// The current Timeline transport. Times are in seconds.
 #[derive(Clone, Copy, Debug)]
 pub struct MediaState {
     pub position: f64,
@@ -88,7 +88,7 @@ pub struct MediaState {
     /// The manual play state; the Play gate and Speed can still hold playback.
     pub playing: bool,
     pub loop_start: f64,
-    /// None means the end of the file.
+    /// None means the end of the timeline.
     pub loop_end: Option<f64>,
 }
 
@@ -106,8 +106,7 @@ pub enum EngineMsg {
     /// The audio input: a device name, empty for the default input, or "System output".
     SetAudioDevice(String),
     StartRecording(PathBuf),
-    /// Rewinds every movie and starts recording on the frame they all show their beginning again,
-    /// at most a second later.
+    /// Rewinds file transports and starts recording when the first picture and sound are ready.
     StartRecordingFromStart(PathBuf),
     StopRecording,
     /// A MIDI message for MIDI modules.
@@ -130,7 +129,7 @@ pub struct FrameBundle {
     pub previews: Vec<(PortKey, image::RgbaImage)>,
     /// Every control output's value this frame, for the panels' meters and jack lights.
     pub controls: Vec<(PortKey, f32)>,
-    /// Current playheads and loop bounds for timed Media sources.
+    /// Current playheads and loop bounds for Timeline modules.
     pub media: Vec<(ModuleId, MediaState)>,
     pub stats: Stats,
     pub events: Vec<EngineEvent>,
@@ -206,7 +205,7 @@ impl Engine {
         let thread = std::thread::Builder::new().name("vbash-engine".into()).spawn(move || {
             let fatal = frames_tx.clone();
             // A cold plugin registry takes seconds to scan (much longer on Windows), so it happens here,
-            // not before the window opens. Media modules and recording need it; the rest runs without.
+            // not before the window opens. File readers, cameras and recording need it; the rest runs without.
             if let Err(error) = gstreamer::init() {
                 let _ = fatal.send_blocking(FrameBundle { outputs: Vec::new(), main_preview: None, previews: Vec::new(),
                     controls: Vec::new(), media: Vec::new(),

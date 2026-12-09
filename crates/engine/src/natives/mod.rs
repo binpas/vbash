@@ -10,13 +10,16 @@ pub mod lfo;
 pub mod media;
 pub mod midi;
 pub mod osc;
+pub mod timeline;
 
 use std::collections::BTreeMap;
 
 use vbash_core::def::{clip_key, Body, Category, ModuleDef, Native, ParamDef, PortDef, PortKind, Scale, SettingDef, SettingKind, CLIPS};
+use vbash_core::timeline::{Timeline, LANES, LOOP_KEY, TIMELINE_KEY};
 use vbash_core::warp::WARP_KEY;
 
 use crate::gpu::{Gpu, OutputTex};
+use crate::reader::FrameCache;
 use crate::{MediaAction, MediaState};
 
 /// The audio analysis of this frame: linear amplitudes, where a full-scale sine is 1.
@@ -52,19 +55,30 @@ pub trait ControlModule: Send {
     fn hear(&mut self, _sound: Option<&[[f32; 2]]>) {}
 }
 
+pub struct SourceFrame<'a> {
+    pub gpu: &'a Gpu,
+    pub cache: &'a FrameCache,
+    pub bpm: f32,
+    /// Samples since the previous picture, at the common audio rate.
+    pub samples: usize,
+    /// Leave all restarted transports at their first frame until the recorder starts.
+    pub hold: bool,
+}
+
 pub trait SourceModule: Send {
     /// Uploads the newest frame and fits it into `out`. `inputs` are the control input jacks (`None` while
     /// unpatched); `controls` has a slot per output, and the control outputs' values go there.
-    fn prepare(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, values: &[f32], inputs: &[Option<f32>],
-        out: &OutputTex, controls: &mut [f32]) -> Result<(), String>;
+    fn prepare(&mut self, frame: &SourceFrame<'_>, encoder: &mut wgpu::CommandEncoder, values: &[f32],
+        inputs: &[Option<f32>], out: &OutputTex, controls: &mut [f32]) -> Result<(), String>;
     /// Fills `out` with this frame's sound at [`audio::RATE`]; silence when there is none.
     fn sound(&mut self, out: &mut [[f32; 2]]) { out.fill([0.0; 2]); }
-    /// Starts the source over for recording. Media rewinds and resumes, still subject to a patched Play gate.
+    /// Starts the source over for recording. File playback still respects a patched Play gate.
     fn restart(&mut self) {}
     /// Whether the source shows its beginning again since [`SourceModule::restart`].
     fn restarted(&self) -> bool { true }
     fn media_action(&mut self, _action: MediaAction) {}
-    fn set_media_loop(&mut self, _start: f64, _end: Option<f64>) {}
+    fn set_media_loop(&mut self, _setting: &str) {}
+    fn set_timeline(&mut self, _timeline: Timeline) {}
     fn media_state(&self) -> Option<MediaState> { None }
     /// Replaces one clip of a Clip Bank.
     fn set_clip(&mut self, _index: usize, _path: &str) {}
@@ -98,11 +112,16 @@ fn def(native: Native, id: &str, name: &str, category: Category, description: &s
         history: None, settings, body: Body::Native(native), revision: 0,
         audio: matches!(native, Native::Audio | Native::Spectrum), geometry: None, family: None, fader: None }
 }
-
 const FIT: [&str; 3] = ["stretch", "contain", "cover"];
 
 pub fn defs() -> Vec<ModuleDef> {
     let rate = ParamDef { scale: Scale::Log, cv: true, ..param("rate", "Rate", 0.01, 20.0, 1.0) };
+    let mut timeline_outputs = vec![port("out", PortKind::Rgb), port("sound", PortKind::Audio), port("end", PortKind::Control)];
+    for lane in 1..=LANES {
+        for jack in ["playing", "start", "clip"] {
+            timeline_outputs.push(port(&format!("{jack}_{lane}"), PortKind::Control));
+        }
+    }
     vec![
         def(Native::Lfo, "lfo", "LFO", Category::Control,
             "A low-frequency oscillator: one control value per frame, 0 to 1. Cycle fires a one-frame trigger as each \
@@ -158,14 +177,14 @@ pub fn defs() -> Vec<ModuleDef> {
         def(Native::Camera, "camera", "Camera", Category::Source, "Live video from a camera.",
             Vec::new(), vec![choice("fit", "Fit", &FIT, 2.0)], vec![port("out", PortKind::Rgb)],
             vec![setting("device", "Camera", SettingKind::Camera, "")]),
-        def(Native::Media, "media", "Media", Category::Source,
-            "Plays a movie or an audio file in a loop, or shows a still image. Patch its Sound jack to an Output's audio \
-             jack to hear it. Manual Play also respects a patched Play gate; Pause overrides it. Restart jumps to Loop \
-             In (the start by default), and End fires a trigger each time the clip loops.",
+        def(Native::Timeline, "timeline", "Timeline", Category::Source,
+            "Plays four lanes of clips, with lane 1 on top. Patch Sound to an Output's audio jack to hear it. Play \
+             respects a patched gate; Pause overrides it. Restart jumps to Loop In and End fires when the timeline \
+             wraps. Each lane reports Playing, a Start pulse, and its one-based Clip number (zero in a gap).",
             vec![port("play", PortKind::Control), port("restart", PortKind::Control)],
             vec![param("speed", "Speed", 0.0, 4.0, 1.0), choice("fit", "Fit", &FIT, 2.0)],
-            vec![port("out", PortKind::Rgb), port("sound", PortKind::Audio), port("end", PortKind::Control)],
-            vec![setting("path", "File", file("Open media", &[]), ""), setting("loop", "Loop Range", SettingKind::Text, "")]),
+            timeline_outputs, vec![setting(TIMELINE_KEY, "Timeline", SettingKind::Timeline, ""),
+                setting(LOOP_KEY, "Loop Range", SettingKind::Text, "")]),
         def(Native::ClipBank, "clip_bank", "Clip Bank", Category::Source,
             "Eight clips in one layer. Click a pad to launch its clip and again to restart it; right-click a pad to choose \
              its file, Shift+right-click to clear it. The Columns buttons in the top bar launch the same pad in every Clip \
@@ -185,7 +204,7 @@ pub fn defs() -> Vec<ModuleDef> {
         def(Native::Output, "output", "Output", Category::Output,
             "An image for a window or a display. The lowest-numbered Output is the main one: the preview and recordings show it, \
              and its audio jack is the patch's sound, which plays, is analysed and is recorded while the Settings audio input \
-             is Output. Brightness down to 0 blacks it out. Rec is high while recording: patch it into a Media's Restart to \
+             is Output. Brightness down to 0 blacks it out. Rec is high while recording: patch it into a Timeline's Restart to \
              start a clip with the recording.",
             vec![port("in", PortKind::Rgb), port("audio", PortKind::Audio)],
             vec![ParamDef { cv: true, ..param("brightness", "Brightness", 0.0, 1.0, 1.0) },
@@ -254,21 +273,15 @@ pub fn control(native: Native, settings: &BTreeMap<String, String>) -> Option<(B
 
 /// A source module.
 pub fn source(native: Native, settings: &BTreeMap<String, String>) -> Option<Box<dyn SourceModule>> {
-    let get = |key: &str| settings.get(key).cloned().unwrap_or_default();
+    let get = |key: &str| settings.get(key).map_or("", String::as_str);
     match native {
-        Native::Camera => Some(Box::new(media::Camera::new(&get("device")))),
-        Native::Media => {
-            let mut module = media::Media::new(&get("path"));
-            configure_media_loop(&mut module, settings.get("loop").map_or("", String::as_str));
+        Native::Camera => Some(Box::new(media::Camera::new(get("device")))),
+        Native::Timeline => {
+            let mut module = timeline::Player::new(Timeline::parse(get(TIMELINE_KEY)));
+            module.set_media_loop(get(LOOP_KEY));
             Some(Box::new(module))
         }
         Native::ClipBank => Some(Box::new(clip_bank::ClipBank::new(settings))),
         _ => None,
     }
-}
-
-/// Saved as `start,end` in seconds; an empty end means EOF and an empty setting means the full file.
-pub(crate) fn configure_media_loop(module: &mut dyn SourceModule, setting: &str) {
-    let (start, end) = setting.split_once(',').unwrap_or(("", ""));
-    module.set_media_loop(start.parse().unwrap_or(0.0), end.parse().ok());
 }

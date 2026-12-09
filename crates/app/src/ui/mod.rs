@@ -11,6 +11,7 @@ mod palette;
 mod patch_view;
 #[cfg(test)]
 mod tests;
+mod timeline;
 mod window;
 
 use std::path::PathBuf;

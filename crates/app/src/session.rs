@@ -15,6 +15,7 @@ use vbash_core::{
     def::{clip_key, Family, Native, PortKind, SettingKind, CLIPS},
     patch::{Change, Edit, MidiBinding, ModuleId, OscBinding, Patch, COLUMN_SLOT, MAX_MORPH, MORPH_SLOT, PATCH, PATCH_SLOTS, SCENES,
         TAP_SLOT, UNKNOWN},
+    timeline::{Timeline, LOOP_KEY, TIMELINE_KEY},
     warp::WARP_KEY,
 };
 use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, MediaAction, MidiEvent, OscMessage, Tempo};
@@ -24,6 +25,8 @@ pub enum Command {
     Edit(Edit),
     Media { module: ModuleId, action: MediaAction },
     MediaLoop { module: ModuleId, start: f64, end: Option<f64> },
+    AppendTimelineClip { module: ModuleId, lane: usize, path: String, length: f64, lengths: Vec<(String, f64)> },
+    RemoveTimelineClip { module: ModuleId, lane: usize },
     New,
     Open(PathBuf),
     Save,
@@ -42,7 +45,7 @@ pub enum Command {
     LaunchClip { module: ModuleId, clip: usize },
     /// Launches clip `k + 1` in every Clip Bank that has one.
     LaunchColumn(usize),
-    /// Starts recording, optionally rewinding every Media module to its loop-in point first, or stops recording.
+    /// Starts recording, optionally rewinding every Timeline to its loop-in point first, or stops recording.
     ToggleRecording { from_start: bool },
     LearnMode(bool),
     /// Switches the learn target's binding between absolute and relative.
@@ -140,6 +143,8 @@ pub struct Session {
     pub registry: Registry,
     pub engine: Option<Engine>,
     pub path: Option<PathBuf>,
+    /// The base of relative asset paths in the working patch and its undo history.
+    asset_dir: Option<PathBuf>,
     pub modified: bool,
     pub format: Format,
     /// The audio input: a device name, empty for the default input, or "System output".
@@ -286,6 +291,36 @@ fn move_label(before: &Patch, after: &Patch) -> String {
     }
 }
 
+/// Resolves file settings (including paths inside Timeline settings) without changing the live patch.
+fn resolve_files(patch: &mut Patch, base: &Path) {
+    let resolve = |file: &str| {
+        let path = Path::new(file);
+        (!file.is_empty() && path.is_relative()).then(|| base.join(path).to_string_lossy().into_owned())
+    };
+    for module in &mut patch.modules {
+        for spec in &module.def.settings {
+            let Some(value) = module.settings.get_mut(&spec.key).filter(|s| !s.is_empty()) else { continue };
+            match &spec.kind {
+                SettingKind::File { .. } => {
+                    if let Some(path) = resolve(value) { *value = path; }
+                }
+                SettingKind::Timeline => {
+                    let mut timeline = Timeline::parse(value);
+                    let mut changed = false;
+                    for clip in timeline.lanes.iter_mut().flat_map(|lane| &mut lane.clips) {
+                        if let Some(path) = resolve(&clip.path) {
+                            clip.path = path;
+                            changed = true;
+                        }
+                    }
+                    if changed { *value = timeline.to_setting(); }
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
 /// The gesture an edit continues, if any.
 fn gesture(edit: &Edit) -> Option<Gesture> {
     match *edit {
@@ -313,7 +348,7 @@ impl Session {
         let osc_port = settings.osc_port.unwrap_or(DEFAULT_OSC_PORT);
         let status = if engine.is_none() { NO_GPU.to_owned() } else { String::new() };
         let patch_dir = settings.patch_dir.or_else(|| settings.last_patch.as_deref().and_then(Path::parent).map(Path::to_path_buf));
-        let mut session = Session { patch: Patch::default(), registry: Registry::load(&modules_dir), engine, path: None,
+        let mut session = Session { patch: Patch::default(), registry: Registry::load(&modules_dir), engine, path: None, asset_dir: None,
             modified: false, format, audio_device, osc_port, learning: false, learn: None, learn_last: None,
             encoder_positions: HashMap::new(),
             recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path,
@@ -340,7 +375,36 @@ impl Session {
         if let Some(engine) = &self.engine { engine.send(msg); }
     }
 
-    fn load(&self) { self.send(EngineMsg::Load(Arc::new(self.patch.clone()))); }
+    fn load(&self) {
+        if self.engine.is_none() { return; }
+        let mut patch = self.patch.clone();
+        if let Some(base) = self.asset_dir.as_deref() { resolve_files(&mut patch, base); }
+        self.send(EngineMsg::Load(Arc::new(patch)));
+    }
+
+    fn timeline(&self, module: ModuleId) -> Result<&str, String> {
+        self.patch.module(module).filter(|m| m.def.native() == Some(Native::Timeline))
+            .map(|m| m.setting(TIMELINE_KEY)).ok_or_else(|| UNKNOWN.into())
+    }
+
+    /// The unresolved source lengths needed to append to one lane, with paths suitable for probing.
+    pub(crate) fn timeline_sources(&self, module: ModuleId, lane: usize) -> Result<Vec<(String, PathBuf)>, String> {
+        let timeline = Timeline::parse(self.timeline(module)?);
+        let mut sources = Vec::new();
+        for clip in timeline.lanes.get(lane).into_iter().flat_map(|lane| &lane.clips) {
+            if clip.end_at(self.patch.bpm).is_some() || sources.iter().any(|(key, _)| *key == clip.path) { continue; }
+            let path = Path::new(&clip.path);
+            let resolved = self.asset_dir.as_deref().filter(|_| path.is_relative())
+                .map_or_else(|| path.to_owned(), |base| base.join(path));
+            sources.push((clip.path.clone(), resolved));
+        }
+        Ok(sources)
+    }
+
+    fn change_timeline(&mut self, module: ModuleId, timeline: Timeline, label: &str, now: Instant) -> Result<(), String> {
+        let value = timeline.to_setting();
+        self.record(label.into(), None, now, |s| s.edit(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value }))
+    }
 
     pub fn apply(&mut self, cmd: Command) -> Result<(), String> { self.apply_at(cmd, Instant::now()) }
 
@@ -360,7 +424,7 @@ impl Session {
             }
             Command::Media { module, action } => self.send(EngineMsg::Media { module, action }),
             Command::MediaLoop { module, start, end } => {
-                let media = self.patch.module(module).filter(|m| m.def.native() == Some(Native::Media)).ok_or(UNKNOWN)?;
+                let timeline = self.patch.module(module).filter(|m| m.def.native() == Some(Native::Timeline)).ok_or(UNKNOWN)?;
                 if !start.is_finite() || start < 0.0 || end.is_some_and(|end| !end.is_finite() || end <= start) {
                     return Err("Loop Out must be after Loop In".into());
                 }
@@ -369,13 +433,27 @@ impl Session {
                     None if start > 0.0 => format!("{start},"),
                     None => String::new(),
                 };
-                if value != media.setting("loop") {
-                    return self.apply_at(Command::Edit(Edit::SetSetting { module, key: "loop".into(), value }), now);
+                if value != timeline.setting(LOOP_KEY) {
+                    return self.apply_at(Command::Edit(Edit::SetSetting { module, key: LOOP_KEY.into(), value }), now);
                 }
+            }
+            Command::AppendTimelineClip { module, lane, path, length, lengths } => {
+                let mut timeline = Timeline::parse(self.timeline(module)?);
+                timeline.append(lane, &path, length, &lengths, self.patch.bpm)?;
+                self.change_timeline(module, timeline, "Append clip", now)?;
+                if let Some(dir) = file_parent(&path) {
+                    self.file_dir = Some(dir);
+                    self.save_settings();
+                }
+            }
+            Command::RemoveTimelineClip { module, lane } => {
+                let mut timeline = Timeline::parse(self.timeline(module)?);
+                if timeline.remove_last(lane) { self.change_timeline(module, timeline, "Remove clip", now)?; }
             }
             Command::New => {
                 self.patch = Patch::default();
                 self.path = None;
+                self.asset_dir = None;
                 self.example = None;
                 self.modified = false;
                 self.module_errors.clear();
@@ -916,7 +994,9 @@ impl Session {
     fn open(&mut self, path: &Path) -> Result<(), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let patch = Patch::from_json(&text, |kind| self.registry.get(kind))?;
+        let absolute = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.patch = patch;
+        self.asset_dir = absolute.parent().map(Path::to_path_buf);
         let example = self.examples_dir.as_deref().is_some_and(|dir| {
             path.parent().and_then(|parent| std::fs::canonicalize(parent).ok()).as_deref() == Some(dir)
         });
@@ -937,7 +1017,16 @@ impl Session {
     }
 
     fn write(&mut self, path: &Path) -> Result<(), String> {
-        std::fs::write(path, self.patch.to_json()).map_err(|e| format!("{}: {e}", path.display()))?;
+        let absolute = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = if let Some(base) = self.asset_dir.as_deref().filter(|base| Some(*base) != absolute.parent()) {
+            // Save As must not move the meaning of a relative path, even in an unsaved copy of an example.
+            let mut patch = self.patch.clone();
+            resolve_files(&mut patch, base);
+            patch.to_json()
+        } else {
+            self.patch.to_json()
+        };
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
         self.modified = false;
         self.status = format!("Saved {}", path.display());
         Ok(())
@@ -948,7 +1037,7 @@ impl Session {
         let Edit::SetSetting { module, key, value } = edit else { return None };
         let setting = self.patch.module(*module)?.def.settings.iter().find(|s| s.key == *key)?;
         if !matches!(setting.kind, SettingKind::File { .. }) { return None; }
-        Path::new(value).parent().filter(|dir| !dir.as_os_str().is_empty()).map(Path::to_path_buf)
+        file_parent(value)
     }
 
     /// Whether the daily update check should run at `now` (seconds since 1970): on, and a day since the last.
@@ -1001,6 +1090,10 @@ impl Session {
         };
         format!("vbash — {name}{}", if self.modified { " *" } else { "" })
     }
+}
+
+fn file_parent(file: &str) -> Option<PathBuf> {
+    Path::new(file).parent().filter(|dir| !dir.as_os_str().is_empty()).map(Path::to_path_buf)
 }
 
 #[cfg(test)]
@@ -1188,9 +1281,10 @@ mod tests {
         std::fs::create_dir_all(&patches).unwrap();
         let (settings, modules) = (dir.join("settings.json"), std::env::temp_dir().join("vbash-no-user-modules"));
         let mut s = Session::new(Some(settings.clone()), modules.clone(), None);
-        let media = s.registry.get("media").unwrap();
-        s.apply(Command::Edit(Edit::Add { kind: media, position: None })).unwrap();
-        s.apply(Command::Edit(Edit::SetSetting { module: ModuleId(1), key: "path".into(), value: "/clips/night/a.mp4".into() })).unwrap();
+        let timeline = s.registry.get("timeline").unwrap();
+        s.apply(Command::Edit(Edit::Add { kind: timeline, position: None })).unwrap();
+        s.apply(Command::AppendTimelineClip { module: ModuleId(1), lane: 0, path: "/clips/night/a.mp4".into(),
+            length: 3.0, lengths: Vec::new() }).unwrap();
         s.apply(Command::SaveAs(patches.join("set"))).unwrap();
         let next = Session::new(Some(settings), modules, None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1203,7 +1297,10 @@ mod tests {
         let (examples, patches) = (dir.join("examples"), dir.join("patches"));
         std::fs::create_dir_all(&examples).unwrap();
         std::fs::create_dir_all(&patches).unwrap();
-        let mut s = session_with("lfo");
+        let mut s = session_with("timeline");
+        let module = ModuleId(1);
+        s.apply(Command::Edit(Edit::SetSetting { module, key: TIMELINE_KEY.into(),
+            value: Timeline::single("clips/song.wav").to_setting() })).unwrap();
         s.examples_dir = Some(std::fs::canonicalize(&examples).unwrap());
         s.patch_dir = Some(patches.clone());
         s.apply(Command::SaveAs(examples.join("hello.vbash"))).unwrap();
@@ -1214,9 +1311,13 @@ mod tests {
         assert_eq!(s.title(), "vbash — hello.vbash (example)");
         assert_eq!(s.apply(Command::Save).unwrap_err(), "Choose a file with Save As");
         assert_eq!(s.patch_dir.as_deref(), Some(patches.as_path()));
+        let source = examples.join("clips/song.wav");
+        assert_eq!(s.timeline_sources(module, 0).unwrap(), [("clips/song.wav".to_owned(), source.clone())]);
         // Saved elsewhere, it is the user's own patch.
         s.apply(Command::SaveAs(patches.join("mine.vbash"))).unwrap();
         assert_eq!((s.example.as_deref(), s.title().as_str()), (None, "vbash — mine.vbash"));
+        s.apply(Command::Open(patches.join("mine.vbash"))).unwrap();
+        assert_eq!(s.timeline_sources(module, 0).unwrap()[0].1, source);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1311,28 +1412,51 @@ mod tests {
     }
 
     #[test]
-    fn media_loop_round_trips_and_undo_restores_the_full_clip() {
-        let mut s = session_with("media");
+    fn timeline_loop_round_trips_and_undo_restores_the_full_range() {
+        let mut s = session_with("timeline");
         let module = ModuleId(1);
         s.apply(Command::MediaLoop { module, start: 1.25, end: Some(3.5) }).unwrap();
         let loaded = Patch::from_json(&s.patch.to_json(), |kind| s.registry.get(kind)).unwrap();
-        let (start, end) = loaded.module(module).unwrap().setting("loop").split_once(',').unwrap();
+        let (start, end) = loaded.module(module).unwrap().setting(LOOP_KEY).split_once(',').unwrap();
         assert_eq!((start.parse::<f64>().unwrap(), end.parse::<f64>().unwrap()), (1.25, 3.5));
         s.apply(Command::Undo).unwrap();
-        assert_eq!(s.patch.module(module).unwrap().setting("loop"), "");
+        assert_eq!(s.patch.module(module).unwrap().setting(LOOP_KEY), "");
+    }
+
+    #[test]
+    fn timeline_append_resolves_the_legacy_tail_and_removal_is_undoable() {
+        let mut s = session_with("timeline");
+        let module = ModuleId(1);
+        let legacy = Timeline::single("first.mov").to_setting();
+        s.apply(Command::Edit(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value: legacy.clone() })).unwrap();
+        s.apply(Command::AppendTimelineClip { module, lane: 0, path: "next.png".into(), length: 5.0,
+            lengths: vec![("first.mov".into(), 2.5)] }).unwrap();
+        let appended = s.timeline(module).unwrap().to_owned();
+        let timeline = Timeline::parse(&appended);
+        let first = &timeline.lanes[0].clips[0];
+        let next = &timeline.lanes[0].clips[1];
+        assert_eq!((first.length, next.path.as_str(), next.start, next.length),
+            (Some(2.5), "next.png", 2.5, Some(5.0)));
+        s.apply(Command::RemoveTimelineClip { module, lane: 0 }).unwrap();
+        assert_eq!(Timeline::parse(s.timeline(module).unwrap()).lanes[0].clips, [first.clone()]);
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.timeline(module).unwrap(), appended);
+        s.apply(Command::Undo).unwrap();
+        assert_eq!(s.timeline(module).unwrap(), legacy);
     }
 
     #[test]
     fn steps_say_what_they_undo() {
         let mut s = session_with("ramps");
-        add(&mut s, "media", None);
+        add(&mut s, "timeline", None);
         add(&mut s, "oscillator", None);
         let label = |s: &mut Session, cmd: Command| { s.apply(cmd).unwrap(); s.undo_label().unwrap() };
         let amount = s.patch.modules[0].def.amount_slot(0).unwrap() as u16;
         assert_eq!(label(&mut s, set(1, 0, 0.1)), "Change Rotate");
         assert_eq!(label(&mut s, set(1, amount, 0.5)), "Change Rotate amount");
-        let path = Command::Edit(Edit::SetSetting { module: ModuleId(2), key: "path".into(), value: "/clips/a.mp4".into() });
-        assert_eq!(label(&mut s, path), "Change File");
+        let append = Command::AppendTimelineClip { module: ModuleId(2), lane: 0, path: "/clips/a.mp4".into(),
+            length: 2.0, lengths: Vec::new() };
+        assert_eq!(label(&mut s, append), "Append clip");
         assert_eq!(label(&mut s, Command::Edit(Edit::Arrange(ModuleId(1), [0, 0]))), "Move Ramps");
         assert_eq!(label(&mut s, Command::Edit(Edit::Connect { from: (ModuleId(1), 0), to: (ModuleId(3), 0) })), "Connect cable");
         assert_eq!(label(&mut s, Command::Edit(Edit::Disconnect((ModuleId(3), 0)))), "Disconnect cable");
@@ -1358,20 +1482,21 @@ mod tests {
     fn duplicate_copies_values_and_settings_without_cables() {
         let mut s = session_with("ramps");
         add(&mut s, "oscillator", Some([40, 16]));
-        add(&mut s, "media", None);
+        add(&mut s, "timeline", None);
         s.apply(set(2, 0, 9.0)).unwrap();
         s.apply(Command::Edit(Edit::Connect { from: (ModuleId(1), 0), to: (ModuleId(2), 0) })).unwrap();
         s.apply(bind(2, 0)).unwrap();
-        s.apply(Command::Edit(Edit::SetSetting { module: ModuleId(3), key: "path".into(), value: "/clips/a.mp4".into() })).unwrap();
+        s.apply(Command::Edit(Edit::SetSetting { module: ModuleId(3), key: TIMELINE_KEY.into(),
+            value: Timeline::single("/clips/a.mp4").to_setting() })).unwrap();
         s.apply(Command::Duplicate(ModuleId(2))).unwrap();
         assert_eq!(s.undo_label().as_deref(), Some("Duplicate Oscillator"));
         s.apply(Command::Duplicate(ModuleId(3))).unwrap();
         let (osc, copy) = (s.patch.module(ModuleId(2)).unwrap(), s.patch.module(ModuleId(4)).unwrap());
         assert_eq!((copy.kind.as_str(), copy.values[0], &copy.values, copy.position), ("oscillator", 9.0, &osc.values, Some([64, 40])));
-        let media = s.patch.module(ModuleId(5)).unwrap();
-        assert_eq!((media.setting("path"), media.position), ("/clips/a.mp4", None));
+        let timeline = s.patch.module(ModuleId(5)).unwrap();
+        assert_eq!((timeline.setting(TIMELINE_KEY), timeline.position), (s.timeline(ModuleId(3)).unwrap(), None));
         assert_eq!((s.patch.cables.len(), s.patch.midi.len()), (1, 1));
-        assert_eq!(s.undo_label().as_deref(), Some("Duplicate Media"));
+        assert_eq!(s.undo_label().as_deref(), Some("Duplicate Timeline"));
         s.apply(Command::Undo).unwrap();
         s.apply(Command::Undo).unwrap();
         assert_eq!(s.patch.modules.len(), 3);

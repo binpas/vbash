@@ -11,7 +11,8 @@ macOS.
 - **A full set of modules.** Ramps, oscillators, shapes, noise, keyers, colourizers, feedback, frame delay, blur, text,
   3D models, a Rutt-Etra scan processor, VHS and CRT looks, and program families of ready-made generators, effects and
   mixers you can step through like presets.
-- **Your media.** Cameras, movies, stills and audio files, with their sound patchable like any other signal.
+- **Your media.** Arrange movies, stills and audio files on a four-lane Timeline, launch them from a Clip Bank, or patch
+  in a live camera. Patch sound like any other signal.
 - **Music-reactive.** Audio and Spectrum modules follow any input, including what the computer itself is playing.
 - **Live control.** MIDI and OSC learn on every knob, eight scenes per patch with morphing between them, and OSC out.
 - **Outputs.** Up to four output windows, each fullscreen on its own display, and recording to MP4 with sound.
@@ -61,8 +62,8 @@ vbash never updates without being asked, and holds back while recording or while
    signal pushes the main knob.
 5. **Main Preview** shows the Output module's image. **Output** in the top bar opens the separate performance windows;
    choose a display in the module to use it fullscreen (**F** toggles fullscreen, **Escape** leaves it).
-6. **Record** writes `vbash-DATE-TIME.mp4` to your Videos folder. Tick **From start** beside it to restart each Media
-   module at its own loop-in point (or the beginning). Patched Play gates still control playback.
+6. **Record** writes `vbash-DATE-TIME.mp4` to your Videos folder. Tick **From start** to rewind Timelines and active
+   Clip Bank pads before recording. Patched Play gates still control playback.
 
 Click a module to select it: the inspector on the right shows what it does, what's bound to it, and buttons to duplicate,
 reset, collapse or delete it. Right-click a module for the same actions.
@@ -79,12 +80,22 @@ module thumbnail rendering and GPU readback; it does not change the patch, Main 
 The Library, Inspector, and Main Preview each have a pop-out and close button. Floating panes can be docked again;
 use **View** to bring back a closed pane. Click a module in the floating library or use its search and press Enter to add it.
 
-### Media transport
+### Timeline
 
-Movies and audio files have **Play/Pause** and a seek bar. Seek to a position and use **In** or **Out** to mark the
-loop; **Reset** restores the full clip. The marks are saved with the patch; the playhead and play/pause state aren't.
-Pause overrides a patched Play gate. When you press Play again, the gate still has to be high. **Restart** jumps to
-the loop start, and **End** pulses on each wrap.
+![A four-lane Timeline feeding the VHS Scan 3D patch](docs/timeline.png)
+
+- Click **+** on a lane to append a movie, still or audio file. **−** removes the last clip on that lane.
+  Click a clip to trim its source, change its speed or length, repeat the source, or pin its start to a beat.
+  The clip dialog also sets the lane's opacity. Lane 1 is on top.
+- Drag the seek bar to move the playhead. Use **In** and **Out** to mark a loop, **Reset** to loop the entire
+  timeline, or **Restart** to play from Loop In. Pause overrides a patched Play gate. Clips and loop marks are
+  saved with the patch; the playhead and Play/Pause state are not.
+- Patch **Out** for the composited picture and **Sound** for the lane mix. **End** pulses when the timeline wraps.
+  Each lane has **Playing** (gate), **Start** (pulse when a clip begins playing), and **Clip** (the one-based
+  clip number, or 0 in a gap).
+
+Timeline replaces Media. Old Media and Movie modules open with their file in lane 1, keeping their loop marks
+and cable connections. Timeline and Clip Bank decode ahead in the background and share a frame cache.
 
 ### Sound
 
@@ -122,6 +133,8 @@ The status bar's MIDI and OSC lamps flash as messages arrive.
 - The **A/B Mixer** stacks two layers on each of two buses, with opacity and blend modes, and crossfades between them.
 - An Output's **Warp ▸ Edit** shows the image's four corners in its output window: drag them to map the image onto a
   projection surface. **Reset** puts them back. Recordings and the Main Preview stay unwarped.
+
+![A/B Mixer crossfading a generator and Clip Bank patch](docs/ab-mixer.png)
 
 ### Keyboard shortcuts
 

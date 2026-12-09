@@ -23,6 +23,7 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use vbash_core::{
     def::{Category, Family, ModuleDef, Native, PortKind, Scale, SettingDef, SettingKind, SlotSpec, PROGRAM_ACTIONS},
     patch::{Cable, Edit, Module, ModuleId, Patch, MAX_CABLES},
+    timeline::LOOP_KEY,
     warp::WARP_KEY,
 };
 use vbash_engine::registry::Entry;
@@ -31,16 +32,18 @@ use super::{
     clip_pads::{clip_pads, PADS_WIDTH},
     controls::{button, control_cell, dim, panel_label, sender, Choice, Fader, Knob, KnobLearn, Owner, TextField},
     images::PreviewImages,
-    media_transport::{LOOP_KEY, MediaTransport},
+    media_transport::MediaTransport,
     menus::{DeleteModule, DuplicateModule, FindModule, ResetModule, ToggleCollapsed},
     output_window::displays,
     palette,
+    timeline::{TimelineOverview, WIDTH as TIMELINE_WIDTH},
 };
 use crate::session::{Command, Session};
 
 const JACK: f32 = 22.0;
 const JACK_WIDTH: f32 = 66.0;
 const JACK_COLUMNS: usize = 7;
+const TIMELINE_JACK_COLUMNS: usize = 5;
 const DIAL_WIDTH: f32 = 76.0;
 const DIAL_DIAMETER: f32 = 30.0;
 const CV_DIAL_WIDTH: f32 = 36.0;
@@ -93,6 +96,11 @@ fn settings_width(def: &ModuleDef) -> f32 {
 
 fn panel_width(def: &ModuleDef) -> Pixels {
     if def.fader.is_some() { return px(bus_width(def) * 2.0 + MIX_WIDTH + 2.0 * FACE_PAD + 2.0 * FACE_GAP + PANEL_EDGES); }
+    if def.native() == Some(Native::Timeline) {
+        let timeline = visual_width(def);
+        let jacks = jack_bank_width(def.inputs.len()).max(jack_bank_width(TIMELINE_JACK_COLUMNS));
+        return px(adjacent_width(timeline, jacks).max(patch_bay_width(def.inputs.len(), def.outputs.len())) + PANEL_EDGES);
+    }
     let cv = def.cv_params().count();
     let dials = dial_bank_width(def, cv);
     let settings = settings_width(def);
@@ -274,7 +282,7 @@ fn show_meters(def: &ModuleDef) -> bool {
 
 /// Reserve the same width whether displays are enabled or not.
 fn visual_width(def: &ModuleDef) -> f32 {
-    if def.native() == Some(Native::Media) { return MediaTransport::WIDTH + 2.0 * FACE_PAD; }
+    if def.native() == Some(Native::Timeline) { return TIMELINE_WIDTH + 2.0 * FACE_PAD; }
     if def.native() == Some(Native::ClipBank) { return PADS_WIDTH + 2.0 * FACE_PAD; }
     if !show_monitor(def) { return 0.0; }
     let width = if show_meters(def) { PREVIEW[0].max(def.outputs.len() as f32 * 24.0 + 8.0) } else { PREVIEW[0] };
@@ -351,15 +359,15 @@ struct Controls {
     knobs: Vec<Option<Knob>>,
     /// Text fields for the `Text` and `Lines` settings, by setting key.
     fields: Vec<(String, TextField)>,
-    transport: Option<MediaTransport>,
+    timeline: Option<(TimelineOverview, MediaTransport)>,
     /// The A/B crossfader of a module with a `fader` param.
     fader: Option<Fader>,
 }
 
-/// Media's loop is edited by the transport, and a Clip Bank's clips by its pads, instead of generic setting rows.
+/// Timeline and Clip Bank edit their media settings directly on the faceplate.
 fn panel_settings(def: &ModuleDef) -> impl Iterator<Item = &SettingDef> {
-    let (media, bank) = (def.native() == Some(Native::Media), def.native() == Some(Native::ClipBank));
-    def.settings.iter().filter(move |setting| !bank && (!media || setting.key != LOOP_KEY))
+    let custom = matches!(def.native(), Some(Native::Timeline | Native::ClipBank));
+    def.settings.iter().filter(move |_| !custom)
 }
 
 /// The crossfader of a module whose header names a `fader` param.
@@ -427,7 +435,7 @@ impl PatchView {
             Some(k) => old.swap_remove(k),
             None => Controls {
                 id: m.id, def: m.def.clone(), width: panel_width(&m.def), knobs: knobs(m, cx), fields: fields(m, window, cx),
-                transport: (m.def.native() == Some(Native::Media)).then(|| MediaTransport::new(m.id, cx)),
+                timeline: (m.def.native() == Some(Native::Timeline)).then(|| (TimelineOverview::default(), MediaTransport::new(m.id, cx))),
                 fader: fader(m),
             },
         }).collect();
@@ -497,6 +505,7 @@ impl PatchView {
         let (id, def, knobs) = (module.id, &module.def, &controls.knobs);
         let collapsed = module.collapsed;
         let color = palette::category(def.category);
+        let timeline_open = !collapsed && controls.timeline.is_some();
         let surface = self.rack.surface.clone();
         let grip = div().flex().gap(px(2.)).children((0..2).map(|_| div().flex().flex_col().gap(px(2.))
             .children((0..3).map(|_| div().size(px(3.)).rounded_full().bg(theme.foreground.opacity(0.35))))));
@@ -592,12 +601,14 @@ impl PatchView {
         let have_jacks = (inputs > 0 || !def.outputs.is_empty()) && (collapsed || def.fader.is_none());
         let jacks = have_jacks.then(|| div().flex_none().flex().self_start().items_start().gap(px(FACE_GAP))
             .when(collapsed, |bay| bay.w_full().flex_wrap())
+            .when(timeline_open, |bay| bay.flex_col())
             .when(inputs > 0, |bay| bay.child(jack_bank(inputs, false, theme)
                 .child(div().flex().flex_wrap().gap(px(FACE_GAP)).children(def.input_jacks().take(inputs).enumerate().map(|(j, (name, kind))| {
                     let (patched, _, glow) = incoming(j as u8);
                     self.jack((id, false, j as u8), name, None, kind, patched, glow, theme, cx)
                 })))))
             .when(!def.outputs.is_empty(), |bay| bay.child(jack_bank(def.outputs.len(), true, theme)
+                .when(timeline_open, |bank| bank.w(px(jack_bank_width(TIMELINE_JACK_COLUMNS))))
                 .child(div().flex().flex_wrap().gap(px(FACE_GAP)).children(def.outputs.iter().enumerate().map(|(j, port)|
                     self.jack((id, true, j as u8), &port.name, None, port.kind, false, images.control((id, j as u8)), theme, cx)))))));
         // A failed reload of the module's file shows here while the last good version runs.
@@ -614,16 +625,16 @@ impl PatchView {
         let content_id = SharedString::from(format!("module-content-{}", id.0));
         // Folded panels keep every socket, in jack order, so their cables still land.
         let body = if collapsed {
-            if let Some(transport) = &controls.transport { transport.cancel_scrub(); }
+            if let Some((_, transport)) = &controls.timeline { transport.cancel_scrub(); }
             body.children(jacks).children(error.map(|error| div().id(content_id).child(error)))
         } else {
-            let transport = controls.transport.as_ref().and_then(|transport| {
-                let Some(state) = images.media(id) else {
+            let media = images.media(id);
+            let transport = controls.timeline.as_ref().and_then(|(_, transport)| {
+                let Some(state) = media else {
                     transport.cancel_scrub();
                     return None;
                 };
-                let saved_range = module.settings.get(LOOP_KEY).is_some_and(|value| !value.is_empty());
-                Some(transport.render(state, saved_range, window, cx))
+                Some(transport.render(state, !module.setting(LOOP_KEY).is_empty(), window, cx))
             });
             let display = (show_displays && show_monitor(def)).then(|| {
                 let display = if show_meters(def) {
@@ -710,31 +721,40 @@ impl PatchView {
                 let (a, b) = (bus(0, cx), bus(1, cx));
                 content.child(div().flex().items_start().gap(px(FACE_GAP)).child(a).child(mix).child(b))
             } else {
-                let visual = (display.is_some() || transport.is_some() || pads.is_some()).then(|| {
-                    div().w(px(visual_width(def))).flex_none().flex().flex_col().items_center().gap(px(FACE_GAP))
-                        .p(px(FACE_PAD)).rounded_sm().bg(theme.foreground.opacity(0.04))
-                        .children(display).children(transport).children(pads)
-                });
                 let dial_width = dial_bank_width(def, cv_count);
-                let setting_width = settings_width(def);
                 let dials = (dial_width > 0.0).then(|| face_section("CONTROLS", theme).w(px(dial_width)).flex_none()
                     .child(div().flex().flex_wrap().items_start().gap(px(FACE_GAP)).children(
                         def.params.iter().enumerate().filter(|(_, param)| !param.cv).map(|(slot, _)| dial(slot, false, None, cx)))));
-                let settings = self.settings(module, &controls.fields, open, devices, session.warp_edit == Some(id), cx)
-                    .map(|settings| face_section("SETTINGS", theme).w(px(setting_width)).flex_none().child(settings));
                 let top = div().flex().items_start().gap(px(FACE_GAP));
-                if cv_count == 0 {
-                    let details = (dials.is_some() || settings.is_some()).then(|| {
-                        div().flex_none().flex().flex_col().gap(px(FACE_GAP)).children(dials).children(settings)
-                    });
-                    content.when(visual.is_some() || details.is_some(), |content| content.child(top.children(visual).children(details)))
-                        .children(jacks)
+                if let Some((overview, controls)) = &controls.timeline {
+                    let overview = overview.render(module, session.patch.bpm, media, media.map(|state| controls.shown(state)), cx);
+                    let timeline = div().w(px(visual_width(def))).flex_none().flex().flex_col().gap(px(FACE_GAP))
+                        .child(div().flex().flex_col().gap(px(FACE_GAP)).p(px(FACE_PAD)).rounded_sm().bg(theme.foreground.opacity(0.04))
+                            .child(overview)
+                            .when(display.is_some() || transport.is_some(), |section| section.child(
+                                div().flex().items_center().gap(px(FACE_GAP)).children(transport).children(display))))
+                        .children(dials);
+                    content.child(top.child(timeline).children(jacks))
                 } else {
-                    let top = top.children(visual).children(dials).children(settings).children(jacks);
-                    let cards: Vec<_> = (0..cv_count).map(|cv| cv_card(cv, cx)).collect();
-                    let modulation = face_section("CV INPUT", theme).w(px(bank_width(cv_count, CV_WIDTH))).self_start()
-                        .child(div().flex().gap(px(FACE_GAP)).children(cards));
-                    content.child(top).child(modulation)
+                    let visual = (display.is_some() || pads.is_some()).then(|| {
+                        div().w(px(visual_width(def))).flex_none().flex().flex_col().items_center().gap(px(FACE_GAP))
+                            .p(px(FACE_PAD)).rounded_sm().bg(theme.foreground.opacity(0.04)).children(display).children(pads)
+                    });
+                    let settings = self.settings(module, &controls.fields, open, devices, session.warp_edit == Some(id), cx)
+                        .map(|settings| face_section("SETTINGS", theme).w(px(settings_width(def))).flex_none().child(settings));
+                    if cv_count == 0 {
+                        let details = (dials.is_some() || settings.is_some()).then(|| {
+                            div().flex_none().flex().flex_col().gap(px(FACE_GAP)).children(dials).children(settings)
+                        });
+                        content.when(visual.is_some() || details.is_some(), |content| content.child(top.children(visual).children(details)))
+                            .children(jacks)
+                    } else {
+                        let top = top.children(visual).children(dials).children(settings).children(jacks);
+                        let cards: Vec<_> = (0..cv_count).map(|cv| cv_card(cv, cx)).collect();
+                        let modulation = face_section("CV INPUT", theme).w(px(bank_width(cv_count, CV_WIDTH))).self_start()
+                            .child(div().flex().gap(px(FACE_GAP)).children(cards));
+                        content.child(top).child(modulation)
+                    }
                 }
             };
             body.child(content.children(error))
@@ -833,6 +853,7 @@ impl PatchView {
                             .on_click(sender(cx, move || Command::Edit(Edit::SetSetting { module: id, key: WARP_KEY.into(), value: String::new() }))))
                         .into_any_element()
                 }
+                SettingKind::Timeline => unreachable!("Timeline settings are rendered on the faceplate"),
             }
         }).collect::<Vec<_>>();
         (!rows.is_empty()).then(|| div().flex().flex_col().gap_1().children(rows).into_any_element())

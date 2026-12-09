@@ -1,7 +1,7 @@
 {
   "version": 1,
   "modules": [
-    { "id": 1, "kind": "media", "params": { "fit": 2.0 }, "settings": { "path": "" } },
+    { "id": 1, "kind": "timeline", "params": { "fit": 2.0 } },
     { "id": 2, "kind": "vhs", "params": { "smear": 0.4, "chroma": 0.6, "shift": 0.004, "saturation": 1.2, "wobble": 0.2, "tracking": 0.15, "noise": 0.1, "scanlines": 0.15 }, "settings": {} },
     { "id": 3, "kind": "rutt_etra", "params": { "lines": 140.0, "points": 480.0, "displace": 0.22, "tilt_x": 0.12, "tilt_x.amount": 0.4, "zoom": 1.1, "width": 1.6, "color": 0.0, "brightness": 1.3 }, "settings": {} },
     { "id": 4, "kind": "blur", "params": { "radius": 0.3, "mode": 1.0, "amount": 1.0, "threshold": 0.3 }, "settings": {} },

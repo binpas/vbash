@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The Media panel's transport. Scrubbing previews a position locally and seeks once on release.
+//! The Timeline panel's transport. Scrubbing previews a position locally and seeks once on release.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -16,14 +16,14 @@ use vbash_engine::{MediaAction, MediaState};
 use super::controls::{button, sender, Owner};
 use crate::session::Command;
 
-pub(super) const LOOP_KEY: &str = "loop";
-// Match the minimum accepted by Media's playback engine.
+// Match the minimum accepted by the Timeline playback engine.
 const MIN_LOOP: f64 = 0.020;
 
 pub(super) struct MediaTransport {
     module: ModuleId,
     id: SharedString,
     play_id: SharedString,
+    restart_id: SharedString,
     seek_id: SharedString,
     time_id: SharedString,
     in_id: SharedString,
@@ -34,13 +34,13 @@ pub(super) struct MediaTransport {
 }
 
 impl MediaTransport {
-    pub const WIDTH: f32 = 160.0;
+    pub const WIDTH: f32 = 236.0;
 
     pub fn new(module: ModuleId, cx: &App) -> Self {
-        let id = |control| SharedString::from(format!("media-{control}-{}", module.0));
+        let id = |control| SharedString::from(format!("timeline-{control}-{}", module.0));
         Self {
             id: id("transport"),
-            module, play_id: id("play"), seek_id: id("seek"), time_id: id("time"),
+            module, play_id: id("play"), restart_id: id("restart"), seek_id: id("seek"), time_id: id("time"),
             in_id: id("mark-in"), out_id: id("mark-out"), reset_id: id("loop-reset"),
             scrub: Rc::default(), focus: cx.focus_handle(),
         }
@@ -48,14 +48,19 @@ impl MediaTransport {
 
     pub fn cancel_scrub(&self) { self.scrub.set(None); }
 
+    /// The position shown while scrubbing, before the user commits the seek.
+    pub fn shown(&self, state: MediaState) -> f64 {
+        self.scrub.get().unwrap_or_else(|| usable_duration(state).map_or(state.position, |d| state.position.clamp(0.0, d)))
+    }
+
     pub fn render<V: Owner>(&self, state: MediaState, saved_range: bool, window: &Window, cx: &Context<V>)
         -> impl IntoElement + use<V>
     {
         let theme = cx.theme();
-        let duration = state.duration.filter(|d| d.is_finite() && *d > 0.0);
+        let duration = usable_duration(state);
         let position = duration.map_or(state.position, |d| state.position.clamp(0.0, d));
         if duration.is_none() { self.cancel_scrub(); }
-        let shown = self.scrub.get().unwrap_or(position);
+        let shown = self.shown(state);
         let can_mark_in = duration.is_some_and(|d| state.loop_end.unwrap_or(d) - position >= MIN_LOOP);
         let can_mark_out = duration.is_some() && position - state.loop_start >= MIN_LOOP;
         let loop_end = state.loop_end;
@@ -69,8 +74,8 @@ impl MediaTransport {
             .border_color(if duration.is_some() && self.focus.is_focused(window) { theme.ring } else { transparent_black() })
             .when_some(duration, |bar, duration| bar
                 .track_focus(&self.focus).tab_index(0).cursor_pointer()
-                .role(Role::Slider).aria_label("Media playhead")
-                .aria_description("Left and Right seek by one second. Home and End seek to the clip boundaries.")
+                .role(Role::Slider).aria_label("Timeline playhead")
+                .aria_description("Left and Right seek by one second. Home and End seek to the timeline boundaries.")
                 .on_key_down(cx.listener(move |this: &mut V, event: &KeyDownEvent, window, cx| {
                     let target = match event.keystroke.key.as_str() {
                         "left" => position - 1.0,
@@ -87,8 +92,11 @@ impl MediaTransport {
             .child(self.track(duration, shown, state, cx)).test_support();
         div().id(self.id.clone()).test_support().w(px(Self::WIDTH)).flex_none().flex().flex_col()
             .child(div().flex().items_center().justify_between().gap_1()
-                .child(button(self.play_id.clone(), if playing { "Pause" } else { "Play" }).xsmall()
-                    .on_click(sender(cx, move || transport(MediaAction::SetPlaying(!playing)))))
+                .child(div().flex().gap_1()
+                    .child(button(self.play_id.clone(), if playing { "Pause" } else { "Play" }).xsmall()
+                        .on_click(sender(cx, move || transport(MediaAction::SetPlaying(!playing)))))
+                    .child(button(self.restart_id.clone(), "Restart").xsmall().tooltip("Play from Loop In")
+                        .on_click(sender(cx, move || transport(MediaAction::Restart)))))
                 .child(div().id(self.time_id.clone()).test_support()
                     .min_w_0().truncate().text_xs().text_color(theme.muted_foreground).child(timecode(shown, duration))))
             .child(bar)
@@ -102,7 +110,7 @@ impl MediaTransport {
                         .tooltip("Mark Loop Out at the playhead")
                         .on_click(sender(cx, move || loop_range(loop_start, Some(position)))))
                     .child(button(self.reset_id.clone(), "Reset").xsmall().disabled(!saved_range)
-                        .tooltip("Loop the entire clip")
+                        .tooltip("Loop the entire timeline")
                         .on_click(sender(cx, move || loop_range(0.0, None))))))
     }
 
@@ -148,6 +156,8 @@ impl MediaTransport {
             }).size_full()
     }
 }
+
+fn usable_duration(state: MediaState) -> Option<f64> { state.duration.filter(|d| d.is_finite() && *d > 0.0) }
 
 fn paint_track(track: Bounds<Pixels>, duration: Option<f64>, shown: f64, state: MediaState, theme: &Theme, window: &mut Window) {
     let y = track.center().y;

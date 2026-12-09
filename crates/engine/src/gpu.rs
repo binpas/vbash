@@ -115,15 +115,18 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 pub(crate) use fullscreen_vs;
 
 const BLIT_WGSL: &str = concat!(fullscreen_vs!(), r#"
-// grade: brightness, hue turn, saturation, and 1 to apply them.
+// grade.w selects grading (1), a plain copy (0), or an alpha layer (-opacity).
 struct Fit { scale: vec2f, offset: vec2f, grade: vec4f }
 @group(0) @binding(0) var<uniform> fit: Fit;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
 @fragment fn fs(v: V) -> @location(0) vec4f {
     let uv = v.uv * fit.scale + fit.offset;
-    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return vec4f(0.0, 0.0, 0.0, 1.0); }
-    var c = textureSampleLevel(src, samp, uv, 0.0).rgb;
+    if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) {
+        return vec4f(0.0, 0.0, 0.0, select(1.0, 0.0, fit.grade.w < 0.0));
+    }
+    let texel = textureSampleLevel(src, samp, uv, 0.0);
+    var c = texel.rgb;
     if (fit.grade.w > 0.5) {
         // Turn the hue in YIQ, then set saturation and brightness.
         let y = dot(c, vec3f(0.299, 0.587, 0.114));
@@ -133,7 +136,7 @@ struct Fit { scale: vec2f, offset: vec2f, grade: vec4f }
         c = max(vec3f(y + 0.956 * t.x + 0.621 * t.y, y - 0.272 * t.x - 0.647 * t.y, y - 1.106 * t.x + 1.703 * t.y), vec3f(0.0))
             * fit.grade.x;
     }
-    return vec4f(c, 1.0);
+    return vec4f(c, select(1.0, texel.a * -fit.grade.w, fit.grade.w < 0.0));
 }
 "#);
 
@@ -149,6 +152,7 @@ pub struct Blitter {
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
     pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    over: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     arena: wgpu::Buffer,
     cursor: Cell<u64>,
@@ -177,11 +181,13 @@ impl Blitter {
         let pipelines = [FIELD, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm].into_iter().map(|format| {
             (format, render_pipeline(device, &pipeline_layout, &module, ("vs", "fs"), &[format], None, "blit"))
         }).collect();
+        let over = render_pipeline(device, &pipeline_layout, &module, ("vs", "fs"), &[FIELD],
+            Some(wgpu::BlendState::ALPHA_BLENDING), "layer");
         let arena = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("blit uniforms"), size: BLIT_SLOTS * SLOT, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { device: device.clone(), queue: queue.clone(), layout, pipelines, sampler: sampler.clone(), arena, cursor: Cell::new(0) }
+        Self { device: device.clone(), queue: queue.clone(), layout, pipelines, over, sampler: sampler.clone(), arena, cursor: Cell::new(0) }
     }
 
     pub fn begin_frame(&self) { self.cursor.set(0); }
@@ -202,11 +208,20 @@ impl Blitter {
         self.draw(encoder, src, src_size, dst, None, Fit::Stretch, [brightness, hue, saturation, if identity { 0.0 } else { 1.0 }]);
     }
 
+    /// Alpha-composites a fitted layer over the existing field; letterboxing is transparent.
+    pub fn layer(&self, encoder: &mut wgpu::CommandEncoder, src: &OutputTex, dst: Target<'_>, fit: Fit, opacity: f32) {
+        if opacity > 0.0 { self.draw(encoder, &src.view, src.size, dst, None, fit, [0.0, 0.0, 0.0, -opacity]); }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw(&self, encoder: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, src_size: [u32; 2], dst: Target<'_>,
         rect: Option<[u32; 4]>, fit: Fit, grade: [f32; 4])
     {
-        let Some((_, pipeline)) = self.pipelines.iter().find(|(f, _)| *f == dst.format) else { return };
+        let layer = grade[3] < 0.0;
+        let pipeline = if layer { &self.over } else {
+            let Some((_, pipeline)) = self.pipelines.iter().find(|(f, _)| *f == dst.format) else { return };
+            pipeline
+        };
         let offset = self.cursor.get();
         if offset >= BLIT_SLOTS * SLOT { return; }
         self.cursor.set(offset + SLOT);
@@ -223,7 +238,7 @@ impl Blitter {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
         });
-        let load = if rect.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
+        let load = if layer || rect.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
         let mut pass = begin_pass(encoder, &[dst.view], load);
         pass.set_viewport(area[0] as f32, area[1] as f32, area[2] as f32, area[3] as f32, 0.0, 1.0);
         pass.set_pipeline(pipeline);

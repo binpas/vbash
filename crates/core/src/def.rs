@@ -77,10 +77,12 @@ pub enum SettingKind {
     Font,
     /// Four output corners for projection mapping (see [`crate::warp`]), edited in the output window.
     Warp,
+    /// A Timeline's lanes of clips (see [`crate::timeline`]), edited on its faceplate.
+    Timeline,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Native { Lfo, Clock, Audio, Spectrum, Midi, Osc, OscOut, Camera, Media, ClipBank, Output, Blur, Text, Model, AudioMixer }
+pub enum Native { Lfo, Clock, Audio, Spectrum, Midi, Osc, OscOut, Camera, Timeline, ClipBank, Output, Blur, Text, Model, AudioMixer }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {

@@ -5,6 +5,7 @@
 use std::{path::PathBuf, process::Command, sync::Arc, time::{Duration, Instant}};
 
 use vbash_core::patch::{Edit, Patch};
+use vbash_core::timeline::{Clip, Lane, Timeline, TIMELINE_KEY};
 use vbash_engine::{natives::audio::OUTPUT, registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MediaAction};
 
 fn build_dir() -> PathBuf {
@@ -13,14 +14,20 @@ fn build_dir() -> PathBuf {
     )
 }
 
-/// A Media module playing `path` into the Output, picture and sound.
+fn still(name: &str, color: [u8; 4]) -> String {
+    let path = build_dir().join(name);
+    image::RgbaImage::from_pixel(4, 4, image::Rgba(color)).save(&path).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// One Timeline clip playing `path` into the Output, picture and sound.
 fn media_patch(path: &str) -> Patch {
     let registry = Registry::builtins();
     let mut patch = Patch::default();
-    patch.apply(Edit::Add { kind: registry.get("media").unwrap(), position: None }).unwrap();
+    patch.apply(Edit::Add { kind: registry.get("timeline").unwrap(), position: None }).unwrap();
     patch.apply(Edit::Add { kind: registry.get("output").unwrap(), position: None }).unwrap();
     let (media, output) = (patch.modules[0].id, patch.modules[1].id);
-    patch.apply(Edit::SetSetting { module: media, key: "path".into(), value: path.into() }).unwrap();
+    patch.apply(Edit::SetSetting { module: media, key: TIMELINE_KEY.into(), value: Timeline::single(path).to_setting() }).unwrap();
     patch.apply(Edit::Connect { from: (media, 0), to: (output, 0) }).unwrap();
     patch.apply(Edit::Connect { from: (media, 1), to: (output, 1) }).unwrap();
     patch
@@ -327,6 +334,77 @@ fn two_pictures(engine: &Engine) -> (Vec<u8>, Vec<u8>) {
         last
     };
     (picture(), picture())
+}
+
+#[test]
+#[ignore = "needs wgpu and the media test scratch directory"]
+fn timeline_composites_lanes_and_pulses_when_the_next_clip_starts() {
+    let (red, blue) = (still("timeline-red.png", [255, 0, 0, 255]), still("timeline-blue.png", [0, 0, 255, 255]));
+    let mut patch = media_patch(&red);
+    let module = patch.modules[0].id;
+    let clip = |path, start, length| Clip { start, length: Some(length), ..Clip::new(path) };
+    let lanes = Timeline { lanes: vec![
+        Lane { opacity: 0.5, clips: vec![clip(red.clone(), 0.0, 0.3), clip(red, 0.6, 1.0)] },
+        Lane { clips: vec![clip(blue, 0.0, 2.0)], ..Lane::default() },
+    ] };
+    patch.apply(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value: lanes.to_setting() }).unwrap();
+    let output = |name| (module, patch.modules[0].def.output_index(name).unwrap() as u8);
+    let (playing, start, index) = (output("playing_1"), output("start_1"), output("clip_1"));
+    let engine = Engine::spawn(Format { width: 64, height: 36, fps: 60 }).unwrap();
+    engine.send(EngineMsg::FullReadback(true));
+    engine.send(EngineMsg::Load(Arc::new(patch)));
+    let pixel = |bundle: &FrameBundle| bundle.outputs.first().map(|(_, image)| image.get_pixel(32, 18).0);
+    wait_until(&engine, 2, "both lanes blend", |bundle| {
+        control(bundle, playing) == 1.0 && control(bundle, index) == 1.0
+            && pixel(bundle).is_some_and(|[b, g, r, _]| b > 80 && g < 10 && r > 80)
+    });
+    wait_until(&engine, 2, "the gap reveals the lower lane", |bundle| {
+        control(bundle, playing) == 0.0 && control(bundle, index) == 0.0
+            && pixel(bundle).is_some_and(|[b, g, r, _]| b > 240 && g < 10 && r < 10)
+    });
+    wait_until(&engine, 2, "the second clip pulses Start", |bundle| {
+        control(bundle, playing) == 1.0 && control(bundle, index) == 2.0 && control(bundle, start) == 1.0
+    });
+    wait_until(&engine, 1, "Start falls low again", |bundle| {
+        control(bundle, index) == 2.0 && control(bundle, start) == 0.0
+    });
+}
+
+#[test]
+#[ignore = "needs wgpu and the media test scratch directory"]
+fn clip_bank_switches_replaces_and_stops_pads() {
+    let red = still("bank-red.png", [255, 0, 0, 255]);
+    let green = still("bank-green.png", [0, 255, 0, 255]);
+    let registry = Registry::builtins();
+    let mut patch = Patch::default();
+    for kind in ["clip_bank", "output"] {
+        patch.apply(Edit::Add { kind: registry.get(kind).unwrap(), position: None }).unwrap();
+    }
+    let (bank, output) = (patch.modules[0].id, patch.modules[1].id);
+    let set = |k, value| Edit::SetSetting { module: bank, key: vbash_core::def::clip_key(k), value };
+    patch.apply(set(0, red.clone())).unwrap();
+    patch.apply(set(1, green)).unwrap();
+    patch.apply(Edit::Connect { from: (bank, 0), to: (output, 0) }).unwrap();
+    let clip = patch.modules[0].def.params.iter().position(|p| p.name == "clip").unwrap() as u16;
+    let select = |value| Edit::SetParam { module: bank, slot: clip, value };
+    patch.apply(select(1.0)).unwrap();
+    let engine = Engine::spawn(Format { width: 64, height: 36, fps: 30 }).unwrap();
+    engine.send(EngineMsg::FullReadback(true));
+    let load = |patch: &Patch| engine.send(EngineMsg::Load(Arc::new(patch.clone())));
+    let see = |rgb, what| wait_until(&engine, 2, what, |bundle| {
+        bundle.outputs.first().is_some_and(|(_, image)| image.get_pixel(32, 18).0[..3] == rgb)
+    });
+    load(&patch);
+    see([0, 0, 255], "pad 1 shows the red still");
+    patch.apply(select(2.0)).unwrap();
+    load(&patch);
+    see([0, 255, 0], "pad 2 replaces pad 1 with the green still");
+    patch.apply(set(1, red)).unwrap();
+    load(&patch);
+    see([0, 0, 255], "replacing the active pad shows the new file");
+    patch.apply(select(0.0)).unwrap();
+    load(&patch);
+    see([0, 0, 0], "stop clears the output");
 }
 
 /// A square LFO into Play holds the movie while low and runs it while high; End fires as it loops.

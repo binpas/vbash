@@ -35,6 +35,15 @@ use crate::{
     EngineEvent, EngineMsg, Format, FrameBundle, PortKey, Stats, Tempo,
 };
 
+mod export;
+use export::OfflineJob;
+
+#[derive(Clone, Copy)]
+enum RenderStep {
+    Live { hold: bool },
+    Export { dt: f64, sample_offset: f64 },
+}
+
 const MAIN: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 const MAX_TILES: usize = (ATLAS[0] / TILE[0] * (ATLAS[1] / TILE[1])) as usize;
 
@@ -332,6 +341,7 @@ pub struct Renderer {
     readback: [ReadbackSet; 2],
     full_readback: bool,
     recorder: Option<Recorder>,
+    offline: bool,
     /// A recording from the start, waiting for the movies to rewind: its path and when it was asked for.
     pending_recording: Option<(std::path::PathBuf, Instant)>,
     /// The first frame the recorder takes: frames rendered earlier may still be on their way back from the GPU.
@@ -377,7 +387,7 @@ impl Renderer {
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, output_sound: OutputSound::default(), speaker: None,
             sounds: HashMap::new(), sound_clock: 0.0, out_sound: Vec::new(), main, outputs: Vec::new(), warped: HashMap::new(),
             atlas: None, main_preview: None, module_previews: false, show_main_preview: true, readback,
-            full_readback: false, recorder: None, pending_recording: None, record_from: 0, recorded_sound: Vec::new(), midi: Vec::new(),
+            full_readback: false, recorder: None, offline: false, pending_recording: None, record_from: 0, recorded_sound: Vec::new(), midi: Vec::new(),
             osc: Vec::new(),
             events: Arc::default(), frame: 0, start: now,
             audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, input_level: None, feed: AudioFeed::default(),
@@ -393,12 +403,47 @@ impl Renderer {
     /// Runs until `Shutdown` or until the messages end.
     pub fn run(mut self, messages: mpsc::Receiver<EngineMsg>, frames: async_channel::Sender<FrameBundle>) {
         let mut deadline = Instant::now();
+        let mut export: Option<OfflineJob> = None;
         loop {
             loop {
                 match messages.try_recv() {
                     Ok(EngineMsg::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => return self.shutdown(),
+                    Ok(EngineMsg::Export { path, timeline, loop_only, format }) => {
+                        if export.is_some() { continue; }
+                        match OfflineJob::start(&self, &path, timeline, loop_only, format) {
+                            Ok(job) => export = Some(job),
+                            Err(error) => self.push_event(EngineEvent::ExportFinished { path, error: Some(error), cancelled: false }),
+                        }
+                    }
+                    Ok(EngineMsg::CancelExport) => {
+                        if let Some(job) = export.take() {
+                            self.push_event(job.cancel());
+                            self.last = Instant::now();
+                        }
+                    }
+                    Ok(EngineMsg::Midi(event)) if export.is_some() => {
+                        export.as_mut().expect("active export").midi(event);
+                    }
+                    Ok(EngineMsg::Osc(message)) if export.is_some() => {
+                        export.as_mut().expect("active export").osc(message);
+                    }
+                    Ok(EngineMsg::StartRecording(_) | EngineMsg::StartRecordingFromStart(_)) if export.is_some() => (),
                     Ok(message) => self.handle(message),
                     Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if let Some(mut job) = export.take() {
+                match job.step() {
+                    Ok(()) if !job.done() => {
+                        if let Some(progress) = job.progress() { self.send_export_event(&frames, progress); }
+                        export = Some(job);
+                        continue;
+                    }
+                    result => {
+                        self.send_export_event(&frames, job.finish(result));
+                        self.last = Instant::now();
+                        deadline = self.last;
+                    }
                 }
             }
             let started = Instant::now();
@@ -415,6 +460,17 @@ impl Renderer {
                 std::thread::sleep(deadline - now);
             }
         }
+    }
+
+    fn send_export_event(&self, frames: &async_channel::Sender<FrameBundle>, event: EngineEvent) {
+        // While the app is busy, keep only the newest progress update.
+        if let Ok(mut events) = self.events.lock() {
+            events.retain(|event| !matches!(event, EngineEvent::ExportProgress { .. }));
+            events.push(event);
+        }
+        self.send_bundle(frames, Images {
+            frame: self.frame, rendered: Instant::now(), outputs: Vec::new(), main_preview: None, previews: Vec::new(), recorded: None,
+        });
     }
 
     fn shutdown(mut self) {
@@ -457,13 +513,16 @@ impl Renderer {
                 self.pending_recording = Some((path, Instant::now()));
             }
             EngineMsg::StopRecording => {
-                self.pending_recording = None;
+                let pending = self.pending_recording.take();
                 if let Some(recorder) = self.recorder.take() { recorder.stop(self.events.clone()); }
+                else if let Some((path, _)) = pending {
+                    self.push_event(EngineEvent::RecordingStopped { path, error: None });
+                }
             }
             EngineMsg::Midi(event) => self.midi.push(event),
             EngineMsg::Osc(message) => self.osc.push(message),
             EngineMsg::SetTempo(tempo) => self.tempo = tempo,
-            EngineMsg::Shutdown => (),
+            EngineMsg::Export { .. } | EngineMsg::CancelExport | EngineMsg::Shutdown => (),
         }
     }
     /// Bound the preroll wait without silently recording a missing first picture or sound block.
@@ -630,7 +689,7 @@ impl Renderer {
         } else if self.audio.as_ref().map(AudioSource::device) != Some(self.audio_device.as_str()) {
             self.audio = Some(AudioSource::open(&self.audio_device, &self.output_sound));
         }
-        if !hears_output {
+        if !hears_output || self.offline {
             self.speaker = None;
         } else if self.speaker.is_none() {
             self.speaker = Some(Speaker::start());
@@ -662,10 +721,16 @@ impl Renderer {
         self.sounds.insert((id, 0), out);
     }
 
+    fn main_audio_jack(&self) -> Option<PortKey> {
+        let &id = self.patch.outputs().first()?;
+        let module = self.patch.module(id)?;
+        let slot = module.def.inputs.iter().position(|port| port.kind == PortKind::Audio)?;
+        Some((id, slot as u8))
+    }
+
     /// Sends the main Output's audio jack to the [`OUTPUT`] input and, while that is chosen, the speakers.
     fn send_output_sound(&mut self, block: usize) {
-        let jack = self.patch.outputs().first().and_then(|&id| self.patch.module(id))
-            .and_then(|m| m.def.inputs.iter().position(|p| p.kind == PortKind::Audio).map(|j| (m.id, j as u8)));
+        let jack = self.main_audio_jack();
         let mut out = std::mem::take(&mut self.out_sound);
         out.clear();
         if let Some(sound) = jack.and_then(|key| self.heard(key)) { out.extend(sound.iter().take(block)); }
@@ -756,38 +821,22 @@ impl Renderer {
         self.gpu.model.run(encoder, inst, values[0].round() as usize, path, texture.as_ref(), &self.gpu.dummy.view, &params)
     }
 
-    fn render_frame(&mut self, frames: &async_channel::Sender<FrameBundle>) -> Option<Instant> {
-        let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
-        self.last = now;
-        let time = now.duration_since(self.start).as_secs_f64();
-        self.beats = self.tempo.beats(now);
-        // This frame's sound: as many samples as the frame took, carrying the fraction over.
-        self.sound_clock += f64::from(dt) * f64::from(RATE);
-        let block = self.sound_clock as usize;
-        self.sound_clock -= block as f64;
-        let size = self.size();
+    fn render_graph(&mut self, encoder: &mut wgpu::CommandEncoder, frame_time: FrameTime, block: usize, step: RenderStep)
+        -> Vec<EngineEvent>
+    {
         self.gpu.blitter.begin_frame();
         self.gpu.warper.begin_frame();
         self.gpu.blur.begin_frame();
         self.gpu.text.begin_frame();
         self.gpu.model.begin_frame();
-        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let size = self.size();
+        let FrameTime { dt, time, .. } = frame_time;
         let mut events = Vec::new();
-        let recording_sound = self.recorder.as_ref().is_some_and(Recorder::records_audio);
-        let record_patch_sound = self.audio_device == OUTPUT;
-        self.recorded_sound.clear();
-        let mut input = self.audio.as_mut().and_then(|source| { source.poll(); source.input() });
-        let audio = input.as_mut().map(|input| input.analyze((recording_sound && !record_patch_sound).then_some(&mut self.recorded_sound)));
-        self.input_level = audio.as_ref().map(|levels| levels.level);
-        let rate = input.as_ref().map(|input| input.sample_rate);
-        if self.shaders_hear { self.feed.update(input.as_deref(), audio, dt, time, &self.gpu); }
-        if !record_patch_sound && let Some(recorder) = &mut self.recorder {
-            recorder.push_audio(rate.map(|rate| (self.recorded_sound.as_slice(), rate)), now);
-        }
-        let audio_error = self.audio.as_ref().and_then(AudioSource::error).map(str::to_owned);
-        let frame_time = FrameTime { dt, time, audio, midi: std::mem::take(&mut self.midi), osc: std::mem::take(&mut self.osc),
-            beats: self.beats, bpm: self.tempo.bpm };
+        let (hold, offline_dt, offline_sample_offset) = match step {
+            RenderStep::Live { hold } => (hold, None, 0.0),
+            RenderStep::Export { dt, sample_offset } => (false, Some(dt), sample_offset),
+        };
+        let audio_error = if self.offline { None } else { self.audio.as_ref().and_then(AudioSource::error).map(str::to_owned) };
         let recording = if self.recorder.is_some() { 1.0 } else { 0.0 };
         for slot in self.slots.values_mut() {
             if let Instance::Output { recording: rec, .. } = &mut slot.instance { *rec = recording; }
@@ -802,8 +851,9 @@ impl Renderer {
                 Instance::Blur { .. } => 4, Instance::Text(_) => 5, Instance::Model(_) => 6, Instance::AudioMixer => 7,
             }) else { continue };
             match kind {
-                0 => self.run_shader(id, &def, &values, time, size, &mut encoder),
+                0 => self.run_shader(id, &def, &values, time, size, encoder),
                 1 => {
+                    if self.offline && def.native() == Some(Native::OscOut) { continue; }
                     let inputs = self.control_inputs(id, &def);
                     let ear = def.inputs.iter().position(|p| p.kind == PortKind::Audio)
                         .and_then(|j| match self.feeds.get(&(id, j as u8)) { Some(Feed::Sound(from)) => Some(*from), _ => None });
@@ -821,10 +871,10 @@ impl Renderer {
                 2 => {
                     let inputs = self.control_inputs(id, &def);
                     let source_frame = SourceFrame { gpu: &self.gpu, cache: &self.clip_cache, bpm: frame_time.bpm, samples: block,
-                        hold: self.pending_recording.is_some() };
+                        hold, offline_dt, offline_sample_offset };
                     let slot = self.slots.get_mut(&id).expect("slot exists");
                     if let Instance::Source { module, out, controls } = &mut slot.instance {
-                        let result = module.prepare(&source_frame, &mut encoder, &values, &inputs, out, controls);
+                        let result = module.prepare(&source_frame, encoder, &values, &inputs, out, controls);
                         // Always drawn, so a file's sound keeps pace even while its jack is unpatched.
                         if let Some(j) = def.outputs.iter().position(|p| p.kind == PortKind::Audio) {
                             let mut sound = self.sounds.remove(&(id, j as u8)).unwrap_or_default();
@@ -832,13 +882,17 @@ impl Renderer {
                             module.sound(&mut sound);
                             self.sounds.insert((id, j as u8), sound);
                         }
+                        let result = result.and_then(|()| {
+                            if self.offline && let Some(error) = module.take_offline_error() { return Err(error); }
+                            Ok(())
+                        });
                         slot.report(id, result, &mut events);
                     }
                 }
-                4 => self.run_blur(id, &def, &values, size, &mut encoder),
-                5 => self.run_text(id, &def, &values, size, &mut encoder),
+                4 => self.run_blur(id, &def, &values, size, encoder),
+                5 => self.run_text(id, &def, &values, size, encoder),
                 6 => {
-                    let result = self.run_model(id, &def, &values, dt, &mut encoder);
+                    let result = self.run_model(id, &def, &values, dt, encoder);
                     if let Some(slot) = self.slots.get_mut(&id) { slot.report(id, result, &mut events); }
                 }
                 7 => self.run_mixer(id, &def, &values, block),
@@ -846,6 +900,46 @@ impl Renderer {
             }
         }
         self.send_output_sound(block);
+        events
+    }
+
+    fn finish_graph(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.write_history(encoder);
+        for (key, prev) in &self.prev {
+            if let Some(src) = self.slots.get(&key.0).and_then(|s| s.texture(key.1)) {
+                encoder.copy_texture_to_texture(src.texture.as_image_copy(), prev.texture.as_image_copy(), prev.texture.size());
+            }
+        }
+        self.draw_outputs(encoder);
+    }
+
+    fn render_frame(&mut self, frames: &async_channel::Sender<FrameBundle>) -> Option<Instant> {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last).as_secs_f32().min(0.1);
+        self.last = now;
+        let time = now.duration_since(self.start).as_secs_f64();
+        self.beats = self.tempo.beats(now);
+        // Carry the fraction over so the audio matches the live clock.
+        self.sound_clock += f64::from(dt) * f64::from(RATE);
+        let block = self.sound_clock as usize;
+        self.sound_clock -= block as f64;
+        let size = self.size();
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        let recording_sound = self.recorder.as_ref().is_some_and(Recorder::records_audio);
+        let record_patch_sound = self.audio_device == OUTPUT;
+        self.recorded_sound.clear();
+        let mut input = self.audio.as_mut().and_then(|source| { source.poll(); source.input() });
+        let audio = input.as_mut().map(|input| input.analyze((recording_sound && !record_patch_sound).then_some(&mut self.recorded_sound)));
+        self.input_level = audio.as_ref().map(|levels| levels.level);
+        let rate = input.as_ref().map(|input| input.sample_rate);
+        if self.shaders_hear { self.feed.update(input.as_deref(), audio, dt, time, &self.gpu); }
+        if !record_patch_sound && let Some(recorder) = &mut self.recorder {
+            recorder.push_audio(rate.map(|rate| (self.recorded_sound.as_slice(), rate)), now);
+        }
+        let frame_time = FrameTime { dt, time, audio, midi: std::mem::take(&mut self.midi), osc: std::mem::take(&mut self.osc),
+            beats: self.beats, bpm: self.tempo.bpm };
+        let step = RenderStep::Live { hold: self.pending_recording.is_some() };
+        let events = self.render_graph(&mut encoder, frame_time, block, step);
         // Patch audio already ends at this frame's picture. Recording the analyser's ring would add one frame of latency.
         if record_patch_sound && recording_sound && let Some(recorder) = &mut self.recorder {
             recorder.push_audio(Some((bytemuck::cast_slice(&self.out_sound), RATE)), now);
@@ -870,13 +964,7 @@ impl Renderer {
                 self.push_event(EngineEvent::RecordingStopped { path, error: Some("Timeline sources did not rewind in time".into()) });
             }
         }
-        self.write_history(&mut encoder);
-        for (key, prev) in &self.prev {
-            if let Some(src) = self.slots.get(&key.0).and_then(|s| s.texture(key.1)) {
-                encoder.copy_texture_to_texture(src.texture.as_image_copy(), prev.texture.as_image_copy(), prev.texture.size());
-            }
-        }
-        self.draw_outputs(&mut encoder);
+        self.finish_graph(&mut encoder);
         let preview_frame = self.frame % 2 == 0;
         let recording = self.recorder.is_some();
         let copied = if !self.readback[set].busy() && (preview_frame || recording || self.full_readback) {
@@ -1023,7 +1111,8 @@ impl Renderer {
 
     /// Grades each Output module's input into its full-resolution image.
     fn draw_outputs(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        let ids = self.patch.outputs();
+        let outputs = self.patch.outputs();
+        let ids = if self.offline { &outputs[..outputs.len().min(1)] } else { &outputs };
         let size = self.size();
         let draws: Vec<_> = ids.iter().filter_map(|&id| {
             let m = self.patch.module(id)?;
@@ -1042,6 +1131,7 @@ impl Renderer {
                 _ => clear(encoder, &target.view, if mode == 2.0 { constant * grade[0] } else { 0.0 }),
             }
         }
+        if self.offline { return; }
         let warps: Vec<(ModuleId, [[f32; 3]; 3])> = ids.iter().filter_map(|id| match self.slots.get(id)?.instance {
             Instance::Output { warp: Some(m), .. } => Some((*id, m)),
             _ => None,

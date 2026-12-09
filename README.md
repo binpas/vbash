@@ -115,6 +115,17 @@ window, **Dock** to bring it back, or **View ▸ Timeline** to restore it after 
   The editor toolbar's **Fit** shows the entire timeline. In the expanded editor, switch to **Bars:Beats** for beat or bar snapping.
 - **L** and **R** (or the arrow keys) step by one frame. **Space** plays or pauses. Thumbnails and waveforms appear as they decode.
 
+#### Offline export
+
+Choose **File ▸ Export…**, then select a Timeline, **Entire Timeline** or **Loop**, the resolution, and the frame
+rate. Export steps through the patch one frame at a time instead of recording wall-clock playback. The selected
+Timeline sets the duration. For an open-ended still, set a clip length or mark a Loop Out and export the loop.
+
+The H.264 MP4 contains the unwarped main Output and AAC audio if its **Audio** jack is patched. Export starts
+with a fresh patch snapshot; it does not change the live playhead, format, or feedback history. Live camera,
+audio input, MIDI, and OSC use the values available during the render. Use **Cancel Export** in the status bar
+or File menu to discard the unfinished movie without replacing an existing file.
+
 ### Sound
 
 **Settings ▸ Audio Input** chooses what the Audio and Spectrum modules hear and what recordings carry:

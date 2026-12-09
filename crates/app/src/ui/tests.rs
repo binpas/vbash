@@ -44,6 +44,18 @@ fn kinds(cx: &mut TestAppContext, main: &Entity<VbashWindow>) -> Vec<(u32, Strin
 }
 
 #[gpui_kit::test]
+fn export_reports_missing_gpu_without_opening_settings(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    act(cx, handle, |window, cx| {
+        main.update(cx, |main, _| main.session.status.clear());
+        window.dispatch_action(Box::new(super::menus::ExportPatch), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("export-settings").is_none());
+    });
+    assert_eq!(read(cx, &main, |s| s.status.clone()), crate::session::NO_GPU);
+}
+
+#[gpui_kit::test]
 fn timeline_rack_drag_snaps_to_another_lane_and_is_undoable(cx: &mut TestAppContext) {
     use vbash_core::timeline::{Timeline, TIMELINE_KEY, LANES};
     let (handle, main) = open(cx);

@@ -25,20 +25,28 @@ const WAIT: gst::ClockTime = gst::ClockTime::from_seconds(10);
 /// How far apart (frames at [`RATE`]) a sound buffer's time and the end of the queue may be and still join up: 1 ms.
 const JITTER: i64 = RATE as i64 / 1000;
 
+/// Owns a decoder pipeline even during probing, before the requested stream is known to exist.
+struct DecodePipeline(gst::Pipeline);
+
+impl std::ops::Deref for DecodePipeline {
+    type Target = gst::Pipeline;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl Drop for DecodePipeline {
+    fn drop(&mut self) { let _ = self.0.set_state(gst::State::Null); }
+}
+
 /// A pipeline decoding one kind of stream (`video/` or `audio/`) into an appsink; other streams are discarded.
 struct Pipe {
-    pipeline: gst::Pipeline,
+    pipeline: DecodePipeline,
     sink: gst_app::AppSink,
     eos: bool,
 }
 
-impl Drop for Pipe {
-    fn drop(&mut self) { let _ = self.pipeline.set_state(gst::State::Null); }
-}
-
 /// An opened pipeline: its appsink unless the file has no stream of the kind, and the kinds the file holds.
 struct Opened {
-    pipeline: gst::Pipeline,
+    pipeline: DecodePipeline,
     sink: Option<gst_app::AppSink>,
     video: bool,
     audio: bool,
@@ -48,7 +56,7 @@ struct Opened {
 /// Opens `uri` and waits for it to preroll. The first stream of `kind` goes through `branch` (a bin description
 /// ending in `appsink name=sink`) with `caps` on the appsink; every other stream into a fakesink.
 fn open_pipeline(uri: &str, kind: &'static str, branch: &'static str, caps: gst::Caps, scaled: bool) -> Result<Opened, String> {
-    let pipeline = gst::Pipeline::new();
+    let pipeline = DecodePipeline(gst::Pipeline::new());
     let decode = gst::ElementFactory::make("uridecodebin").property("uri", uri).build().map_err(|e| e.to_string())?;
     pipeline.add(&decode).map_err(|e| e.to_string())?;
     let sink: Arc<Mutex<Option<gst_app::AppSink>>> = Arc::default();
@@ -102,16 +110,11 @@ fn open_pipeline(uri: &str, kind: &'static str, branch: &'static str, caps: gst:
         let elementary = klass.contains("Demux") || klass.contains("Parser");
         Some((!elementary || name.starts_with(kind)).to_value())
     });
-    let failed = |e: String| {
-        let _ = pipeline.set_state(gst::State::Null);
-        e
-    };
-    pipeline.set_state(gst::State::Paused).map_err(|_| bus_error(&pipeline).unwrap_or_else(|| "Cannot open the file".into()))
-        .map_err(failed)?;
+    pipeline.set_state(gst::State::Paused).map_err(|_| bus_error(&pipeline).unwrap_or_else(|| "Cannot open the file".into()))?;
     let bus = pipeline.bus().ok_or("no bus")?;
     match bus.timed_pop_filtered(WAIT, &[gst::MessageType::AsyncDone, gst::MessageType::Error]) {
-        Some(message) => if let gst::MessageView::Error(error) = message.view() { return Err(failed(error.error().to_string())); },
-        None => return Err(failed("The file took too long to open".into())),
+        Some(message) => if let gst::MessageView::Error(error) = message.view() { return Err(error.error().to_string()); },
+        None => return Err("The file took too long to open".into()),
     }
     let sink = sink.lock().map_err(|e| e.to_string())?.clone();
     let (video, audio, source_video) = *seen.lock().map_err(|e| e.to_string())?;

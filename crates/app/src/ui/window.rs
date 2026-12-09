@@ -38,8 +38,9 @@ use super::{
     timeline::clip_options,
     APP_ID,
 };
-use crate::{midi::Midi, osc::OscListener, session::{Command, Session}, update::{self, Installer, Release}, watch::watch};
+use crate::{midi::Midi, osc::OscListener, session::{Command, ExportState, Session}, update::{self, Installer, Release}, watch::watch};
 
+mod export_dialog;
 mod panes;
 mod timeline_editor;
 use panes::{PaneKind, Panes};
@@ -352,6 +353,13 @@ impl VbashWindow {
                 while let Ok(bundle) = frames.recv().await {
                     if this.update_in(cx, |this, window, cx| this.on_bundle(bundle, window, cx)).is_err() { break; }
                 }
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.session.engine.take();
+                    this.session.export = None;
+                    this.session.recording = false;
+                    this.session.finishing_recording = false;
+                    this.follow_up(window, cx);
+                });
             }).detach();
         }
         let (midi, events) = Midi::start();
@@ -490,7 +498,7 @@ impl VbashWindow {
     }
 
     fn set_record_from_start(&mut self, checked: bool, cx: &mut Context<Self>) {
-        if self.session.recording { return; }
+        if self.session.recording || self.session.finishing_recording || self.session.export.is_some() { return; }
         self.record_from_start = checked;
         self.sync_menus(cx);
         cx.notify();
@@ -514,6 +522,9 @@ impl VbashWindow {
             osc_port: s.osc_port,
             output: s.output_open,
             recording: s.recording,
+            finishing_recording: s.finishing_recording,
+            exporting: s.export.is_some(),
+            cancelling_export: s.export == Some(ExportState::Cancelling),
             record_from_start: self.record_from_start,
             learning: s.learning,
             scene_store: s.scene_store,
@@ -740,7 +751,8 @@ impl VbashWindow {
 
     /// What keeps an update from restarting vbash now.
     fn update_blocker(&self) -> Option<&'static str> {
-        if self.session.recording { return Some("Stop recording first: updating restarts vbash."); }
+        if self.session.recording || self.session.finishing_recording { return Some("Stop recording first: updating restarts vbash."); }
+        if self.session.export.is_some() { return Some("Finish or cancel the export first: updating restarts vbash."); }
         self.session.modified.then_some("Save the patch first: updating restarts vbash and reopens it.")
     }
 
@@ -839,14 +851,16 @@ impl VbashWindow {
     fn top_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let session = &self.session;
         let recording = session.recording;
+        let recording_blocked = session.finishing_recording || session.export.is_some();
         let elapsed = self.recording_since.map_or(0, |t| t.elapsed().as_secs());
-        let record_label = if recording { format!("● {:02}:{:02}", elapsed / 60, elapsed % 60) } else { "Record".into() };
-        let mut record = button("record", record_label).w(px(88.)).flex_none().selected(recording)
-            .tooltip("Start or stop recording the main output")
+        let record_label = if recording { format!("● {:02}:{:02}", elapsed / 60, elapsed % 60) }
+            else if session.finishing_recording { "Finishing…".into() } else { "Record".into() };
+        let mut record = button("record", record_label).w(px(88.)).flex_none().selected(recording).disabled(recording_blocked)
+            .tooltip(if session.export.is_some() { "Finish or cancel the export before recording" } else { "Start or stop recording the main output" })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_recording(window, cx)));
         if recording { record = record.danger(); }
         let record_from_start = Checkbox::new("record-from-start").small().flex_none().label("From start")
-            .accessibility_label("Record from start").checked(self.record_from_start).disabled(recording)
+            .accessibility_label("Record from start").checked(self.record_from_start).disabled(recording || recording_blocked)
             .tooltip("When Record is pressed, restart each Timeline at its loop-in point (or the beginning)")
             .on_change(cx.listener(|this, checked: &bool, _, cx| this.set_record_from_start(*checked, cx)));
         let learning = session.learning;
@@ -917,7 +931,8 @@ impl VbashWindow {
             .child(item("status-midi").child("MIDI").child(lamp(self.last_midi, on, off))
                 .tooltip(move |window, cx| Tooltip::new(midi_tip.clone()).build(window, cx)))
             .child(item("status-osc").child(osc).child(lamp(self.last_osc, on, off)))
-            .child(div().flex_1().min_w_0().truncate().text_right().child(session.status.clone()))
+            .child(div().id("status-message").test_support().flex_1().min_w_0().truncate().text_right().child(session.status.clone()))
+            .children(self.export_status(cx))
             .children(self.update_status(cx))
             .into_any_element()
     }
@@ -1078,6 +1093,8 @@ impl VbashWindow {
             .on_action(cx.listener(|this, open: &OpenPath, window, cx| this.send(Command::Open(open.0.clone()), window, cx)))
             .on_action(cx.listener(|this, _: &SavePatch, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &SavePatchAs, window, cx| this.save_dialog(window, cx)))
+            .on_action(cx.listener(|this, _: &ExportPatch, window, cx| this.export_dialog(window, cx)))
+            .on_action(cx.listener(|this, _: &CancelExport, window, cx| this.send(Command::CancelExport, window, cx)))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_action(cx.listener(|this, _: &ClearRecent, window, cx| this.send(Command::ClearRecent, window, cx)))
             .on_action(cx.listener(|this, _: &Undo, window, cx| this.send(Command::Undo, window, cx)))

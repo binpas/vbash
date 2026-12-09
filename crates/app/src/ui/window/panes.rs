@@ -18,7 +18,8 @@ use crate::{
     ui::{
         controls::{button, dim, Owner},
         library::ModuleLibrary,
-        menus::{FindModule, Quit, Redo, ToggleInspector, ToggleLibrary, ToggleMainPreview, ToggleModuleDisplays, ToggleTimeline, Undo, MAIN},
+        menus::{CancelExport, ExportPatch, FindModule, Quit, Redo, ToggleInspector, ToggleLibrary, ToggleMainPreview, ToggleModuleDisplays,
+            ToggleTimeline, Undo, MAIN},
         patch_view::{binding_label, describe, family_info, info_panel, jack_legend, module_info},
     },
 };
@@ -427,6 +428,8 @@ impl Render for FloatingPane {
                 .on_action(self.main.listener(|main, _: &Undo, window, cx| main.send(Command::Undo, window, cx)))
                 .on_action(self.main.listener(|main, _: &Redo, window, cx| main.send(Command::Redo, window, cx))))
             .on_action(self.main.listener(|main, _: &ToggleModuleDisplays, _, cx| main.toggle_module_displays(cx)))
+            .on_action(self.main.listener(|main, _: &ExportPatch, window, cx| main.export_dialog(window, cx)))
+            .on_action(self.main.listener(|main, _: &CancelExport, window, cx| main.send(Command::CancelExport, window, cx)))
             .on_action(|_: &Quit, _, cx| cx.quit())
             .child(pane_shell(self.kind, true, &self.main, cx).flex_1().child(body))
     }

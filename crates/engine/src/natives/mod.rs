@@ -61,6 +61,10 @@ pub struct SourceFrame<'a> {
     pub bpm: f32,
     /// Samples since the previous picture, at the common audio rate.
     pub samples: usize,
+    /// Exact frame interval in seconds during export; absent for the live sample clock.
+    pub offline_dt: Option<f64>,
+    /// Seconds from the export frame's start to its first sample on the output audio grid.
+    pub offline_sample_offset: f64,
     /// Leave all restarted transports at their first frame until the recorder starts.
     pub hold: bool,
 }
@@ -72,6 +76,8 @@ pub trait SourceModule: Send {
         inputs: &[Option<f32>], out: &OutputTex, controls: &mut [f32]) -> Result<(), String>;
     /// Fills `out` with this frame's sound at [`audio::RATE`]; silence when there is none.
     fn sound(&mut self, out: &mut [[f32; 2]]) { out.fill([0.0; 2]); }
+    /// Decode errors from the most recent offline sound block.
+    fn take_offline_error(&mut self) -> Option<String> { None }
     /// Starts the source over for recording. File playback still respects a patched Play gate.
     fn restart(&mut self) {}
     /// Whether the source shows its beginning again since [`SourceModule::restart`].

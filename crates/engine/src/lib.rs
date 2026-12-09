@@ -113,6 +113,9 @@ pub enum EngineMsg {
     /// Rewinds file transports and starts recording when the first picture and sound are ready.
     StartRecordingFromStart(PathBuf),
     StopRecording,
+    /// Export the main Output over the selected Timeline's full or loop range at a fixed frame rate.
+    Export { path: PathBuf, timeline: ModuleId, loop_only: bool, format: Format },
+    CancelExport,
     /// A MIDI message for MIDI modules.
     Midi(MidiEvent),
     /// An OSC message for OSC modules.
@@ -156,6 +159,8 @@ pub enum EngineEvent {
     /// `note` says why the recording has no sound, when an Audio module is open but cannot be recorded.
     Recording { path: PathBuf, note: Option<String> },
     RecordingStopped { path: PathBuf, error: Option<String> },
+    ExportProgress { completed: u64, total: u64 },
+    ExportFinished { path: PathBuf, error: Option<String>, cancelled: bool },
     Fatal(String),
 }
 

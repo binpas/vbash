@@ -7,7 +7,7 @@ use std::path::Path;
 use vbash_core::timeline::{Clip, Timeline, LANES};
 
 use super::{audio::RATE, SourceFrame, SourceModule};
-use crate::{gpu::{clear, Fit, Gpu, OutputTex}, reader::{FrameCache, MediaInfo, Prefetcher}, MediaAction, MediaState};
+use crate::{gpu::{clear, Fit, Gpu, OutputTex}, reader::{self, FrameCache, MediaInfo, MediaReader, Prefetcher, VideoFrame}, MediaAction, MediaState};
 
 const HZ: f64 = RATE as f64;
 const LOOKAHEAD: f64 = 0.25;
@@ -60,6 +60,15 @@ impl Range {
             Some(end) => (self.start + wrap_offset(to - end, end - self.start), true),
             None => (to, false),
         }
+    }
+
+    /// The picture at `from` and the half-open interval traversed by this audio block.
+    fn visits(self, span: Span, from: f64, distance: f64) -> bool {
+        let to = from + distance;
+        let end = self.end.unwrap_or(f64::INFINITY);
+        let overlaps = |start: f64, stop: f64| start.max(span.start) < stop.min(span.active_end());
+        span.intersects(from, from) || overlaps(from, to.min(end))
+            || (to > end && overlaps(self.start, (self.start + to - end).min(end)))
     }
 
     fn horizon(self, from: f64, distance: f64, speed: f64) -> Horizon {
@@ -131,6 +140,7 @@ impl Span {
 #[derive(Default)]
 struct ClipRead {
     worker: Option<Prefetcher>,
+    offline: Option<Box<dyn MediaReader>>,
     info: Option<MediaInfo>,
     error: Option<String>,
     texture: Option<OutputTex>,
@@ -153,6 +163,22 @@ impl ClipRead {
         if let Some(worker) = &self.worker {
             if self.info.is_none() { self.info = worker.info(); }
             if self.error.is_none() { self.error = worker.error(); }
+        }
+    }
+
+    fn open_offline(&mut self, path: &str, cache: &FrameCache) -> Result<(), String> {
+        if self.offline.is_none() {
+            let reader = reader::open(Path::new(path), cache)?;
+            self.info = Some(reader.info().clone());
+            self.offline = Some(reader);
+        }
+        Ok(())
+    }
+
+    fn close_offline(&mut self) {
+        if self.offline.take().is_some() {
+            self.texture = None;
+            self.invalidate_picture();
         }
     }
 
@@ -193,11 +219,25 @@ impl ClipRead {
             if !hold { self.shown = None; }
             return (self.texture.as_ref().filter(|_| hold), false);
         };
+        self.upload(gpu, &frame);
+        (self.texture.as_ref(), true)
+    }
+
+    fn offline_picture(&mut self, gpu: &Gpu, position: f64, opacity: f32) -> Result<Option<&OutputTex>, String> {
+        if opacity == 0.0 || self.info.as_ref().is_none_or(|info| info.video.is_none()) { return Ok(None); }
+        let at = self.video_time(position);
+        if !self.shown.is_some_and(|(start, end)| (start..end).contains(&at)) {
+            let frame = self.offline.as_mut().expect("active clip opened").frame_at(at)?;
+            self.upload(gpu, &frame);
+        }
+        Ok(self.texture.as_ref())
+    }
+
+    fn upload(&mut self, gpu: &Gpu, frame: &VideoFrame) {
         let size = [frame.width, frame.height];
         if self.texture.as_ref().is_none_or(|t| t.size != size) { self.texture = Some(OutputTex::upload(&gpu.device, size)); }
         if let Some(texture) = &self.texture { texture.write_rgba(&gpu.queue, &frame.rgba, frame.width * 4); }
         self.shown = Some((frame.pts, frame.end()));
-        (self.texture.as_ref(), true)
     }
 
     fn audio_ready(&self, position: f64) -> bool {
@@ -216,7 +256,7 @@ fn next_clip(clips: &[Clip], reads: &[ClipRead], last: f64, horizon: f64, bpm: f
 #[derive(Clone, Copy)]
 enum Jump { Seek(f64), Restart }
 
-/// The interval of the current audio block, whose endpoint is the shown picture.
+/// Positions of the samples in this audio block, in lane time.
 #[derive(Clone, Copy)]
 struct Block {
     start: f64,
@@ -261,6 +301,7 @@ pub(super) struct Player {
     jump: Option<Jump>,
     waiting: bool,
     scratch: Vec<[f32; 2]>,
+    offline_error: Option<String>,
 }
 
 impl Player {
@@ -269,6 +310,7 @@ impl Player {
             timeline: Timeline::default(), readers: std::array::from_fn(|_| Vec::new()), lanes: Default::default(),
             pos: 0.0, duration: None, markers: Range::default(), manual_play: true, restart_held: false,
             jump: Some(Jump::Restart), waiting: false, scratch: Vec::new(),
+            offline_error: None,
         };
         player.set_timeline(timeline);
         player
@@ -309,7 +351,11 @@ impl SourceModule for Player {
         self.restart_held = restart;
         let speed = f64::from(values[0].clamp(0.0, MAX_SPEED as f32));
         let master_speed = if self.manual_play && gate && speed >= 0.01 { speed } else { 0.0 };
-        let distance = |speed| speed * frame.samples as f64 / HZ;
+        let offline = frame.offline_dt.is_some();
+        let distance = |speed: f64| match frame.offline_dt {
+            Some(dt) => speed * dt,
+            None => speed * frame.samples as f64 / HZ,
+        };
         self.duration = self.extent(frame.bpm);
         let markers = self.range();
         // Record from start may raise the connected Restart jack one frame after the explicit rewind.
@@ -343,6 +389,17 @@ impl SourceModule for Player {
             }
         }
         for (k, (lane, reads)) in self.timeline.lanes.iter().zip(&mut self.readers).enumerate() {
+            if offline {
+                let from = self.lanes[k].position.unwrap_or(self.pos);
+                let from = if speeds[k] > 0.0 && !play.contains(from) { play.start } else { from };
+                // Resolve the clips that can affect this block before recomputing the range.
+                for (clip, read) in lane.clips.iter().zip(reads) {
+                    if read.info.is_none() && play.visits(Span::new(clip, None, frame.bpm), from, distance(speeds[k])) {
+                        read.open_offline(&clip.path, frame.cache).map_err(|error| clip_error(k, clip, &error))?;
+                    }
+                }
+                continue;
+            }
             let from = self.lanes[k].start(self.pos, speeds[k], play);
             let horizon = play.horizon(from, distance(speeds[k]), speeds[k]);
             let next = next_clip(&lane.clips, reads, horizon.last, horizon.ahead, frame.bpm);
@@ -356,10 +413,17 @@ impl SourceModule for Player {
         }
         self.duration = self.extent(frame.bpm);
         let updated = self.range();
-        if matches!(jump, Some(Jump::Restart)) && markers.start != updated.start {
-            self.pos = updated.start;
-            self.align_lanes();
-            self.jump = Some(Jump::Restart);
+        match jump {
+            Some(Jump::Restart) if markers.start != updated.start => {
+                self.pos = updated.start;
+                self.align_lanes();
+                if !offline { self.jump = Some(Jump::Restart); }
+            }
+            Some(Jump::Seek(at)) if offline => {
+                self.pos = self.duration.map_or(at, |d| at.min((d - 1e-9).max(0.0)));
+                self.align_lanes();
+            }
+            _ => (),
         }
         play = Range { start: updated.start, end: updated.end.or(self.duration) };
         if master_speed > 0.0 && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(); }
@@ -371,7 +435,7 @@ impl SourceModule for Player {
             }
         }
         let master_from = self.pos;
-        let can_advance = !frame.hold && !self.waiting;
+        let can_advance = offline || (!frame.hold && !self.waiting);
         if can_advance && master_speed > 0.0 {
             let (to, wrapped) = play.advance(master_from, distance(master_speed));
             self.pos = to;
@@ -386,20 +450,35 @@ impl SourceModule for Player {
             let transport = &mut self.lanes[lane_n];
             let speed = speeds[lane_n];
             let from = transport.start(master_from, speed, play);
-            let horizon = play.horizon(from, distance(speed), speed);
+            let horizon = (!offline).then(|| play.horizon(from, distance(speed), speed));
             let advancing = can_advance && speed > 0.0;
             let (to, wrapped) = if advancing { play.advance(from, distance(speed)) } else { (from, false) };
             if let Some(at) = &mut transport.position { *at = to; }
-            if advancing { transport.block = Some(Block { start: from, step: speed / HZ, range: play, bpm: frame.bpm }); }
+            if advancing {
+                let start = from + speed * frame.offline_sample_offset;
+                transport.block = Some(Block { start, step: speed / HZ, range: play, bpm: frame.bpm });
+            }
             let opacity = lane.opacity.clamp(0.0, 1.0);
             // Last start wins if a tempo change makes two beat-pinned placements overlap.
+            let picture_at = if offline { from } else { to };
             let mut selected = None;
-            for (i, (clip, read)) in lane.clips.iter().zip(reads.iter()).enumerate() {
+            for (i, (clip, read)) in lane.clips.iter().zip(reads.iter_mut()).enumerate() {
+                if offline {
+                    let span = Span::new(clip, read.info.as_ref(), frame.bpm);
+                    if play.visits(span, from, if advancing { distance(speed) } else { 0.0 }) {
+                        read.open_offline(&clip.path, frame.cache).map_err(|error| clip_error(lane_n, clip, &error))?;
+                    } else {
+                        read.close_offline();
+                    }
+                }
                 let span = Span::new(clip, read.info.as_ref(), frame.bpm);
-                if span.intersects(to, to) && selected.is_none_or(|(_, previous): (usize, Span)| span.start >= previous.start) {
+                if span.intersects(picture_at, picture_at)
+                    && selected.is_none_or(|(_, previous): (usize, Span)| span.start >= previous.start)
+                {
                     selected = Some((i, span));
                 }
                 if read.worker.is_none() { continue; }
+                let Some(horizon) = &horizon else { continue };
                 let loop_target = horizon.after_wrap.filter(|&(_, ahead)| span.intersects(play.start, ahead))
                     .map(|_| play.start.max(span.start));
                 let next = to.max(span.start);
@@ -429,29 +508,56 @@ impl SourceModule for Player {
             if advancing && let Some(status) = controls.get_mut(FIRST_LANE_STATUS + lane_n) {
                 *status = (speed * UNITY_VOLTAGE) as f32;
             }
-            let source = span.source_at(to);
-            let audio_ready = !checking_preroll || read.audio_ready(source);
-            let continuous = !wrapped && previous == Some(i) && !span.crossed_source_loop(from, to);
-            let (texture, exact) = read.picture(gpu, source, opacity, continuous);
-            if let Some(texture) = texture { gpu.blitter.layer(encoder, texture, out.target(), fit, opacity); }
-            ready &= exact && audio_ready;
+            let source = span.source_at(picture_at);
+            if offline {
+                let texture = read.offline_picture(gpu, source, opacity)
+                    .map_err(|error| clip_error(lane_n, &lane.clips[i], &error))?;
+                if let Some(texture) = texture { gpu.blitter.layer(encoder, texture, out.target(), fit, opacity); }
+            } else {
+                let audio_ready = !checking_preroll || read.audio_ready(source);
+                let continuous = !wrapped && previous == Some(i) && !span.crossed_source_loop(from, to);
+                let (texture, exact) = read.picture(gpu, source, opacity, continuous);
+                if let Some(texture) = texture { gpu.blitter.layer(encoder, texture, out.target(), fit, opacity); }
+                ready &= exact && audio_ready;
+            }
         }
-        if frame.hold || self.waiting { self.waiting = !ready; }
+        if offline { self.waiting = false; }
+        else if frame.hold || self.waiting { self.waiting = !ready; }
         error.map_or(Ok(()), Err)
     }
 
     fn sound(&mut self, out: &mut [[f32; 2]]) {
         out.fill([0.0; 2]);
-        for ((lane, reads), transport) in self.timeline.lanes.iter().zip(&self.readers).zip(&self.lanes) {
+        self.offline_error = None;
+        for (k, ((lane, reads), transport)) in self.timeline.lanes.iter().zip(&mut self.readers).zip(&self.lanes).enumerate() {
             let Some(block) = transport.block else { continue };
             let scratch = &mut self.scratch;
-            audio_segments(&lane.clips, reads, block, out.len(), |part, read, source, span| {
-                let Some(reader) = read.worker.as_ref().filter(|_| read.info.as_ref().is_some_and(|info| info.audio)) else { return };
-                mix(scratch, &mut out[part], source, span.source_out, block.step * HZ * span.speed,
-                    |at, samples| { reader.audio(at, samples); });
+            let result = audio_segments(&lane.clips, reads, block, out.len(), |part, index, read, source, span| {
+                if !read.info.as_ref().is_some_and(|info| info.audio) { return Ok(()); }
+                let rate = block.step * HZ * span.speed;
+                if let Some(reader) = &mut read.offline {
+                    mix(scratch, &mut out[part], source, span.source_out, rate, |at, samples| reader.audio(at, samples))
+                        .map_err(|error| clip_error(k, &lane.clips[index], &error))
+                } else {
+                    if let Some(reader) = &read.worker {
+                        // Live blocks at unity keep their existing nearest-sample alignment.
+                        let source = if (rate - 1.0).abs() < 1e-9 { (source * HZ).round() / HZ } else { source };
+                        mix(scratch, &mut out[part], source, span.source_out, rate, |at, samples| {
+                            reader.audio(at, samples);
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                }
             });
+            if let Err(error) = result {
+                self.offline_error = Some(error);
+                return;
+            }
         }
     }
+
+    fn take_offline_error(&mut self) -> Option<String> { self.offline_error.take() }
 
     fn restart(&mut self) { self.manual_play = true; self.jump = Some(Jump::Restart); }
 
@@ -496,32 +602,38 @@ impl SourceModule for Player {
     }
 }
 
+fn clip_error(lane: usize, clip: &Clip, error: &str) -> String {
+    format!("Lane {} clip '{}': {error}", lane + 1, clip.path)
+}
+
 /// Visit contiguous spans of source samples on a lane, skipping gaps. Cut at every clip, trim or timeline wrap.
-fn audio_segments(clips: &[Clip], reads: &[ClipRead], block: Block, len: usize,
-    mut visit: impl FnMut(std::ops::Range<usize>, &ClipRead, f64, Span))
+fn audio_segments(clips: &[Clip], reads: &mut [ClipRead], block: Block, len: usize,
+    mut visit: impl FnMut(std::ops::Range<usize>, usize, &mut ClipRead, f64, Span) -> Result<(), String>)
+    -> Result<(), String>
 {
     let mut i = 0;
     while i < len {
         let (at, _) = block.range.advance(block.start, i as f64 * block.step);
         let mut until = block.range.end.unwrap_or(f64::INFINITY);
         let mut selected = None;
-        for (clip, read) in clips.iter().zip(reads) {
+        for (i, (clip, read)) in clips.iter().zip(reads.iter()).enumerate() {
             let span = Span::new(clip, read.info.as_ref(), block.bpm);
             if at < span.start { until = until.min(span.start); }
-            else if span.intersects(at, at) && selected.is_none_or(|(old, _): (Span, &ClipRead)| span.start >= old.start) {
-                selected = Some((span, read));
+            else if span.intersects(at, at) && selected.is_none_or(|(old, _): (Span, usize)| span.start >= old.start) {
+                selected = Some((span, i));
             }
         }
-        if let Some((span, read)) = selected {
+        if let Some((span, index)) = selected {
             let source = span.source_at(at);
             until = until.min(span.active_end()).min(at + (span.source_out - source) / span.speed);
             let count = block_count(at, until, block.step, len - i);
-            visit(i..i + count, read, source, span);
+            visit(i..i + count, index, &mut reads[index], source, span)?;
             i += count;
         } else {
             i += block_count(at, until, block.step, len - i);
         }
     }
+    Ok(())
 }
 
 /// Count samples strictly before a boundary, ignoring round-off on a sample-aligned cut.
@@ -530,17 +642,17 @@ fn block_count(at: f64, until: f64, step: f64, limit: usize) -> usize {
 }
 
 fn mix(scratch: &mut Vec<[f32; 2]>, out: &mut [[f32; 2]], source: f64, source_out: f64, rate: f64,
-    mut read: impl FnMut(i64, &mut [[f32; 2]]))
+    mut read: impl FnMut(i64, &mut [[f32; 2]]) -> Result<(), String>) -> Result<(), String>
 {
     let limit = (source_out * HZ - 1e-7).ceil();
     let sample = source * HZ;
-    if (rate - 1.0).abs() < 1e-9 {
+    if (rate - 1.0).abs() < 1e-9 && (sample - sample.round()).abs() < 1e-6 {
         // Sample-aligned 1x blocks read straight through without interpolation or clock jitter.
         let first = sample.round();
         let count = ((limit - first) as usize).min(out.len());
-        if count == 0 { return; }
+        if count == 0 { return Ok(()); }
         scratch.resize(count, [0.0; 2]);
-        read(ns(first / HZ), scratch);
+        read(ns(first / HZ), scratch)?;
         for (dst, src) in out.iter_mut().zip(scratch.iter()) { dst[0] += src[0]; dst[1] += src[1]; }
     } else {
         let first = sample.floor();
@@ -548,7 +660,7 @@ fn mix(scratch: &mut Vec<[f32; 2]>, out: &mut [[f32; 2]], source: f64, source_ou
         let count = (phase + (out.len() - 1) as f64 * rate).floor() as usize + 2;
         let count = count.min(((limit - first) as usize).max(1));
         scratch.resize(count, [0.0; 2]);
-        read(ns(first / HZ), scratch);
+        read(ns(first / HZ), scratch)?;
         for (i, dst) in out.iter_mut().enumerate() {
             let p = phase + i as f64 * rate;
             let a = (p as usize).min(count - 1);
@@ -559,6 +671,7 @@ fn mix(scratch: &mut Vec<[f32; 2]>, out: &mut [[f32; 2]], source: f64, source_ou
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -582,9 +695,9 @@ mod tests {
         };
         let mut out = [[0.0; 2]; 7];
         let mut scratch = Vec::new();
-        audio_segments(&[clip], &[ClipRead::default()], block, out.len(), |part, _, source, span| {
-            mix(&mut scratch, &mut out[part], source, span.source_out, 1.0, ramp);
-        });
+        audio_segments(&[clip], &mut [ClipRead::default()], block, out.len(), |part, _, _, source, span| {
+            mix(&mut scratch, &mut out[part], source, span.source_out, 1.0, ramp)
+        }).unwrap();
         assert_eq!(out, [[2.0, -2.0], [1.0, -1.0], [2.0, -2.0], [0.0; 2], [1.0, -1.0], [2.0, -2.0], [1.0, -1.0]]);
     }
 
@@ -599,12 +712,12 @@ mod tests {
         clip.length = Some(1.0);
         let mixed = |clips: &[Clip]| {
             let mut sound = [[0.0; 2]; 14];
-            let reads: Vec<_> = clips.iter().map(|_| ClipRead::default()).collect();
+            let mut reads: Vec<_> = clips.iter().map(|_| ClipRead::default()).collect();
             let block = Block { start: 0.0, step: 1.0 / HZ, range: Range::default(), bpm: 120.0 };
             let mut scratch = Vec::new();
-            audio_segments(clips, &reads, block, sound.len(), |part, _, source, span| {
-                mix(&mut scratch, &mut sound[part], source, span.source_out, 1.0, ramp);
-            });
+            audio_segments(clips, &mut reads, block, sound.len(), |part, _, _, source, span| {
+                mix(&mut scratch, &mut sound[part], source, span.source_out, 1.0, ramp)
+            }).unwrap();
             sound
         };
         let original = mixed(&timeline.lanes[0].clips);
@@ -615,18 +728,26 @@ mod tests {
     #[test]
     fn rate_change_interpolates_both_channels_without_reading_past_out() {
         let mut out = [[1.0; 2]; 4];
-        mix(&mut Vec::new(), &mut out, 0.5 / HZ, 2.0 / HZ, 0.4, ramp);
+        mix(&mut Vec::new(), &mut out, 0.5 / HZ, 2.0 / HZ, 0.4, ramp).unwrap();
         for ([l, r], sample) in out.into_iter().zip([0.5, 0.9, 1.0, 1.0]) {
             assert!((l - (1.0 + sample)).abs() < 1e-6);
             assert!((r - (1.0 - sample)).abs() < 1e-6);
         }
     }
 
-    fn ramp(at: i64, out: &mut [[f32; 2]]) {
+    #[test]
+    fn fractional_source_start_interpolates_even_at_unity_rate() {
+        let mut out = [[0.0; 2]; 3];
+        mix(&mut Vec::new(), &mut out, 0.25 / HZ, 3.0 / HZ, 1.0, ramp).unwrap();
+        assert_eq!(out, [[0.25, -0.25], [1.25, -1.25], [2.0, -2.0]]);
+    }
+
+    fn ramp(at: i64, out: &mut [[f32; 2]]) -> Result<(), String> {
         let first = (seconds(at) * HZ).round() as usize;
         for (index, sample) in out.iter_mut().enumerate() {
             let value = (first + index) as f32;
             *sample = [value, -value];
         }
+        Ok(())
     }
 }

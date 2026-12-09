@@ -47,6 +47,10 @@ impl SourceModule for ClipBank {
         else { out.fill([0.0; 2]); }
     }
 
+    fn take_offline_error(&mut self) -> Option<String> {
+        self.player.as_mut().and_then(SourceModule::take_offline_error)
+    }
+
     fn restart(&mut self) {
         if let Some(player) = &mut self.player { player.restart(); }
     }

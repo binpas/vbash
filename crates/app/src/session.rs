@@ -31,6 +31,8 @@ pub enum Command {
     Open(PathBuf),
     Save,
     SaveAs(PathBuf),
+    Export { path: PathBuf, timeline: ModuleId, loop_only: bool, format: Format },
+    CancelExport,
     SetFormat(Format),
     /// The audio input every audio-reactive module hears.
     SetAudioDevice(String),
@@ -158,6 +160,8 @@ pub struct Session {
     /// Where relative encoders left each slot, in 0..1, so steps smaller than an integer slot add up.
     encoder_positions: HashMap<(ModuleId, u16), f32>,
     pub recording: bool,
+    pub finishing_recording: bool,
+    pub export: Option<ExportState>,
     pub output_open: bool,
     pub status: String,
     /// The engine's latest error per module.
@@ -197,6 +201,18 @@ pub struct Session {
     pub check_updates: bool,
     update_checked: u64,
     history: History,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportState {
+    Starting,
+    Rendering { completed: u64, total: u64 },
+    Cancelling,
+}
+
+/// The save picker filters for MP4; it can still return a name with a different suffix.
+pub(crate) fn ensure_mp4(path: &mut PathBuf) -> bool {
+    !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) && path.set_extension("mp4")
 }
 
 /// A scene recall in progress: each knob goes from `from` to `to` over `seconds`.
@@ -351,7 +367,8 @@ impl Session {
         let mut session = Session { patch: Patch::default(), registry: Registry::load(&modules_dir), engine, path: None, asset_dir: None,
             modified: false, format, audio_device, osc_port, learning: false, learn: None, learn_last: None,
             encoder_positions: HashMap::new(),
-            recording: false, output_open: false, status, module_errors: HashMap::new(), modules_dir, settings_path,
+            recording: false, finishing_recording: false, export: None, output_open: false, status, module_errors: HashMap::new(),
+            modules_dir, settings_path,
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
             cc_learn: None, scene: None, scene_store: false, morph: None, patch_dir, file_dir: settings.file_dir,
             clock: Tempo::new(vbash_core::patch::DEFAULT_BPM, Instant::now()), taps: Vec::new(), pending_scene: None,
@@ -387,6 +404,23 @@ impl Session {
     fn timeline(&self, module: ModuleId) -> Result<&str, String> {
         self.patch.module(module).filter(|m| m.def.native() == Some(Native::Timeline))
             .map(|m| m.setting(TIMELINE_KEY)).ok_or_else(|| UNKNOWN.into())
+    }
+
+    pub(crate) fn export_blocker(&self) -> Option<&'static str> {
+        if self.engine.is_none() { return Some(NO_GPU); }
+        if self.recording || self.finishing_recording { return Some("Stop recording and wait for it to finish before exporting"); }
+        if self.export.is_some() { return Some("An export is already running"); }
+        if !self.patch.modules.iter().any(|m| m.def.native() == Some(Native::Output)) {
+            return Some("Add an Output module before exporting");
+        }
+        None
+    }
+
+    pub(crate) fn check_export(&self, timeline: ModuleId) -> Result<(), &'static str> {
+        if let Some(message) = self.export_blocker() { return Err(message); }
+        let setting = self.timeline(timeline).map_err(|_| "Choose a Timeline module to export")?;
+        if Timeline::parse(setting).clips().next().is_none() { return Err("Choose a Timeline with at least one clip"); }
+        Ok(())
     }
 
     /// The unresolved source lengths needed to append to one lane, with paths suitable for probing.
@@ -499,6 +533,19 @@ impl Session {
                 self.patch_dir = self.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
                 self.save_settings();
             }
+            Command::Export { mut path, timeline, loop_only, format } => {
+                self.check_export(timeline)?;
+                ensure_mp4(&mut path);
+                self.status.clear();
+                self.export = Some(ExportState::Starting);
+                self.send(EngineMsg::Export { path, timeline, loop_only, format });
+            }
+            Command::CancelExport => {
+                if matches!(self.export, Some(ExportState::Starting | ExportState::Rendering { .. })) {
+                    self.export = Some(ExportState::Cancelling);
+                    self.send(EngineMsg::CancelExport);
+                }
+            }
             Command::SetFormat(format) => {
                 self.format = format;
                 self.send(EngineMsg::SetFormat(format));
@@ -554,15 +601,18 @@ impl Session {
             }
             Command::ToggleRecording { from_start } => {
                 if self.engine.is_none() { return Err(NO_GPU.into()); }
+                if self.export.is_some() { return Err("Cancel the export or wait for it to finish before recording".into()); }
+                if self.finishing_recording { return Ok(()); }
                 if self.recording {
+                    self.recording = false;
+                    self.finishing_recording = true;
                     self.send(EngineMsg::StopRecording);
                     self.status = "Finishing the recording…".into();
-                } else if from_start {
-                    self.send(EngineMsg::StartRecordingFromStart(vbash_engine::recording_path()));
                 } else {
-                    self.send(EngineMsg::StartRecording(vbash_engine::recording_path()));
+                    self.recording = true;
+                    let path = vbash_engine::recording_path();
+                    self.send(if from_start { EngineMsg::StartRecordingFromStart(path) } else { EngineMsg::StartRecording(path) });
                 }
-                self.recording = !self.recording;
             }
             Command::LearnMode(on) => {
                 self.learning = on;
@@ -1075,6 +1125,7 @@ impl Session {
             }
             EngineEvent::ModuleOk { module } => { self.module_errors.remove(&module); }
             EngineEvent::Recording { path, note } => {
+                if self.finishing_recording { return; }
                 self.recording = true;
                 self.status = match note {
                     Some(note) => format!("Recording to {} ({note})", path.display()),
@@ -1083,9 +1134,23 @@ impl Session {
             }
             EngineEvent::RecordingStopped { path, error } => {
                 self.recording = false;
+                self.finishing_recording = false;
                 self.status = match error {
                     Some(error) => format!("Recording failed: {error}"),
                     None => format!("Recorded {}", path.display()),
+                };
+            }
+            EngineEvent::ExportProgress { completed, total } => {
+                if matches!(self.export, Some(ExportState::Starting | ExportState::Rendering { .. })) {
+                    self.export = Some(ExportState::Rendering { completed, total });
+                }
+            }
+            EngineEvent::ExportFinished { path, error, cancelled } => {
+                self.export = None;
+                self.status = match error {
+                    Some(error) => format!("Export failed: {error}"),
+                    None if cancelled => "Export cancelled".into(),
+                    None => format!("Exported {}", path.display()),
                 };
             }
             EngineEvent::Fatal(message) => self.status = message,

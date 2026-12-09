@@ -34,5 +34,5 @@ for ((attempt=0; attempt<100; attempt++)); do
 done
 if (( attempt == 100 )); then echo 'Test tone did not reach the null sink' >&2; exit 1; fi
 PULSE_SINK="$sink" VBASH_AUDIO_DEVICE="Monitor of $sink" VBASH_MEDIA_TEST_DIR="$scratch" \
-    "$cargo" test --release --locked -p vbash-engine --target-dir "$target" --test media --test audio --test reader "$@" \
+    "$cargo" test --release --locked -p vbash-engine --target-dir "$target" --test media --test audio --test reader --test export "$@" \
     -- --ignored --test-threads=1

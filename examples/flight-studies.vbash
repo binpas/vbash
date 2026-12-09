@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "modules": [
+    { "id": 1, "kind": "lfo", "position": [0, 344], "params": { "rate": 0.125, "shape": 1.0, "phase": 0.25 }, "settings": {} },
+    { "id": 2, "kind": "timeline", "position": [0, 0], "params": {}, "settings": {
+      "timeline": "{\"lanes\":[{\"opacity\":0.4,\"clips\":[{\"path\":\"assets/flight-radar.mp4\",\"source_out\":2.0,\"loop_source\":true,\"length\":8.0}]},{\"clips\":[{\"path\":\"assets/flight-aerial.png\",\"length\":4.0},{\"path\":\"assets/flight-descent.png\",\"start\":4.0,\"length\":4.0}]},{\"clips\":[{\"path\":\"assets/flight-score.wav\",\"length\":8.0}]}]}"
+    } },
+    { "id": 3, "kind": "output", "position": [505, 344], "params": {}, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 2, "port": "control_1" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 3, "port": "in" } },
+    { "from": { "module": 2, "port": "sound" }, "to": { "module": 3, "port": "audio" } }
+  ],
+  "midi": []
+}

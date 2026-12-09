@@ -68,6 +68,22 @@ vbash never updates without being asked, and holds back while recording or while
 Click a module to select it: the inspector on the right shows what it does, what's bound to it, and buttons to duplicate,
 reset, collapse or delete it. Right-click a module for the same actions.
 
+### Example patches
+
+Open these from **File ▸ Open Example**. The clips and score are bundled; none of the examples need downloads.
+
+| Patch | Try this |
+|---|---|
+| [Flight Studies](examples/flight-studies.vbash) | Scrub the eight-second edit. An LFO changes the radar overlay's lane rate independently of the title cards and score. Export the full Timeline to get an MP4. |
+| [Night Signal](examples/night-signal.vbash) | Click **Columns 1–3** to launch matched clips in two Clip Banks. The Clock drives the overlay blend at 126 BPM. |
+| [Dual Orbit](examples/dual-orbit.vbash) | Move the A/B crossfader between a Mandelbulb with rings and a Menger fly-through, or recall scenes 1–3 on the next bar at 112 BPM. |
+
+![Flight Studies, an eight-second Timeline with an independently modulated radar overlay](docs/example-flight-studies.png)
+
+![Night Signal, paired Clip Banks with a tempo-driven overlay](docs/example-night-signal.png)
+
+![Dual Orbit, an equal-power crossfade between two fractal generators](docs/example-dual-orbit.png)
+
 ### Rack workspace
 
 Faceplates snap to fixed-height rows. Taller windows show up to three full rows. Wheel over empty rack space, swipe

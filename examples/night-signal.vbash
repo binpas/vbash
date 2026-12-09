@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "bpm": 126.0,
+  "modules": [
+    { "id": 1, "kind": "clip_bank", "position": [0, 0], "params": { "clip": 1.0 }, "settings": {
+      "clip1": "assets/signal-prism.png", "clip2": "assets/signal-relay.png", "clip3": "assets/signal-phase.png"
+    } },
+    { "id": 2, "kind": "clip_bank", "position": [464, 0], "params": { "clip": 1.0 }, "settings": {
+      "clip1": "assets/pulse-prism.png", "clip2": "assets/pulse-relay.png", "clip3": "assets/pulse-phase.png"
+    } },
+    { "id": 3, "kind": "clock", "position": [0, 344], "params": { "division": 4.0 }, "settings": {} },
+    { "id": 4, "kind": "mix_blend", "position": [345, 344], "params": { "a": 0.25, "b": 1.0, "b.amount": -0.86 }, "settings": {} },
+    { "id": 5, "kind": "output", "position": [823, 344], "params": {}, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 4, "port": "a_in" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 4, "port": "b_in" } },
+    { "from": { "module": 3, "port": "ramp" }, "to": { "module": 4, "port": "b" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "in" } }
+  ],
+  "midi": []
+}

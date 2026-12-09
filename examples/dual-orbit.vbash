@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "bpm": 112.0,
+  "quantize": "bar",
+  "morph_seconds": 1.2,
+  "modules": [
+    { "id": 1, "kind": "gen_mandelbulb", "position": [0, 0], "params": { "a": 0.72, "b": 0.48, "c": 0.62, "speed": 0.56 }, "settings": {} },
+    { "id": 2, "kind": "gen_rings", "position": [380, 0], "params": { "a": 0.23, "b": 0.32, "c": 0.55, "speed": 0.38 }, "settings": {} },
+    { "id": 3, "kind": "gen_menger", "position": [760, 0], "params": { "a": 0.53, "b": 0.31, "c": 0.08, "speed": 0.68 }, "settings": {} },
+    { "id": 4, "kind": "ab_mixer", "position": [0, 344], "params": { "blend_a2": 2.0, "opacity_a2": 0.21, "crossfade": 0.18, "curve": 1.0 }, "settings": {} },
+    { "id": 5, "kind": "output", "position": [768, 344], "params": { "saturation": 1.17 }, "settings": {} }
+  ],
+  "cables": [
+    { "from": { "module": 1, "port": "out" }, "to": { "module": 4, "port": "a1" } },
+    { "from": { "module": 2, "port": "out" }, "to": { "module": 4, "port": "a2" } },
+    { "from": { "module": 3, "port": "out" }, "to": { "module": 4, "port": "b1" } },
+    { "from": { "module": 4, "port": "out" }, "to": { "module": 5, "port": "in" } }
+  ],
+  "scenes": [
+    { "slot": 1, "values": { "4": { "crossfade": 0.0 } } },
+    { "slot": 2, "values": { "4": { "crossfade": 0.5 } } },
+    { "slot": 3, "values": { "4": { "crossfade": 1.0 } } }
+  ],
+  "midi": []
+}

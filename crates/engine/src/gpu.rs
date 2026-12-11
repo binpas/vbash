@@ -5,7 +5,9 @@
 
 use std::{cell::Cell, sync::atomic::{AtomicU64, Ordering}};
 
-use wgpu::util::DeviceExt as _;
+use vbash_core::{patch::{MAX_MODULES, MAX_OUTPUTS}, timeline::LANES};
+
+use crate::readback::{ATLAS, TILE};
 
 /// The format of every cable: an unclamped voltage field.
 pub const FIELD: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -140,8 +142,10 @@ struct Fit { scale: vec2f, offset: vec2f, grade: vec4f }
 }
 "#);
 
-/// Uniform slots per frame; each blit takes one.
-const BLIT_SLOTS: u64 = 1024;
+/// Blits per frame, at most: a Timeline draws up to `LANES` layers and every other module at most one history write, so every module
+/// counts `LANES`; each Output is graded once; the main preview is one; and the module previews are one per atlas tile.
+/// The arena holds one uniform slot per blit.
+const BLIT_SLOTS: u64 = (MAX_MODULES * LANES + MAX_OUTPUTS + 1 + (ATLAS[0] / TILE[0] * (ATLAS[1] / TILE[1])) as usize) as u64;
 const SLOT: u64 = 256;
 /// The blit uniform: the fit transform and the grade.
 const UNIFORM: u64 = 32;
@@ -318,8 +322,6 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     /// A 1×1 black field for unpatched jacks.
     pub dummy: OutputTex,
-    /// A 1×1 black layer array for modules without history.
-    pub dummy_array: wgpu::TextureView,
     /// The audio for shaders: row 0 the waveform, row 1 the log spectrum.
     pub audio: OutputTex,
     /// Linear, clamp to edge.
@@ -341,19 +343,6 @@ impl Gpu {
             ..Default::default()
         });
         let dummy = OutputTex::field(&device, [1, 1]);
-        let black = device.create_texture_with_data(&queue, &wgpu::TextureDescriptor {
-            label: Some("black array"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        }, wgpu::util::TextureDataOrder::LayerMajor, &[0, 0, 0, 255]);
-        let dummy_array = black.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default()
-        });
         let blitter = Blitter::new(&device, &queue, &sampler);
         let warper = crate::warp::Warper::new(&device, &queue, &sampler);
         let blur = crate::blur::Kawase::new(&device, &queue, &sampler);
@@ -364,6 +353,6 @@ impl Gpu {
         clear(&mut encoder, &dummy.view, 0.0);
         clear(&mut encoder, &audio.view, 0.0);
         queue.submit([encoder.finish()]);
-        Self { device, queue, dummy, dummy_array, sampler, blitter, warper, blur, text, model, audio }
+        Self { device, queue, dummy, sampler, blitter, warper, blur, text, model, audio }
     }
 }

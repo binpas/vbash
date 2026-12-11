@@ -11,12 +11,12 @@ use std::{
 
 use vbash_engine::reader::{self, FrameCache, MediaReader, Prefetcher, DEFAULT_BUDGET};
 
+mod common;
+
 const SECOND: i64 = 1_000_000_000;
 
 fn fixture() -> PathBuf {
-    let dir = std::env::var_os("VBASH_MEDIA_TEST_DIR").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../build"), PathBuf::from);
-    let path = dir.join("gop.mp4");
+    let path = common::media_dir().join("gop.mp4");
     assert!(path.exists(), "missing {}", path.display());
     path
 }
@@ -150,7 +150,10 @@ fn the_prefetcher_fills_its_window_without_blocking() {
     let prefetcher = Prefetcher::spawn(&fixture(), &cache).unwrap();
     let asked = Instant::now();
     prefetcher.want(SECOND, SECOND / 2);
-    assert!(prefetcher.frame(SECOND).is_none() || asked.elapsed() < Duration::from_millis(5));
+    let cached = prefetcher.frame(SECOND);
+    let blocked = asked.elapsed();
+    // Opening and decoding belong to the reader thread: asking for frames returns at once, cached or not.
+    assert!(blocked < Duration::from_millis(50), "want and frame took {blocked:?} ({})", if cached.is_some() { "cached" } else { "not cached" });
     let deadline = Instant::now() + Duration::from_secs(5);
     while prefetcher.frame(SECOND).is_none() || prefetcher.frame(SECOND + SECOND * 4 / 10).is_none() {
         assert!(Instant::now() < deadline, "window not filled: {:?}", prefetcher.error());

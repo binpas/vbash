@@ -8,7 +8,8 @@
 //! Each stream lives on its own thread: starting a PulseAudio stream blocks
 //! for about two seconds, which must not stall the picture.
 
-use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, AtomicU8, Ordering}, mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait as _, HostTrait as _, StreamTrait as _};
 use realfft::{RealFftPlanner, RealToComplex};
@@ -30,6 +31,9 @@ pub const RATE: u32 = 48000;
 /// Queue enough to bridge a render frame, but don't accumulate old patch audio.
 const SPEAKER_PRIME: usize = RATE as usize * 30 / 1000;
 const SPEAKER_MAX_QUEUED: usize = RATE as usize / 20;
+/// How long a lost or failed audio stream waits before it is opened again.
+const RETRY_BACKOFF: Duration = Duration::from_secs(2);
+const INPUT_LOST: &str = "The audio input stopped";
 
 fn device_name(device: &cpal::Device) -> String {
     device.description().map(|d| d.name().to_owned()).unwrap_or_default()
@@ -42,38 +46,82 @@ pub fn list_audio_inputs() -> Vec<String> {
     [SYSTEM_OUTPUT.to_owned(), OUTPUT.to_owned()].into_iter().chain(inputs).collect()
 }
 
+/// What the [`OUTPUT`] input and the engine share: the connected listener's producer, and which listener it is.
+#[derive(Default)]
+struct Link {
+    generation: u64,
+    producer: Option<rtrb::Producer<[f32; 2]>>,
+}
+
 /// The patch's sound for the [`OUTPUT`] input: the engine sends the main Output module's audio each frame.
 #[derive(Clone, Default)]
-pub struct OutputSound(Arc<Mutex<Option<rtrb::Producer<[f32; 2]>>>>);
+pub struct OutputSound(Arc<Mutex<Link>>);
 
 impl OutputSound {
     /// Sends a block of the patch's sound at [`RATE`]; without an [`OUTPUT`] input listening, nothing happens.
     pub fn send(&self, frames: &[[f32; 2]]) {
-        let Ok(mut producer) = self.0.lock() else { return };
-        let Some(producer) = producer.as_mut() else { return };
+        let mut link = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(producer) = link.producer.as_mut() else { return };
         for frame in frames { if producer.push(*frame).is_err() { break; } }
     }
 
-    fn connect(&self) -> rtrb::Consumer<[f32; 2]> {
+    /// Connects a listener in place of any earlier one; the generation tells its [`OutputListener`] which one it is.
+    fn connect(&self) -> (rtrb::Consumer<[f32; 2]>, u64) {
         let (producer, consumer) = rtrb::RingBuffer::new(RING);
-        if let Ok(mut slot) = self.0.lock() { *slot = Some(producer); }
-        consumer
+        let mut link = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        link.generation += 1;
+        link.producer = Some(producer);
+        (consumer, link.generation)
     }
 }
 
-/// Keeps an [`OUTPUT`] input connected; dropping it stops the patch's sound from queueing.
-struct OutputListener(OutputSound);
+/// Keeps an [`OUTPUT`] input connected; dropping it stops the patch's sound from queueing, unless a newer listener has connected.
+struct OutputListener {
+    sound: OutputSound,
+    generation: u64,
+}
 
 impl Drop for OutputListener {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.0.0.lock() { *slot = None; }
+        let mut link = self.sound.0.lock().unwrap_or_else(|e| e.into_inner());
+        if link.generation == self.generation { link.producer = None; }
     }
+}
+
+/// The speaker's phases: opening, playing, never opened, or broken after it started.
+const STARTING: u8 = 0;
+const RUNNING: u8 = 1;
+const FAILED: u8 = 2;
+const LOST: u8 = 3;
+
+/// The speaker's phase and, once it has stopped, why; shared with its thread and its stream's callbacks.
+#[derive(Default)]
+struct SpeakerState {
+    phase: AtomicU8,
+    error: Mutex<String>,
+}
+
+impl SpeakerState {
+    /// Records why the speaker stopped, then moves it to `phase`, [`FAILED`] or [`LOST`].
+    fn stop(&self, phase: u8, error: String) {
+        if let Ok(mut slot) = self.error.lock() { *slot = error; }
+        self.phase.store(phase, Ordering::Release);
+    }
+}
+
+/// Whether a stream error ends the stream; an underrun, a followed default device or a refused real-time priority do not.
+fn is_fatal(error: &cpal::Error) -> bool {
+    !matches!(error.kind(), cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied)
 }
 
 /// The patch's sound on the default output device, while the audio input is [`OUTPUT`].
 pub struct Speaker {
     frames: rtrb::Producer<[f32; 2]>,
-    ready: Arc<AtomicBool>,
+    state: Arc<SpeakerState>,
+    /// Why the stream this one replaces stopped, shown until the new one runs.
+    previous_error: Option<String>,
+    /// When [`Speaker::play`] first found the speaker stopped.
+    stopped_at: Option<Instant>,
     _stop: mpsc::Sender<()>,
 }
 
@@ -81,28 +129,50 @@ impl Speaker {
     /// Starts the default output device on its own thread; until it runs, or if it fails, the sound is dropped.
     pub fn start() -> Self {
         let (producer, consumer) = rtrb::RingBuffer::new(RATE as usize / 4);
-        let ready = Arc::new(AtomicBool::new(false));
-        let callback_ready = ready.clone();
+        let state = Arc::new(SpeakerState::default());
+        let thread_state = state.clone();
         let (stop, stopped) = mpsc::channel::<()>();
-        let _ = std::thread::Builder::new().name("vbash-speaker".into()).spawn(move || match play(consumer, callback_ready) {
+        let spawned = std::thread::Builder::new().name("vbash-speaker".into()).spawn(move || match play(consumer, thread_state.clone()) {
             // Keep the stream until the speaker drops its end of `stop`.
             Ok(stream) => { let _ = stopped.recv(); drop(stream); }
-            Err(error) => eprintln!("vbash: audio output: {error}"),
+            Err(error) => thread_state.stop(FAILED, error),
         });
-        Self { frames: producer, ready, _stop: stop }
+        if let Err(error) = spawned { state.stop(FAILED, error.to_string()); }
+        Self { frames: producer, state, previous_error: None, stopped_at: None, _stop: stop }
     }
 
-    /// Queues a block of the patch's sound at [`RATE`].
+    /// Queues a block of the patch's sound at [`RATE`]. A speaker that failed or was lost drops the sound and opens the
+    /// device again after [`RETRY_BACKOFF`].
     pub fn play(&mut self, frames: &[[f32; 2]]) {
-        // Stream creation can take seconds. Start buffering only when the device starts pulling.
-        if !self.ready.load(Ordering::Relaxed) { return; }
-        for frame in frames { if self.frames.push(*frame).is_err() { break; } }
+        match self.state.phase.load(Ordering::Acquire) {
+            // Stream creation can take seconds. Start buffering only when the device starts pulling.
+            STARTING => {}
+            RUNNING => for frame in frames { if self.frames.push(*frame).is_err() { break; } },
+            _ => self.retry(),
+        }
+    }
+
+    /// Why the speaker is not playing: it could not open, or it was lost; kept while the next attempt starts.
+    pub fn error(&self) -> Option<String> {
+        match self.state.phase.load(Ordering::Acquire) {
+            FAILED | LOST => self.state.error.lock().ok().map(|error| error.clone()),
+            STARTING => self.previous_error.clone(),
+            _ => None,
+        }
+    }
+
+    fn retry(&mut self) {
+        let stopped_at = *self.stopped_at.get_or_insert_with(Instant::now);
+        if stopped_at.elapsed() < RETRY_BACKOFF { return; }
+        let error = self.error();
+        *self = Self::start();
+        self.previous_error = error;
     }
 }
 
 /// Opens the default output device, or like any PulseAudio client the sink `PULSE_SINK` names, at [`RATE`] when it
 /// can, and plays `frames` on it.
-fn play(frames: rtrb::Consumer<[f32; 2]>, ready: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+fn play(frames: rtrb::Consumer<[f32; 2]>, state: Arc<SpeakerState>) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = match std::env::var("PULSE_SINK") {
         // Never fall back to the default: a named sink that is missing must not reach the speakers.
@@ -126,10 +196,10 @@ fn play(frames: rtrb::Consumer<[f32; 2]>, ready: Arc<AtomicBool>) -> Result<cpal
         config
     };
     let stream = match supported.sample_format() {
-        cpal::SampleFormat::F32 => build_output::<f32>(&device, config, frames, ready),
-        cpal::SampleFormat::I16 => build_output::<i16>(&device, config, frames, ready),
-        cpal::SampleFormat::U16 => build_output::<u16>(&device, config, frames, ready),
-        cpal::SampleFormat::I32 => build_output::<i32>(&device, config, frames, ready),
+        cpal::SampleFormat::F32 => build_output::<f32>(&device, config, frames, state),
+        cpal::SampleFormat::I16 => build_output::<i16>(&device, config, frames, state),
+        cpal::SampleFormat::U16 => build_output::<u16>(&device, config, frames, state),
+        cpal::SampleFormat::I32 => build_output::<i32>(&device, config, frames, state),
         other => Err(format!("Unsupported audio sample format {other}")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
@@ -147,14 +217,16 @@ fn trim_speaker_queue(frames: &mut rtrb::Consumer<[f32; 2]>, request: usize) -> 
 }
 
 fn build_output<T: cpal::SizedSample + cpal::FromSample<f32>>(device: &cpal::Device, config: cpal::StreamConfig,
-    mut frames: rtrb::Consumer<[f32; 2]>, ready: Arc<AtomicBool>) -> Result<cpal::Stream, String>
+    mut frames: rtrb::Consumer<[f32; 2]>, state: Arc<SpeakerState>) -> Result<cpal::Stream, String>
 {
     let channels = usize::from(config.channels.max(1));
     // Source frames per device frame: linear interpolation bridges another device rate.
     let step = f64::from(RATE) / f64::from(config.sample_rate);
     let (mut primed, mut position, mut previous, mut next) = (false, 0.0f64, [0.0f32; 2], [0.0f32; 2]);
+    let callback_state = state.clone();
     device.build_output_stream(config, move |data: &mut [T], _: &_| {
-        if !ready.load(Ordering::Relaxed) { ready.store(true, Ordering::Relaxed); }
+        // The first callback means the device pulls; a stream already lost stays lost.
+        let _ = callback_state.phase.compare_exchange(STARTING, RUNNING, Ordering::AcqRel, Ordering::Acquire);
         let request = ((data.len() / channels) as f64 * step).ceil() as usize;
         if trim_speaker_queue(&mut frames, request) > 0 {
             position = 0.0;
@@ -181,7 +253,7 @@ fn build_output<T: cpal::SizedSample + cpal::FromSample<f32>>(device: &cpal::Dev
                 *sample = <T as cpal::FromSample<f32>>::from_sample_(value);
             }
         }
-    }, |error| eprintln!("vbash: audio output: {error}"), None).map_err(|e| e.to_string())
+    }, move |error| if is_fatal(&error) { state.stop(LOST, error.to_string()) }, None).map_err(|e| e.to_string())
 }
 
 /// A started audio input. Dropping it stops its stream.
@@ -194,6 +266,8 @@ pub struct AudioInput {
     /// The newest stereo frames for shaders, circular; `wave_head` is the oldest.
     wave: Vec<[f32; 2]>,
     wave_head: usize,
+    /// Set by the stream's error callback once the device is gone; `None` for the patch's own sound.
+    lost: Option<Arc<AtomicBool>>,
     /// Keeps the stream (or the patch-sound connection) alive.
     _keep: Box<dyn Send>,
 }
@@ -202,18 +276,20 @@ pub struct AudioInput {
 pub struct Started {
     sample_rate: u32,
     frames: rtrb::Consumer<[f32; 2]>,
+    lost: Arc<AtomicBool>,
     stop: mpsc::Sender<()>,
 }
 
-/// The input of the Audio modules: starting, running, or failed.
+/// The input of the Audio modules: starting, running, or failed. A failed input opens again after [`RETRY_BACKOFF`].
 pub enum AudioSource {
-    Opening { device: String, started: mpsc::Receiver<Result<Started, String>> },
+    /// `error` is why the attempt before this one failed, if this one is a retry.
+    Opening { device: String, started: mpsc::Receiver<Result<Started, String>>, error: Option<String> },
     Open(AudioInput),
-    Failed { device: String, error: String },
+    Failed { device: String, error: String, since: Instant },
 }
 
-fn build<T: cpal::SizedSample + cpal::Sample>(device: &cpal::Device, config: cpal::StreamConfig, mut producer: rtrb::Producer<[f32; 2]>)
-    -> Result<cpal::Stream, String>
+fn build<T: cpal::SizedSample + cpal::Sample>(device: &cpal::Device, config: cpal::StreamConfig, mut producer: rtrb::Producer<[f32; 2]>,
+    lost: Arc<AtomicBool>) -> Result<cpal::Stream, String>
 where f32: cpal::FromSample<T>
 {
     let channels = usize::from(config.channels.max(1));
@@ -223,14 +299,17 @@ where f32: cpal::FromSample<T>
             let right = frame.get(1).map_or(left, |s| f32::from_sample_(*s));
             let _ = producer.push([left, right]);
         }
-    }, |error| eprintln!("vbash: audio input: {error}"), None).map_err(|e| e.to_string())
+    }, move |error| {
+        eprintln!("vbash: audio input: {error}");
+        if is_fatal(&error) { lost.store(true, Ordering::Release); }
+    }, None).map_err(|e| e.to_string())
 }
 
 use cpal::FromSample as _;
 
 /// Opens the named input device, the default one when `name` is empty, or the
 /// monitor of the default output for [`SYSTEM_OUTPUT`], and starts it.
-fn start(name: &str) -> Result<(cpal::Stream, u32, rtrb::Consumer<[f32; 2]>), String> {
+fn start(name: &str) -> Result<(cpal::Stream, u32, rtrb::Consumer<[f32; 2]>, Arc<AtomicBool>), String> {
     let host = cpal::default_host();
     let find = |wanted: &str| host.input_devices().ok().and_then(|mut devices| devices.find(|d| device_name(d) == wanted));
     let device = match name {
@@ -244,39 +323,47 @@ fn start(name: &str) -> Result<(cpal::Stream, u32, rtrb::Consumer<[f32; 2]>), St
     let config = supported.config();
     let sample_rate = config.sample_rate;
     let (producer, consumer) = rtrb::RingBuffer::new(RING);
+    let lost = Arc::new(AtomicBool::new(false));
     let stream = match supported.sample_format() {
-        cpal::SampleFormat::F32 => build::<f32>(&device, config, producer),
-        cpal::SampleFormat::I16 => build::<i16>(&device, config, producer),
-        cpal::SampleFormat::U16 => build::<u16>(&device, config, producer),
-        cpal::SampleFormat::I32 => build::<i32>(&device, config, producer),
+        cpal::SampleFormat::F32 => build::<f32>(&device, config, producer, lost.clone()),
+        cpal::SampleFormat::I16 => build::<i16>(&device, config, producer, lost.clone()),
+        cpal::SampleFormat::U16 => build::<u16>(&device, config, producer, lost.clone()),
+        cpal::SampleFormat::I32 => build::<i32>(&device, config, producer, lost.clone()),
         other => Err(format!("Unsupported audio sample format {other}")),
     }?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, sample_rate, consumer))
+    Ok((stream, sample_rate, consumer, lost))
 }
 
 impl AudioSource {
     /// Starts opening `device` on its own thread; [`OUTPUT`] listens to `sound` at once.
     pub fn open(device: &str, sound: &OutputSound) -> Self {
         if device == OUTPUT {
-            return Self::Open(AudioInput::new(device.to_owned(), RATE, sound.connect(), Box::new(OutputListener(sound.clone()))));
+            let (frames, generation) = sound.connect();
+            let listener = OutputListener { sound: sound.clone(), generation };
+            return Self::Open(AudioInput::new(device.to_owned(), RATE, frames, None, Box::new(listener)));
         }
+        Self::spawn(device, None)
+    }
+
+    /// Opens a device on its own thread; `previous` is the error of the attempt this one follows.
+    fn spawn(device: &str, previous: Option<String>) -> Self {
         let (sender, started) = mpsc::channel();
         let name = device.to_owned();
         let spawned = std::thread::Builder::new().name("vbash-audio".into()).spawn(move || {
             let (stop, stopped) = mpsc::channel::<()>();
             match start(&name) {
-                Ok((stream, sample_rate, frames)) => {
+                Ok((stream, sample_rate, frames, lost)) => {
                     // Keep the stream until the input drops its end of `stop`.
-                    if sender.send(Ok(Started { sample_rate, frames, stop })).is_ok() { let _ = stopped.recv(); }
+                    if sender.send(Ok(Started { sample_rate, frames, lost, stop })).is_ok() { let _ = stopped.recv(); }
                     drop(stream);
                 }
                 Err(error) => { let _ = sender.send(Err(error)); }
             }
         });
         match spawned {
-            Ok(_) => Self::Opening { device: device.to_owned(), started },
-            Err(error) => Self::Failed { device: device.to_owned(), error: error.to_string() },
+            Ok(_) => Self::Opening { device: device.to_owned(), started, error: previous },
+            Err(error) => Self::Failed { device: device.to_owned(), error: error.to_string(), since: Instant::now() },
         }
     }
 
@@ -284,19 +371,33 @@ impl AudioSource {
         match self { Self::Opening { device, .. } | Self::Failed { device, .. } => device, Self::Open(input) => &input.device }
     }
 
-    /// Takes the stream once it has started.
+    /// Takes the stream once it has started, notices a stream that was lost, and opens a failed input again after
+    /// [`RETRY_BACKOFF`].
     pub fn poll(&mut self) {
-        let Self::Opening { device, started } = self else { return };
-        let result = match started.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("The audio thread stopped".into()),
-        };
-        let device = std::mem::take(device);
-        *self = match result {
-            Ok(Started { sample_rate, frames, stop }) => Self::Open(AudioInput::new(device, sample_rate, frames, Box::new(stop))),
-            Err(error) => Self::Failed { device, error },
-        };
+        match self {
+            Self::Open(input) if input.lost.as_ref().is_some_and(|lost| lost.load(Ordering::Acquire)) => {
+                let device = std::mem::take(&mut input.device);
+                *self = Self::Failed { device, error: INPUT_LOST.into(), since: Instant::now() };
+            }
+            Self::Open(_) => {}
+            Self::Failed { device, error, since } if since.elapsed() >= RETRY_BACKOFF => {
+                *self = Self::spawn(device, Some(std::mem::take(error)));
+            }
+            Self::Failed { .. } => {}
+            Self::Opening { device, started, .. } => {
+                let result = match started.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => return,
+                    Err(mpsc::TryRecvError::Disconnected) => Err("The audio thread stopped".into()),
+                };
+                let device = std::mem::take(device);
+                *self = match result {
+                    Ok(Started { sample_rate, frames, lost, stop }) =>
+                        Self::Open(AudioInput::new(device, sample_rate, frames, Some(lost), Box::new(stop))),
+                    Err(error) => Self::Failed { device, error, since: Instant::now() },
+                };
+            }
+        }
     }
 
     /// Blocks until the input has started or failed.
@@ -316,8 +417,9 @@ impl AudioSource {
         match self { Self::Open(input) => Some(input), _ => None }
     }
 
+    /// Why the input is not running: it failed, or the attempt before the one under way did.
     pub fn error(&self) -> Option<&str> {
-        match self { Self::Failed { error, .. } => Some(error), _ => None }
+        match self { Self::Failed { error, .. } => Some(error), Self::Opening { error, .. } => error.as_deref(), Self::Open(_) => None }
     }
 }
 
@@ -327,8 +429,8 @@ pub const WAVE: usize = 1024;
 pub const SPECTRUM: usize = 1024;
 
 impl AudioInput {
-    fn new(device: String, sample_rate: u32, frames: rtrb::Consumer<[f32; 2]>, keep: Box<dyn Send>) -> Self {
-        Self { device, sample_rate, frames, analyzer: Analyzer::new(sample_rate as f32), wave: vec![[0.0; 2]; WAVE], wave_head: 0,
+    fn new(device: String, sample_rate: u32, frames: rtrb::Consumer<[f32; 2]>, lost: Option<Arc<AtomicBool>>, keep: Box<dyn Send>) -> Self {
+        Self { device, sample_rate, frames, analyzer: Analyzer::new(sample_rate as f32), wave: vec![[0.0; 2]; WAVE], wave_head: 0, lost,
             _keep: keep }
     }
 
@@ -364,6 +466,9 @@ pub struct Analyzer {
     fft: Arc<dyn RealToComplex<f32>>,
     input: Vec<f32>,
     spectrum: Vec<realfft::num_complex::Complex<f32>>,
+    scratch: Vec<realfft::num_complex::Complex<f32>>,
+    /// The Hann window the samples are weighted with before the transform.
+    hann: Vec<f32>,
     sample_rate: f32,
 }
 
@@ -372,7 +477,9 @@ impl Analyzer {
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(WINDOW);
         let input = fft.make_input_vec();
         let spectrum = fft.make_output_vec();
-        Self { window: vec![0.0; WINDOW], head: 0, fft, input, spectrum, sample_rate }
+        let scratch = fft.make_scratch_vec();
+        let hann = (0..WINDOW).map(|k| 0.5 - 0.5 * (std::f32::consts::TAU * k as f32 / (WINDOW - 1) as f32).cos()).collect();
+        Self { window: vec![0.0; WINDOW], head: 0, fft, input, spectrum, scratch, hann, sample_rate }
     }
 
     pub fn push_sample(&mut self, sample: f32) {
@@ -383,15 +490,17 @@ impl Analyzer {
     pub fn analyze(&mut self) -> AudioLevels {
         let rms = (self.window.iter().map(|s| s * s).sum::<f32>() / WINDOW as f32).sqrt();
         let ordered = self.window[self.head..].iter().chain(&self.window[..self.head]);
-        for (k, (x, s)) in self.input.iter_mut().zip(ordered).enumerate() {
-            let hann = 0.5 - 0.5 * (std::f32::consts::TAU * k as f32 / (WINDOW - 1) as f32).cos();
-            *x = s * hann;
-        }
-        let _ = self.fft.process(&mut self.input, &mut self.spectrum);
+        for ((x, s), w) in self.input.iter_mut().zip(ordered).zip(&self.hann) { *x = s * w; }
+        let _ = self.fft.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch);
         let bin_hz = self.sample_rate / WINDOW as f32;
+        let nyquist = self.sample_rate / 2.0;
         let band = |lo: f32, hi: f32| {
-            let (a, b) = ((lo / bin_hz).ceil() as usize, ((hi / bin_hz).floor() as usize).min(self.spectrum.len() - 1));
-            if b < a { return 0.0; }
+            // A band above the Nyquist frequency has nothing to measure.
+            if lo >= nyquist { return 0.0; }
+            let last = self.spectrum.len() - 1;
+            let (a, b) = ((lo / bin_hz).ceil() as usize, ((hi / bin_hz).floor() as usize).min(last));
+            // A band narrower than a bin (at a high sample rate) takes the bin nearest its middle.
+            let (a, b) = if b < a { let k = (((lo + hi) * 0.5 / bin_hz).round() as usize).min(last); (k, k) } else { (a, b) };
             // A full-scale sine through the Hann window peaks at N/4.
             self.spectrum[a..=b].iter().map(|c| c.norm()).sum::<f32>() / (b - a + 1) as f32 * 4.0 / WINDOW as f32
         };
@@ -743,6 +852,15 @@ mod tests {
         assert!((hz - 1000.0).abs() < 50.0, "peak at {hz} Hz");
     }
 
+    #[test]
+    fn the_lowest_band_reads_the_nearest_bin_at_a_high_sample_rate() {
+        // At 192 kHz a bin is 94 Hz wide, so the 40–78 Hz band holds no bin of its own.
+        let mut analyzer = Analyzer::new(192000.0);
+        for n in 0..4096 { analyzer.push_sample(0.8 * (std::f32::consts::TAU * 60.0 * n as f32 / 192000.0).sin()); }
+        let levels = analyzer.analyze();
+        assert!(levels.bands[0] > 0.2, "{:?}", levels.bands);
+    }
+
     /// The loudest of the nine bands.
     fn loudest(levels: &AudioLevels) -> usize { (0..BANDS).max_by(|&a, &b| levels.bands[a].total_cmp(&levels.bands[b])).unwrap() }
 
@@ -788,10 +906,47 @@ mod tests {
         // Sound sent before anyone listens is dropped.
         sound.send(&tone(1000.0));
         let mut input = AudioSource::open(OUTPUT, &sound).wait().unwrap();
+        let mut heard = Vec::new();
+        input.analyze(Some(&mut heard));
+        assert!(heard.is_empty(), "{} samples of sound from before the input listened", heard.len());
+        // Sound sent while it listens arrives whole.
         sound.send(&tone(100.0));
-        assert_eq!(loudest(&input.analyze(None)), 1);
+        let levels = input.analyze(Some(&mut heard));
+        assert_eq!(heard.len(), 2 * 4096);
+        assert_eq!(loudest(&levels), 1);
+        // Dropping the input stops the queueing: a listener that connects later finds nothing waiting.
         drop(input);
         sound.send(&tone(100.0));
+        let mut later = AudioSource::open(OUTPUT, &sound).wait().unwrap();
+        let mut missed = Vec::new();
+        later.analyze(Some(&mut missed));
+        assert!(missed.is_empty(), "{} samples queued with nobody listening", missed.len());
+    }
+
+    #[test]
+    fn an_older_output_input_dropping_leaves_the_newer_one_connected() {
+        let sound = OutputSound::default();
+        let old = AudioSource::open(OUTPUT, &sound).wait().unwrap();
+        let mut new = AudioSource::open(OUTPUT, &sound).wait().unwrap();
+        drop(old);
+        sound.send(&[[0.5; 2]; 100]);
+        let mut heard = Vec::new();
+        new.analyze(Some(&mut heard));
+        assert_eq!(heard.len(), 200);
+    }
+
+    #[test]
+    fn an_input_whose_stream_is_lost_fails_instead_of_freezing() {
+        let (_producer, frames) = rtrb::RingBuffer::new(8);
+        let lost = Arc::new(AtomicBool::new(false));
+        let mut source = AudioSource::Open(AudioInput::new("mic".into(), 48000, frames, Some(lost.clone()), Box::new(())));
+        source.poll();
+        assert!(source.input().is_some() && source.error().is_none());
+        lost.store(true, Ordering::Release);
+        source.poll();
+        assert!(source.input().is_none());
+        assert_eq!(source.error(), Some(INPUT_LOST));
+        assert_eq!(source.device(), "mic");
     }
 
     #[test]

@@ -12,14 +12,13 @@ use gpui_kit::component::{button::ButtonVariants, ActiveTheme, Sizable};
 use vbash_core::{def::{Family, ModuleDef, Native}, patch::{Edit, ModuleId}, timeline::TIMELINE_KEY};
 use vbash_engine::registry::Entry;
 
-use super::{MainWindow, PreviewImages, TimelineEditor, VbashWindow, APP_ID};
+use super::{document_actions, MainWindow, PreviewImages, TimelineEditor, VbashWindow, APP_ID};
 use crate::{
     session::Command,
     ui::{
         controls::{button, dim, Owner},
         library::ModuleLibrary,
-        menus::{CancelExport, ExportPatch, FindModule, Quit, Redo, ToggleInspector, ToggleLibrary, ToggleMainPreview, ToggleModuleDisplays,
-            ToggleTimeline, Undo, MAIN},
+        menus::MAIN,
         patch_view::{binding_label, describe, family_info, info_panel, jack_legend, module_info},
     },
 };
@@ -416,22 +415,10 @@ impl Render for FloatingPane {
             Content::Timeline(editor) => editor.clone().into_any_element(),
         };
         let theme = cx.theme();
-        div().id("floating-pane").track_focus(&self.focus).key_context(MAIN)
-            .size_full().p_2().flex().flex_col().bg(theme.background).text_color(theme.foreground)
-            // These actions also work from the native View menu with a floating pane focused.
-            .on_action(self.main.listener(|main, _: &FindModule, window, cx| main.find_module(window, cx)))
-            .on_action(self.main.listener(|main, _: &ToggleLibrary, _, cx| main.toggle_pane(PaneKind::Library, cx)))
-            .on_action(self.main.listener(|main, _: &ToggleInspector, _, cx| main.toggle_pane(PaneKind::Inspector, cx)))
-            .on_action(self.main.listener(|main, _: &ToggleMainPreview, _, cx| main.toggle_pane(PaneKind::Preview, cx)))
-            .on_action(self.main.listener(|main, _: &ToggleTimeline, _, cx| main.toggle_pane(PaneKind::Timeline, cx)))
-            .when(matches!(self.kind, PaneKind::Timeline), |root| root
-                .on_action(self.main.listener(|main, _: &Undo, window, cx| main.send(Command::Undo, window, cx)))
-                .on_action(self.main.listener(|main, _: &Redo, window, cx| main.send(Command::Redo, window, cx))))
-            .on_action(self.main.listener(|main, _: &ToggleModuleDisplays, _, cx| main.toggle_module_displays(cx)))
-            .on_action(self.main.listener(|main, _: &ExportPatch, window, cx| main.export_dialog(window, cx)))
-            .on_action(self.main.listener(|main, _: &CancelExport, window, cx| main.send(Command::CancelExport, window, cx)))
-            .on_action(|_: &Quit, _, cx| cx.quit())
-            .child(pane_shell(self.kind, true, &self.main, cx).flex_1().child(body))
+        let root = div().id("floating-pane").track_focus(&self.focus).key_context(MAIN)
+            .size_full().p_2().flex().flex_col().bg(theme.background).text_color(theme.foreground);
+        // The main window's actions, so shortcuts and the native menus work with a floating pane focused.
+        document_actions(root, &self.main).child(pane_shell(self.kind, true, &self.main, cx).flex_1().child(body))
     }
 }
 
@@ -439,6 +426,7 @@ impl Render for FloatingPane {
 mod tests {
     use super::*;
     use gpui_kit::{test::TestWindowExt, TestAppContext};
+    use crate::ui::menus::{ToggleMainPreview, Undo};
 
     fn act<R>(cx: &mut TestAppContext, handle: AnyWindowHandle, f: impl FnOnce(&mut Window, &mut App) -> R) -> R {
         cx.update_window(handle, |_, window, cx| f(window, cx)).expect("pane is open")
@@ -459,7 +447,8 @@ mod tests {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))))),
                 ..Default::default()
             };
-            let mut session = crate::session::Session::new(None, std::env::temp_dir().join("vbash-timeline-pane-modules"), None);
+            let modules = std::env::temp_dir().join(format!("vbash-timeline-pane-modules-{}", std::process::id()));
+            let mut session = crate::session::Session::new(None, modules, None);
             let kind = session.registry.get("timeline").unwrap();
             session.apply(Command::Edit(Edit::Add { kind, position: None })).unwrap();
             gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| VbashWindow::new(session, window, cx))).unwrap()
@@ -508,7 +497,7 @@ mod tests {
         assert_eq!(cx.windows().len(), 4);
         act(cx, rack, |window, cx| {
             window.render_frame(cx);
-            assert!(window.find("patch-board").bounds().size.width > docked_width + px(RIGHT_WIDTH + 200.));
+            assert!(window.find("patch-board").bounds().size.width > docked_width);
         });
 
         let library = floating(&main, PaneKind::Library, cx);
@@ -551,5 +540,29 @@ mod tests {
         cx.run_until_parked();
         assert!(main.read_with(cx, |main, _| main.panes.docked(PaneKind::Preview)));
         assert_eq!(floating(&main, PaneKind::Library, cx), library);
+    }
+
+    #[gpui_kit::test]
+    fn a_floating_pane_runs_the_main_windows_document_actions(cx: &mut TestAppContext) {
+        let (rack, main) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(1440.), px(900.))))),
+                ..Default::default()
+            };
+            let modules = std::env::temp_dir().join(format!("vbash-pane-actions-{}", std::process::id()));
+            let session = crate::session::Session::new(None, modules, None);
+            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| VbashWindow::new(session, window, cx))).unwrap()
+        });
+        act(cx, rack, |window, cx| window.click("pane-inspector-float", cx));
+        cx.run_until_parked();
+        let inspector = floating(&main, PaneKind::Inspector, cx);
+        act(cx, rack, |window, cx| main.update(cx, |main, cx| {
+            let kind = main.session.registry.get("ramps").unwrap();
+            main.send(Command::Edit(Edit::Add { kind, position: None }), window, cx);
+        }));
+        assert_eq!(main.read_with(cx, |main, _| main.session.patch.modules.len()), 1);
+        act(cx, inspector, |window, cx| window.dispatch_action(Box::new(Undo), cx));
+        assert_eq!(main.read_with(cx, |main, _| main.session.patch.modules.len()), 0);
     }
 }

@@ -488,6 +488,7 @@ fn port_kind(kind: &str) -> Result<PortKind, String> {
 }
 
 fn port(p: PortHeader) -> Result<PortDef, String> {
+    if !p.default.is_finite() { return Err(format!("port '{}': default must be finite", p.name)); }
     Ok(PortDef { kind: port_kind(&p.kind)?, name: p.name, default: p.default })
 }
 
@@ -495,6 +496,7 @@ fn param(p: ParamHeader) -> Result<ParamDef, String> {
     let n = &p.name;
     let choice = !p.choices.is_empty();
     if choice && p.cv { return Err(format!("param '{n}': a choice param cannot have cv")); }
+    if p.choices.len() == 1 { return Err(format!("param '{n}': a choice param needs at least two choices")); }
     let (min, max) = if choice {
         (0.0, (p.choices.len() - 1) as f32)
     } else {
@@ -505,10 +507,19 @@ fn param(p: ParamHeader) -> Result<ParamDef, String> {
         Some("log") => Scale::Log,
         Some(other) => return Err(format!("param '{n}': unknown scale '{other}'")),
     };
+    if !(min.is_finite() && max.is_finite() && (max - min).is_finite()) {
+        return Err(format!("param '{n}': min and max must be finite, with a finite range"));
+    }
     if !(min < max) { return Err(format!("param '{n}': min must be less than max")); }
     if scale == Scale::Log && min <= 0.0 { return Err(format!("param '{n}': a log scale needs min > 0")); }
     let default = p.default.unwrap_or(min);
+    if !default.is_finite() { return Err(format!("param '{n}': default must be finite")); }
     if !(min..=max).contains(&default) { return Err(format!("param '{n}': default is out of range")); }
+    if p.integer || choice {
+        for (what, value) in [("min", min), ("max", max), ("default", default)] {
+            if value.fract() != 0.0 { return Err(format!("param '{n}': an integer param needs a whole number {what}")); }
+        }
+    }
     Ok(ParamDef { label: p.label.unwrap_or_else(|| n.clone()), name: p.name, min, max, default, scale,
         integer: p.integer || choice, choices: p.choices, cv: p.cv })
 }
@@ -738,6 +749,45 @@ fn module(uv: vec2f) -> Out { var o: Out; return o; }
         rejects("//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n",
             "//! [[outputs]]\n//! name = \"out\"\n//! kind = \"rgb\"\n//! [[outputs]]\n//! name = \"out\"\n//! kind = \"mono\"\n",
             "duplicate output name 'out'");
+    }
+
+    #[test]
+    fn params_and_ports_must_be_finite_and_integer_params_whole() {
+        let range = "min = 0\n//! max = 1";
+        rejects(range, "min = nan\n//! max = 1", "min and max must be finite");
+        rejects(range, "min = 0\n//! max = inf", "min and max must be finite");
+        rejects(range, "min = -3e38\n//! max = 3e38", "min and max must be finite");
+        rejects("default = 0.5", "default = inf", "default must be finite");
+        rejects("default = 0.5", "default = nan", "default must be finite");
+        rejects("default = 1\n//! [[params]]", "default = inf\n//! [[params]]", "port 'b': default must be finite");
+        rejects("default = 1\n//! [[params]]", "default = nan\n//! [[params]]", "port 'b': default must be finite");
+        let whole = "min = 0\n//! max = 1\n//! default = 0.5";
+        rejects(whole, "min = 0\n//! max = 4\n//! default = 2.5\n//! integer = true", "an integer param needs a whole number default");
+        rejects(whole, "min = 0.5\n//! max = 4\n//! default = 1\n//! integer = true", "an integer param needs a whole number min");
+        rejects(whole, "min = 0\n//! max = 4.5\n//! default = 1\n//! integer = true", "an integer param needs a whole number max");
+        rejects("choices = [\"one\", \"two\"]", "choices = [\"one\", \"two\"]\n//! default = 0.5", "an integer param needs a whole number default");
+        rejects("choices = [\"one\", \"two\"]", "choices = [\"one\"]", "a choice param needs at least two choices");
+        let def = with(whole, "min = 0\n//! max = 4\n//! default = 2\n//! integer = true").unwrap();
+        assert_eq!((def.params[0].min, def.params[0].max, def.params[0].default), (0.0, 4.0, 2.0));
+    }
+
+    #[test]
+    fn knobs_map_unit_values_onto_linear_and_log_ranges_and_back() {
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 1e-4 * b.abs().max(1.0), "{a} != {b}");
+        let linear = SlotSpec { min: 10.0, max: 20.0, default: 10.0, scale: Scale::Linear, integer: false, choices: &[] };
+        assert_eq!([0.0, 0.5, 1.0].map(|u| linear.from_unit(u)), [10.0, 15.0, 20.0]);
+        assert_eq!([-1.0, 2.0].map(|u| linear.from_unit(u)), [10.0, 20.0]);
+        assert_eq!([5.0, 15.0, 25.0].map(|v| linear.to_unit(v)), [0.0, 0.5, 1.0]);
+        let log = SlotSpec { min: 1.0, max: 100.0, default: 1.0, scale: Scale::Log, integer: false, choices: &[] };
+        close(log.from_unit(0.5), 10.0);
+        close(log.to_unit(10.0), 0.5);
+        for unit in [0.0, 0.1, 0.5, 0.9, 1.0] {
+            close(log.to_unit(log.from_unit(unit)), unit);
+            close(linear.to_unit(linear.from_unit(unit)), unit);
+        }
+        let steps = SlotSpec { min: 0.0, max: 10.0, default: 0.0, scale: Scale::Linear, integer: true, choices: &[] };
+        assert_eq!(steps.from_unit(0.26), 3.0);
+        close(steps.to_unit(3.0), 0.3);
     }
 
     fn geometry_module(top: &str, output_kind: &str) -> Result<ModuleDef, String> {

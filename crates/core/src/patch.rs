@@ -3,7 +3,7 @@
 //! The patch: modules, cables between their jacks, and MIDI and OSC bindings,
 //! with the `.vbash` JSON file format.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::{BTreeMap, HashSet}, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -186,6 +186,16 @@ pub const TOO_MANY_OUTPUTS: &str = "At most 4 Output modules per patch";
 pub const FULL: &str = "The patch is full";
 pub const SWAP_FAMILY: &str = "Programs can only swap within their family";
 
+/// Whether a cable may run from an output jack to an input jack: both exist, audio meets only audio, and video stays out of control inputs.
+fn connectable(modules: &[Module], from: (ModuleId, u8), to: (ModuleId, u8)) -> Result<(), &'static str> {
+    let find = |id: ModuleId| modules.iter().find(|m| m.id == id);
+    let source = find(from.0).and_then(|m| m.def.outputs.get(usize::from(from.1))).map(|p| p.kind).ok_or(UNKNOWN)?;
+    let target = find(to.0).and_then(|m| m.def.input_jack(usize::from(to.1))).map(|(_, k)| k).ok_or(UNKNOWN)?;
+    if (source == PortKind::Audio) != (target == PortKind::Audio) { return Err(AUDIO_ONLY); }
+    if target == PortKind::Control && source != PortKind::Control { return Err(VIDEO_INTO_CONTROL); }
+    Ok(())
+}
+
 impl Patch {
     pub fn module(&self, id: ModuleId) -> Option<&Module> { self.modules.iter().find(|m| m.id == id) }
 
@@ -263,25 +273,29 @@ impl Patch {
         ids
     }
 
+    /// Adds a module of `kind` with the next free id and returns it.
+    pub fn add_module(&mut self, kind: Arc<ModuleDef>, position: Option<[u16; 2]>) -> Result<ModuleId, String> {
+        if self.modules.len() >= MAX_MODULES { return Err(FULL.into()); }
+        if kind.native() == Some(Native::Output) && self.outputs().len() >= MAX_OUTPUTS {
+            return Err(TOO_MANY_OUTPUTS.into());
+        }
+        let id = ModuleId(self.next_id);
+        self.next_id = self.next_id.checked_add(1).ok_or(FULL)?;
+        self.modules.push(Module { id, kind: kind.id.clone(), values: kind.default_values(), def: kind,
+            settings: BTreeMap::new(), position, collapsed: false });
+        Ok(id)
+    }
+
     pub fn apply(&mut self, edit: Edit) -> Result<Change, String> {
         match edit {
-            Edit::Add { kind, position } => {
-                if self.modules.len() >= MAX_MODULES { return Err(FULL.into()); }
-                if kind.native() == Some(Native::Output) && self.outputs().len() >= MAX_OUTPUTS {
-                    return Err(TOO_MANY_OUTPUTS.into());
-                }
-                let id = ModuleId(self.next_id);
-                self.next_id += 1;
-                self.modules.push(Module { id, kind: kind.id.clone(), values: kind.default_values(), def: kind,
-                    settings: BTreeMap::new(), position, collapsed: false });
-                Ok(Change::Structure)
-            }
+            Edit::Add { kind, position } => self.add_module(kind, position).map(|_| Change::Structure),
             Edit::Remove(id) => {
                 let index = self.modules.iter().position(|m| m.id == id).ok_or(UNKNOWN)?;
                 self.modules.remove(index);
                 self.cables.retain(|c| c.from.0 != id && c.to.0 != id);
                 self.midi.retain(|b| b.module != id);
                 self.osc.retain(|b| b.module != id);
+                for scene in self.scenes.iter_mut().flatten() { scene.values.remove(&id); }
                 Ok(Change::Structure)
             }
             Edit::Arrange(id, position) => {
@@ -293,10 +307,7 @@ impl Patch {
                 Ok(Change::Meta)
             }
             Edit::Connect { from, to } => {
-                let source = self.output_kind(from).ok_or(UNKNOWN)?;
-                let target = self.module(to.0).and_then(|m| m.def.input_jack(usize::from(to.1))).map(|(_, k)| k).ok_or(UNKNOWN)?;
-                if (source == PortKind::Audio) != (target == PortKind::Audio) { return Err(AUDIO_ONLY.into()); }
-                if target == PortKind::Control && source != PortKind::Control { return Err(VIDEO_INTO_CONTROL.into()); }
+                connectable(&self.modules, from, to)?;
                 let replaced = self.cables.iter().position(|c| c.to == to);
                 match replaced {
                     Some(k) => self.cables[k].from = from,
@@ -418,14 +429,8 @@ impl Patch {
                     None => return false,
                 }
             }
-            true
-        });
-        // A kind change can turn a video-to-control cable invalid.
-        let snapshot = self.clone();
-        self.cables.retain(|c| {
-            let source = snapshot.output_kind(c.from);
-            let target = snapshot.module(c.to.0).and_then(|m| m.def.input_jack(usize::from(c.to.1))).map(|(_, k)| k);
-            matches!((source, target), (Some(s), Some(t)) if t != PortKind::Control || s == PortKind::Control)
+            // A kind change can turn a cable invalid.
+            connectable(modules, c.from, c.to).is_ok()
         });
     }
 
@@ -475,10 +480,18 @@ impl Patch {
             unknown.dedup();
             return Err(format!("Patch uses unknown modules: {}", unknown.join(", ")));
         }
+        if wire.modules.len() > MAX_MODULES { return Err(FULL.into()); }
         let mut patch = Patch::default();
+        let mut ids = HashSet::new();
+        let mut outputs = 0;
         for w in &wire.modules {
-            if patch.module(ModuleId(w.id)).is_some() { return Err(format!("Invalid patch file: module id {} repeats", w.id)); }
+            if w.id == 0 { return Err("Invalid patch file: module id 0 is reserved".into()); }
+            if !ids.insert(w.id) { return Err(format!("Invalid patch file: module id {} repeats", w.id)); }
             let def = lookup(&w.kind).expect("checked above");
+            if def.native() == Some(Native::Output) {
+                outputs += 1;
+                if outputs > MAX_OUTPUTS { return Err(TOO_MANY_OUTPUTS.into()); }
+            }
             let values = (0..def.slot_count()).map(|slot| {
                 let spec = def.slot_spec(slot);
                 let name = def.slot_name(slot).expect("slot in range");
@@ -490,7 +503,6 @@ impl Patch {
             patch.modules.push(Module { id: ModuleId(w.id), kind: def.id.clone(), def, values, settings, position: w.position,
                 collapsed: w.collapsed });
         }
-        if patch.modules.len() > MAX_MODULES { return Err(FULL.into()); }
         for c in &wire.cables {
             let from = patch.module(ModuleId(c.from.module)).and_then(|m| {
                 m.def.output_index(&c.from.port).or_else(|| {
@@ -517,15 +529,20 @@ impl Patch {
                 let _ = patch.apply(Edit::BindOsc(OscBinding { address: b.address.clone(), module: ModuleId(b.module), slot }));
             }
         }
+        // A scene keeps only the modules the patch still has, so a freed id never inherits their values.
+        let Patch { modules, scenes, .. } = &mut patch;
         for s in &wire.scenes {
-            let Some(scene) = s.slot.checked_sub(1).and_then(|k| patch.scenes.get_mut(k)) else { continue };
-            *scene = Some(Scene { values: s.values.iter().filter_map(|(id, values)| Some((ModuleId(id.parse().ok()?), values.clone())))
-                .collect() });
+            let Some(scene) = s.slot.checked_sub(1).and_then(|k| scenes.get_mut(k)) else { continue };
+            *scene = Some(Scene { values: s.values.iter().filter_map(|(id, values)| {
+                let id = ModuleId(id.parse().ok()?);
+                modules.iter().any(|m| m.id == id).then(|| (id, values.clone()))
+            }).collect() });
         }
         let _ = patch.apply(Edit::SetMorph(wire.morph_seconds));
         let _ = patch.apply(Edit::SetTempo(wire.bpm));
         patch.quantize = Quantize::parse(&wire.quantize).unwrap_or_default();
-        patch.next_id = patch.modules.iter().map(|m| m.id.0).max().unwrap_or(0) + 1;
+        let max_id = patch.modules.iter().map(|m| m.id.0).max().unwrap_or(0);
+        patch.next_id = max_id.checked_add(1).ok_or_else(|| format!("Invalid patch file: module id {max_id} leaves no id for a new module"))?;
         Ok(patch)
     }
 }
@@ -640,9 +657,23 @@ pub(crate) mod tests {
             family: None, fader: None })
     }
 
-    fn add(patch: &mut Patch, def: &Arc<ModuleDef>) -> ModuleId {
-        patch.apply(Edit::Add { kind: def.clone(), position: None }).unwrap();
-        patch.modules.last().unwrap().id
+    fn add(patch: &mut Patch, def: &Arc<ModuleDef>) -> ModuleId { patch.add_module(def.clone(), None).unwrap() }
+
+    fn output_def() -> Arc<ModuleDef> {
+        let mut output = (*lfo()).clone();
+        output.id = "out".into();
+        output.body = Body::Native(Native::Output);
+        Arc::new(output)
+    }
+
+    /// A patch file of bare modules, `(id, kind)` in file order.
+    fn file(modules: &[(u32, &str)]) -> String {
+        let modules: Vec<_> = modules.iter().map(|(id, kind)| format!("{{\"id\": {id}, \"kind\": \"{kind}\"}}")).collect();
+        format!("{{\"version\": 1, \"modules\": [{}]}}", modules.join(", "))
+    }
+
+    fn load(text: &str) -> Result<Patch, String> {
+        Patch::from_json(text, |kind| match kind { "lfo" => Some(lfo()), "out" => Some(output_def()), _ => None })
     }
 
     #[test]
@@ -754,17 +785,80 @@ pub(crate) mod tests {
 
     #[test]
     fn at_most_four_outputs_and_the_lowest_id_is_main() {
-        let mut output = (*lfo()).clone();
-        output.body = Body::Native(Native::Output);
-        let output = Arc::new(output);
+        // The file lists the Outputs out of id order, so `outputs` has to sort them.
+        let mut patch = load(&file(&[(9, "out"), (4, "out"), (1, "lfo"), (6, "out"), (2, "out")])).unwrap();
+        let ids = |patch: &Patch| patch.outputs().iter().map(|id| id.0).collect::<Vec<_>>();
+        assert_eq!(ids(&patch), [2, 4, 6, 9]);
+        assert_eq!(patch.apply(Edit::Add { kind: output_def(), position: None }).unwrap_err(), TOO_MANY_OUTPUTS);
+        patch.apply(Edit::Remove(ModuleId(2))).unwrap();
+        assert_eq!(ids(&patch), [4, 6, 9]);
+        assert_eq!(patch.add_module(output_def(), None), Ok(ModuleId(10)));
+        assert_eq!(ids(&patch), [4, 6, 9, 10]);
+    }
+
+    #[test]
+    fn add_module_returns_the_id_it_took_and_refuses_a_full_patch() {
         let mut patch = Patch::default();
-        add(&mut patch, &lfo());
-        let ids: Vec<ModuleId> = (0..MAX_OUTPUTS).map(|_| add(&mut patch, &output)).collect();
-        assert_eq!(patch.apply(Edit::Add { kind: output.clone(), position: None }).unwrap_err(), TOO_MANY_OUTPUTS);
-        patch.apply(Edit::Remove(ids[0])).unwrap();
-        assert_eq!(patch.outputs(), ids[1..]);
-        add(&mut patch, &output);
-        assert_eq!(patch.outputs()[0], ids[1]);
+        assert_eq!(patch.add_module(lfo(), Some([3, 4])), Ok(ModuleId(1)));
+        assert_eq!(patch.module(ModuleId(1)).unwrap().position, Some([3, 4]));
+        patch.apply(Edit::Remove(ModuleId(1))).unwrap();
+        assert_eq!(patch.add_module(lfo(), None), Ok(ModuleId(2)));
+        for _ in 1..MAX_MODULES { patch.add_module(lfo(), None).unwrap(); }
+        let next_id = patch.next_id;
+        assert_eq!(patch.add_module(lfo(), None), Err(FULL.into()));
+        assert_eq!((patch.modules.len(), patch.next_id), (MAX_MODULES, next_id));
+    }
+
+    #[test]
+    fn a_file_cannot_make_a_module_the_patch_or_overflow_the_ids() {
+        assert!(load(&file(&[(0, "lfo")])).unwrap_err().contains("module id 0"));
+        assert!(load(&file(&[(1, "lfo"), (2, "lfo"), (1, "lfo")])).unwrap_err().contains("module id 1 repeats"));
+        assert!(load(&file(&[(u32::MAX, "lfo")])).unwrap_err().contains("no id for a new module"));
+        // The last id that leaves one more to count on loads, but the patch then has nothing to give a new module.
+        let mut patch = load(&file(&[(u32::MAX - 1, "lfo")])).unwrap();
+        assert_eq!(patch.next_id, u32::MAX);
+        assert_eq!(patch.add_module(lfo(), None), Err(FULL.into()));
+        assert_eq!(patch.modules.len(), 1);
+    }
+
+    #[test]
+    fn a_file_with_too_many_modules_or_outputs_is_refused() {
+        let many: Vec<(u32, &str)> = (1..=MAX_MODULES as u32 + 1).map(|id| (id, "lfo")).collect();
+        assert_eq!(load(&file(&many)).unwrap_err(), FULL);
+        assert_eq!(load(&file(&many[..MAX_MODULES])).unwrap().modules.len(), MAX_MODULES);
+        let outputs: Vec<(u32, &str)> = (1..=MAX_OUTPUTS as u32 + 1).map(|id| (id, "out")).collect();
+        assert_eq!(load(&file(&outputs)).unwrap_err(), TOO_MANY_OUTPUTS);
+        assert_eq!(load(&file(&outputs[..MAX_OUTPUTS])).unwrap().outputs().len(), MAX_OUTPUTS);
+    }
+
+    #[test]
+    fn a_removed_modules_scene_values_do_not_reach_the_module_that_reuses_its_id() {
+        let mut patch = Patch::default();
+        let (a, b) = (add(&mut patch, &lfo()), add(&mut patch, &lfo()));
+        patch.apply(Edit::StoreScene(0)).unwrap();
+        patch.apply(Edit::Remove(b)).unwrap();
+        assert_eq!(patch.scenes[0].as_ref().unwrap().values.keys().copied().collect::<Vec<_>>(), [a]);
+        let mut loaded = load(&patch.to_json()).unwrap();
+        assert_eq!(add(&mut loaded, &lfo()), b, "the freed id comes round again");
+        let targets = loaded.scene_targets(0);
+        assert!(!targets.is_empty() && targets.iter().all(|(id, _, _)| *id == a), "{targets:?}");
+        // A file that still has an entry for an absent module loses it on load.
+        patch.scenes[0].as_mut().unwrap().values.insert(b, BTreeMap::from([("rate".to_owned(), 5.0)]));
+        let loaded = load(&patch.to_json()).unwrap();
+        assert_eq!(loaded.scenes[0].as_ref().unwrap().values.keys().copied().collect::<Vec<_>>(), [a]);
+    }
+
+    #[test]
+    fn a_redefined_module_loses_cables_the_connect_rules_would_refuse() {
+        let (src, fx) = (shader("src", &[], &[], &["out"]), shader("fx", &["in"], &[], &["out"]));
+        let mut patch = Patch::default();
+        let (s, f) = (add(&mut patch, &src), add(&mut patch, &fx));
+        patch.apply(Edit::Connect { from: (s, 0), to: (f, 0) }).unwrap();
+        assert_eq!(patch.cables.len(), 1);
+        let mut audio = (*src).clone();
+        audio.outputs = vec![PortDef { name: "out".into(), kind: PortKind::Audio, default: 0.0 }];
+        patch.redefine(Arc::new(audio));
+        assert!(patch.cables.is_empty());
     }
 
     fn program(id: &str, family: &str, input: Option<&str>, extra: &str) -> Arc<ModuleDef> {

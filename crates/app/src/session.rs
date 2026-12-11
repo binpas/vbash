@@ -148,6 +148,8 @@ pub struct Session {
     /// The base of relative asset paths in the working patch and its undo history.
     asset_dir: Option<PathBuf>,
     pub modified: bool,
+    /// The patch as it was last opened or saved: `modified` is whether the patch differs from it.
+    saved: Patch,
     pub format: Format,
     /// The audio input: a device name, empty for the default input, or "System output".
     pub audio_device: String,
@@ -159,8 +161,7 @@ pub struct Session {
     learn_last: Option<(u8, u8, u8)>,
     /// Where relative encoders left each slot, in 0..1, so steps smaller than an integer slot add up.
     encoder_positions: HashMap<(ModuleId, u16), f32>,
-    pub recording: bool,
-    pub finishing_recording: bool,
+    pub record: RecordState,
     pub export: Option<ExportState>,
     pub output_open: bool,
     pub status: String,
@@ -210,9 +211,35 @@ pub enum ExportState {
     Cancelling,
 }
 
+/// Where a recording is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordState {
+    Idle,
+    /// Asked for; the engine has not answered yet.
+    Starting,
+    Recording,
+    /// Stop asked for; the engine is closing the file.
+    Finishing,
+}
+
+impl RecordState {
+    /// Starting or Recording: the Record control shows "Stop".
+    pub fn active(self) -> bool { matches!(self, RecordState::Starting | RecordState::Recording) }
+
+    /// Anything but Idle.
+    pub fn busy(self) -> bool { self != RecordState::Idle }
+}
+
 /// The save picker filters for MP4; it can still return a name with a different suffix.
 pub(crate) fn ensure_mp4(path: &mut PathBuf) -> bool {
     !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) && path.set_extension("mp4")
+}
+
+/// The save picker filters for patches; Save As appends the suffix to a name without it, keeping any other suffix.
+pub(crate) fn ensure_vbash(path: &mut PathBuf) -> bool {
+    let named = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("vbash"));
+    if !named { *path = sibling(path, ".vbash"); }
+    !named
 }
 
 /// A scene recall in progress: each knob goes from `from` to `to` over `seconds`.
@@ -246,6 +273,8 @@ enum Gesture {
     Move,
     /// A drag of one Output's warp corners.
     Warp(ModuleId),
+    /// The taps of the tempo: they join one step for as long as they average together.
+    Tap,
 }
 
 impl Gesture {
@@ -253,6 +282,7 @@ impl Gesture {
     fn window(self) -> Duration {
         match self {
             Gesture::Knob(..) | Gesture::Warp(_) => Duration::from_secs(1),
+            Gesture::Tap => TAP_RESET,
             Gesture::Move => Duration::from_millis(100),
         }
     }
@@ -352,8 +382,12 @@ fn gesture(edit: &Edit) -> Option<Gesture> {
 
 impl Session {
     pub fn new(settings_path: Option<PathBuf>, modules_dir: PathBuf, engine: Option<Engine>) -> Session {
-        let settings: Settings = settings_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let text = settings_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+        let (settings, unreadable) = match text.as_deref().map(serde_json::from_str::<Settings>) {
+            Some(Ok(settings)) => (settings, None),
+            Some(Err(error)) => (Settings::default(), Some(error)),
+            None => (Settings::default(), None),
+        };
         let defaults = Format::default();
         let format = Format {
             width: settings.width.unwrap_or(defaults.width),
@@ -367,7 +401,7 @@ impl Session {
         let mut session = Session { patch: Patch::default(), registry: Registry::load(&modules_dir), engine, path: None, asset_dir: None,
             modified: false, format, audio_device, osc_port, learning: false, learn: None, learn_last: None,
             encoder_positions: HashMap::new(),
-            recording: false, finishing_recording: false, export: None, output_open: false, status, module_errors: HashMap::new(),
+            record: RecordState::Idle, export: None, output_open: false, status, module_errors: HashMap::new(),
             modules_dir, settings_path,
             rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
             cc_learn: None, scene: None, scene_store: false, morph: None, patch_dir, file_dir: settings.file_dir,
@@ -376,7 +410,8 @@ impl Session {
             examples_dir: find_examples(), example: None,
             recent: settings.recent.into_iter().filter(|p| p.exists()).take(MAX_RECENT).collect(),
             check_updates: settings.check_updates.unwrap_or(true), update_checked: settings.update_checked.unwrap_or(0),
-            history: History::default() };
+            history: History::default(), saved: Patch::default() };
+        if let (Some(error), Some(path)) = (unreadable, session.settings_path.as_deref()) { session.status = keep_unreadable_settings(path, &error); }
         session.send(EngineMsg::SetFormat(format));
         session.send(EngineMsg::SetAudioDevice(session.audio_device.clone()));
         if let Some(path) = settings.last_patch.filter(|p| p.exists()) {
@@ -408,7 +443,7 @@ impl Session {
 
     pub(crate) fn export_blocker(&self) -> Option<&'static str> {
         if self.engine.is_none() { return Some(NO_GPU); }
-        if self.recording || self.finishing_recording { return Some("Stop recording and wait for it to finish before exporting"); }
+        if self.record.busy() { return Some("Stop recording and wait for it to finish before exporting"); }
         if self.export.is_some() { return Some("An export is already running"); }
         if !self.patch.modules.iter().any(|m| m.def.native() == Some(Native::Output)) {
             return Some("Add an Output module before exporting");
@@ -419,13 +454,14 @@ impl Session {
     pub(crate) fn check_export(&self, timeline: ModuleId) -> Result<(), &'static str> {
         if let Some(message) = self.export_blocker() { return Err(message); }
         let setting = self.timeline(timeline).map_err(|_| "Choose a Timeline module to export")?;
-        if Timeline::parse(setting).clips().next().is_none() { return Err("Choose a Timeline with at least one clip"); }
+        let parsed = Timeline::try_parse(setting).map_err(|_| "The timeline cannot be read")?;
+        if parsed.clips().next().is_none() { return Err("Choose a Timeline with at least one clip"); }
         Ok(())
     }
 
     /// The unresolved source lengths needed to append to one lane, with paths suitable for probing.
     pub(crate) fn timeline_sources(&self, module: ModuleId, lane: usize) -> Result<Vec<(String, PathBuf)>, String> {
-        let timeline = Timeline::parse(self.timeline(module)?);
+        let timeline = Timeline::try_parse(self.timeline(module)?)?;
         let mut sources = Vec::new();
         for clip in timeline.lanes.get(lane).into_iter().flat_map(|lane| &lane.clips) {
             if clip.end_at(self.patch.bpm).is_some() || sources.iter().any(|(key, _)| *key == clip.path) { continue; }
@@ -439,7 +475,7 @@ impl Session {
 
     fn change_timeline(&mut self, module: ModuleId, timeline: Timeline, label: &str, now: Instant) -> Result<(), String> {
         let value = timeline.to_setting();
-        self.record(label.into(), None, now, |s| s.edit(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value }))
+        self.record(label.into(), None, now, |s| s.edit(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value }, now))
     }
 
     pub fn apply(&mut self, cmd: Command) -> Result<(), String> { self.apply_at(cmd, Instant::now()) }
@@ -452,7 +488,7 @@ impl Session {
                 let gesture = gesture(&edit);
                 // A knob drag's later changes join its step and need no label.
                 let label = if self.continues(gesture, now) { String::new() } else { self.edit_label(&edit) };
-                self.record(label, gesture, now, |s| s.edit(edit))?;
+                self.record(label, gesture, now, |s| s.edit(edit, now))?;
                 if let Some(dir) = file_dir {
                     self.file_dir = Some(dir);
                     self.save_settings();
@@ -475,13 +511,13 @@ impl Session {
             }
             Command::TimelineEdit { module, edit, lengths } => {
                 let setting = self.timeline(module)?;
-                let mut timeline = Timeline::parse(setting);
+                let mut timeline = Timeline::try_parse(setting)?;
                 let label = edit.label();
                 edit.apply_with_lengths(&mut timeline, self.patch.bpm, &lengths)?;
                 self.change_timeline(module, timeline, label, now)?;
             }
             Command::InsertTimelineClips { module, lane, start, files, lengths } => {
-                let mut timeline = Timeline::parse(self.timeline(module)?);
+                let mut timeline = Timeline::try_parse(self.timeline(module)?)?;
                 timeline.resolve_lengths(lane, &lengths, self.patch.bpm)?;
                 let mut position = start;
                 for (path, length) in &files {
@@ -500,32 +536,23 @@ impl Session {
                 self.path = None;
                 self.asset_dir = None;
                 self.example = None;
-                self.modified = false;
-                self.module_errors.clear();
-                self.learn = None;
-                self.scene = None;
-                self.morph = None;
-                self.taps.clear();
-                self.pending_scene = None;
-                self.warp_edit = None;
-                self.history = History::default();
+                self.reset_document();
                 self.load();
-                self.retempo();
+                self.retempo(now);
             }
             Command::Open(path) => {
-                self.open(&path)?;
-                self.history = History::default();
-                if self.example.is_none() { self.remember(path); }
+                let absolute = self.open(&path)?;
+                if self.example.is_none() { self.remember(absolute); }
                 self.load();
-                self.retempo();
+                self.retempo(now);
                 self.save_settings();
             }
             Command::Save => {
                 let path = self.path.clone().ok_or("Choose a file with Save As")?;
                 self.write(&path)?;
             }
-            Command::SaveAs(path) => {
-                let path = if path.extension().is_some_and(|e| e == "vbash") { path } else { path.with_extension("vbash") };
+            Command::SaveAs(mut path) => {
+                ensure_vbash(&mut path);
                 self.write(&path)?;
                 self.remember(path.clone());
                 self.path = Some(path);
@@ -579,7 +606,7 @@ impl Session {
                 Launch::Restart => self.send(EngineMsg::Media { module, action: MediaAction::Restart }),
                 Launch::Set(edit) => {
                     let label = if clip == 0 { "Stop clips".to_owned() } else { format!("Launch clip {clip}") };
-                    self.record(label, None, now, |s| s.edit(edit))?;
+                    self.record(label, None, now, |s| s.edit(edit, now))?;
                 }
             },
             Command::LaunchColumn(k) => {
@@ -595,24 +622,13 @@ impl Session {
                     }
                 }
                 if !edits.is_empty() {
-                    self.record(format!("Launch column {}", k + 1), None, now, |s| edits.into_iter().try_for_each(|e| s.edit(e)))?;
+                    self.record(format!("Launch column {}", k + 1), None, now, |s| edits.into_iter().try_for_each(|e| s.edit(e, now)))?;
                 }
                 for module in restarts { self.send(EngineMsg::Media { module, action: MediaAction::Restart }); }
             }
             Command::ToggleRecording { from_start } => {
                 if self.engine.is_none() { return Err(NO_GPU.into()); }
-                if self.export.is_some() { return Err("Cancel the export or wait for it to finish before recording".into()); }
-                if self.finishing_recording { return Ok(()); }
-                if self.recording {
-                    self.recording = false;
-                    self.finishing_recording = true;
-                    self.send(EngineMsg::StopRecording);
-                    self.status = "Finishing the recording…".into();
-                } else {
-                    self.recording = true;
-                    let path = vbash_engine::recording_path();
-                    self.send(if from_start { EngineMsg::StartRecordingFromStart(path) } else { EngineMsg::StartRecording(path) });
-                }
+                self.toggle_recording(from_start)?;
             }
             Command::LearnMode(on) => {
                 self.learning = on;
@@ -623,7 +639,7 @@ impl Session {
                 let binding = self.learn.and_then(|(module, slot)| self.patch.binding(module, slot).copied());
                 if let Some(binding) = binding {
                     let binding = MidiBinding { relative: !binding.relative, ..binding };
-                    self.record("Change binding".into(), None, now, |s| s.edit(Edit::Bind(binding)))?;
+                    self.record("Change binding".into(), None, now, |s| s.edit(Edit::Bind(binding), now))?;
                 }
             }
             Command::LearnTarget(module, slot) => {
@@ -634,7 +650,7 @@ impl Session {
             }
             Command::ClearBinding => {
                 if let Some((module, slot)) = self.learn {
-                    self.record("Unbind".into(), None, now, |s| s.edit(Edit::Unbind { module, slot }))?;
+                    self.record("Unbind".into(), None, now, |s| s.edit(Edit::Unbind { module, slot }, now))?;
                 }
             }
             Command::Midi(event) => {
@@ -644,22 +660,30 @@ impl Session {
                     Some(module) => {
                         let slots = self.patch.module(module).map(|m| (m.def.slot_index("cc"), m.def.slot_index("channel")));
                         if let Some((Some(cc), Some(channel))) = slots {
-                            self.edit(Edit::SetParam { module, slot: cc as u16, value: f32::from(event.data1) })?;
-                            self.edit(Edit::SetParam { module, slot: channel as u16, value: f32::from(event.channel + 1) })?;
+                            self.record("Learn CC".into(), None, now, |s| {
+                                s.edit(Edit::SetParam { module, slot: cc as u16, value: f32::from(event.data1) }, now)?;
+                                s.edit(Edit::SetParam { module, slot: channel as u16, value: f32::from(event.channel + 1) }, now)
+                            })?;
                             self.status = format!("MIDI: CC{} on channel {}", event.data1, event.channel + 1);
                         }
                     }
-                    None => self.midi(event.channel, event.data1, event.data2)?,
+                    None => self.midi(event.channel, event.data1, event.data2, now)?,
                 }
             }
             Command::LearnCc(module) => self.cc_learn = if self.cc_learn == Some(module) { None } else { Some(module) },
-            Command::Osc(message) => self.osc(message)?,
+            Command::Osc(message) => self.osc(message, now)?,
             Command::ModulesChanged(paths) => {
                 for path in paths {
                     match self.registry.reload_file(&path) {
                         Some(def) => {
                             self.status = format!("Reloaded {}", def.name);
-                            self.patch.redefine(def);
+                            self.patch.redefine(def.clone());
+                            for step in self.history.undo.iter_mut().chain(self.history.redo.iter_mut()) { step.patch.redefine(def.clone()); }
+                            self.saved.redefine(def.clone());
+                            // The slot indices of a morph in progress belong to the old definition.
+                            if let Some(morph) = &mut self.morph {
+                                morph.targets.retain(|t| self.patch.module(t.0).is_none_or(|m| m.kind != def.id));
+                            }
                         }
                         None => {
                             let error = self.registry.entries.values().find(|e| e.file.as_deref() == Some(path.as_path()))
@@ -675,12 +699,12 @@ impl Session {
                 if programs.is_empty() { return Err(format!("No {} programs", family.label())); }
                 let kind = programs[self.random(programs.len())].clone();
                 let label = format!("Add {}", kind.name);
-                self.record(label, None, now, |s| s.edit(Edit::Add { kind, position }))?;
+                self.record(label, None, now, |s| s.edit(Edit::Add { kind, position }, now))?;
             }
-            Command::Program { module, action } => self.record("Change program".into(), None, now, |s| s.program(module, action))?,
+            Command::Program { module, action } => self.record("Change program".into(), None, now, |s| s.program(module, action, now))?,
             Command::Scene(k) if self.scene_store => {
                 self.scene_store = false;
-                self.record(format!("Store scene {}", k + 1), None, now, |s| s.edit(Edit::StoreScene(k)))?;
+                self.record(format!("Store scene {}", k + 1), None, now, |s| s.edit(Edit::StoreScene(k), now))?;
                 self.scene = Some(k);
                 self.status = format!("Stored scene {}", k + 1);
             }
@@ -690,14 +714,14 @@ impl Session {
                 if let Some(step) = self.history.undo.pop_back() {
                     let patch = std::mem::replace(&mut self.patch, step.patch);
                     self.history.redo.push(Step { label: step.label, patch });
-                    self.restored();
+                    self.restored(now);
                 }
             }
             Command::Redo => {
                 if let Some(step) = self.history.redo.pop() {
                     let patch = std::mem::replace(&mut self.patch, step.patch);
                     self.history.undo.push_back(Step { label: step.label, patch });
-                    self.restored();
+                    self.restored(now);
                 }
             }
             Command::Duplicate(id) => {
@@ -706,8 +730,7 @@ impl Session {
                 let (def, values, settings) = (m.def.clone(), m.values.clone(), m.settings.clone());
                 let position = m.position.map(|[x, y]| [x.saturating_add(DUPLICATE_OFFSET), y.saturating_add(DUPLICATE_OFFSET)]);
                 self.record(label, None, now, |s| {
-                    let copy = ModuleId(s.patch.next_id);
-                    s.patch.apply(Edit::Add { kind: def, position })?;
+                    let copy = s.patch.add_module(def, position)?;
                     let m = s.patch.modules.iter_mut().find(|m| m.id == copy).expect("the copy was just added");
                     m.values = values;
                     m.settings = settings;
@@ -739,7 +762,7 @@ impl Session {
                 self.save_settings();
             }
         }
-        if self.warp_edit.is_some_and(|m| self.patch.module(m).is_none()) { self.warp_edit = None; }
+        self.drop_stale_references();
         Ok(())
     }
 
@@ -761,9 +784,20 @@ impl Session {
             }
             return Ok(());
         }
-        let before = self.patch.clone();
-        change(self)?;
-        if same(&before, &self.patch) { return Ok(()); }
+        let (before, was_modified) = (self.patch.clone(), self.modified);
+        if let Err(error) = change(self) {
+            // A change that stopped halfway leaves nothing behind.
+            if !same(&before, &self.patch) {
+                self.patch = before;
+                self.load();
+            }
+            self.modified = was_modified;
+            return Err(error);
+        }
+        if same(&before, &self.patch) {
+            self.modified = was_modified;
+            return Ok(());
+        }
         self.history.undo.push_back(Step { label, patch: before });
         if self.history.undo.len() > MAX_UNDO { self.history.undo.pop_front(); }
         self.history.redo.clear();
@@ -779,13 +813,13 @@ impl Session {
     }
 
     /// After Undo or Redo swapped the patch in.
-    fn restored(&mut self) {
+    fn restored(&mut self, now: Instant) {
         self.history.gesture = None;
         self.morph = None;
         self.pending_scene = None;
-        self.modified = true;
+        self.modified = !same(&self.patch, &self.saved);
         self.load();
-        self.retempo();
+        self.retempo(now);
     }
 
     /// What an edit does, for its undo step.
@@ -829,16 +863,19 @@ impl Session {
         self.recent.truncate(MAX_RECENT);
     }
 
-    fn edit(&mut self, edit: Edit) -> Result<(), String> {
+    fn edit(&mut self, edit: Edit, now: Instant) -> Result<(), String> {
         let gentle = match &edit { Edit::Connect { from, to } => self.untouched_control_amount(*from, *to), _ => None };
+        let swapped = match &edit { Edit::Swap { module, .. } => Some(*module), _ => None };
         match self.patch.apply(edit)? {
             Change::Structure => self.load(),
             Change::Param { module, slot, value } => self.send(EngineMsg::SetParam { module, slot, value }),
             Change::Meta => (),
-            Change::Tempo => self.retempo(),
+            Change::Tempo => self.retempo(now),
         }
         self.modified = true;
-        if let Some((module, slot)) = gentle { self.edit(Edit::SetParam { module, slot, value: CONTROL_AMOUNT })?; }
+        // The slot indices of a morph in progress belong to the program that was swapped out.
+        if let (Some(module), Some(morph)) = (swapped, &mut self.morph) { morph.targets.retain(|t| t.0 != module); }
+        if let Some((module, slot)) = gentle { self.edit(Edit::SetParam { module, slot, value: CONTROL_AMOUNT }, now)?; }
         Ok(())
     }
 
@@ -863,7 +900,7 @@ impl Session {
     }
 
     /// Swaps a program: action 0 the previous of its family, 1 the next, 2 a random other one.
-    fn program(&mut self, module: ModuleId, action: usize) -> Result<(), String> {
+    fn program(&mut self, module: ModuleId, action: usize, now: Instant) -> Result<(), String> {
         let Some(family) = self.patch.module(module).and_then(|m| m.def.family) else { return Ok(()) };
         let programs = self.registry.family(family);
         let kind = &self.patch.module(module).expect("module exists").kind;
@@ -879,7 +916,7 @@ impl Session {
         };
         let kind = programs[index].clone();
         self.status = format!("{}: {}", family.label(), kind.name);
-        self.edit(Edit::Swap { module, kind })
+        self.edit(Edit::Swap { module, kind }, now)
     }
 
     /// Recalls scene `k`: knobs jump there, or morph there over the patch's morph time from `now`.
@@ -897,8 +934,8 @@ impl Session {
     }
 
     /// Keeps the beat where it is and counts on at the patch's tempo; the engine follows.
-    fn retempo(&mut self) {
-        self.clock = self.clock.with_bpm(self.patch.bpm, Instant::now());
+    fn retempo(&mut self, now: Instant) {
+        self.clock = self.clock.with_bpm(self.patch.bpm, now);
         self.send(EngineMsg::SetTempo(self.clock));
     }
 
@@ -912,7 +949,7 @@ impl Session {
         if let [first, .., last] = self.taps[..] {
             let beat = last.saturating_duration_since(first).as_secs_f64() / (self.taps.len() - 1) as f64;
             let bpm = (60.0 / beat) as f32;
-            self.record("Change tempo".into(), Some(Gesture::Knob(PATCH, TAP_SLOT)), now, |s| s.edit(Edit::SetTempo(bpm)))?;
+            self.record("Change tempo".into(), Some(Gesture::Tap), now, |s| s.edit(Edit::SetTempo(bpm), now))?;
         }
         self.clock = Tempo { bpm: self.patch.bpm, anchor: now, beats_at_anchor: snapped };
         self.send(EngineMsg::SetTempo(self.clock));
@@ -959,21 +996,20 @@ impl Session {
                 else { spec.from_unit(spec.to_unit(from) + (spec.to_unit(to) - spec.to_unit(from)) * t) };
             Some((module, slot, value))
         }).collect();
-        for (module, slot, value) in values { let _ = self.edit(Edit::SetParam { module, slot, value }); }
+        for (module, slot, value) in values { let _ = self.edit(Edit::SetParam { module, slot, value }, now); }
         if t >= 1.0 { self.morph = None; }
     }
 
     /// A MIDI or OSC message for the patch itself: `value` 0..1 for absolute controls, or relative encoder `steps`.
-    fn patch_action(&mut self, slot: u16, value: f32, steps: Option<i32>) -> Result<(), String> {
+    fn patch_action(&mut self, slot: u16, value: f32, steps: Option<i32>, now: Instant) -> Result<(), String> {
         if slot == MORPH_SLOT {
             let seconds = match steps { Some(steps) => self.patch.morph_seconds + steps as f32 * MORPH_STEP, None => value * MAX_MORPH };
-            return self.edit(Edit::SetMorph(seconds));
+            return self.edit(Edit::SetMorph(seconds), now);
         }
         let pressed = match steps { Some(steps) => steps != 0, None => value >= 0.5 };
         if !pressed { return Ok(()); }
-        let now = Instant::now();
         match slot {
-            s if usize::from(s) < SCENES => self.request_scene(usize::from(s), now)?,
+            s if usize::from(s) < SCENES => self.apply_at(Command::Scene(usize::from(s)), now)?,
             TAP_SLOT => self.tap(now)?,
             s if (COLUMN_SLOT..PATCH_SLOTS).contains(&s) => self.apply_at(Command::LaunchColumn(usize::from(s - COLUMN_SLOT)), now)?,
             _ => (),
@@ -982,42 +1018,45 @@ impl Session {
     }
 
     /// Sends an OSC message to OSC modules; it binds the learn target while learning, else moves bound knobs.
-    fn osc(&mut self, message: OscMessage) -> Result<(), String> {
+    fn osc(&mut self, message: OscMessage, now: Instant) -> Result<(), String> {
         self.send(EngineMsg::Osc(message.clone()));
         let Some(value) = message.value else { return Ok(()) };
         if self.learning {
             let Some((module, slot)) = self.learn else { return Ok(()) };
             self.status = format!("OSC {} learned", message.address);
-            return self.edit(Edit::BindOsc(OscBinding { address: message.address, module, slot }));
+            let binding = OscBinding { address: message.address, module, slot };
+            return self.record("Bind".into(), None, now, |s| s.edit(Edit::BindOsc(binding), now));
         }
         let actions: Vec<u16> = self.patch.osc.iter().filter(|b| b.address == message.address && b.module == PATCH).map(|b| b.slot).collect();
-        for slot in actions { self.patch_action(slot, value, None)?; }
+        for slot in actions { self.patch_action(slot, value, None, now)?; }
         let targets: Vec<(ModuleId, u16)> = self.patch.osc.iter().filter(|b| b.address == message.address)
             .map(|b| (b.module, b.slot)).collect();
         for (module, slot) in targets {
             let Some(def) = self.patch.module(module).map(|m| m.def.clone()) else { continue };
             match def.action(usize::from(slot)) {
-                Some(action) if def.family.is_some() => if value >= 0.5 { self.program(module, action)? },
-                Some(action) => if value >= 0.5 { self.apply(Command::LaunchClip { module, clip: launched_clip(action) })? },
-                None => self.edit(Edit::SetParam { module, slot, value: def.slot_spec(usize::from(slot)).from_unit(value) })?,
+                Some(action) if def.family.is_some() => if value >= 0.5 { self.program(module, action, now)? },
+                Some(action) => if value >= 0.5 { self.apply_at(Command::LaunchClip { module, clip: launched_clip(action) }, now)? },
+                None => self.edit(Edit::SetParam { module, slot, value: def.slot_spec(usize::from(slot)).from_unit(value) }, now)?,
             }
         }
         Ok(())
     }
 
-    fn midi(&mut self, channel: u8, cc: u8, value: u8) -> Result<(), String> {
+    fn midi(&mut self, channel: u8, cc: u8, value: u8, now: Instant) -> Result<(), String> {
         if self.learning {
             let Some((module, slot)) = self.learn else { return Ok(()) };
             // Absolute controls send only when their value changes, so a repeat is an endless encoder.
             let repeat = self.learn_last == Some((channel, cc, value));
             let known = self.patch.binding(module, slot).is_some_and(|b| (b.channel, b.cc) == (channel, cc) && b.relative);
             self.learn_last = Some((channel, cc, value));
-            return self.edit(Edit::Bind(MidiBinding { channel, cc, module, slot, relative: repeat || known }));
+            return self.record("Bind".into(), None, now, |s| {
+                s.edit(Edit::Bind(MidiBinding { channel, cc, module, slot, relative: repeat || known }), now)
+            });
         }
         let actions: Vec<(u16, bool)> = self.patch.midi.iter().filter(|b| (b.channel, b.cc) == (channel, cc) && b.module == PATCH)
             .map(|b| (b.slot, b.relative)).collect();
         for (slot, relative) in actions {
-            self.patch_action(slot, f32::from(value) / 127.0, relative.then(|| relative_steps(value)))?;
+            self.patch_action(slot, f32::from(value) / 127.0, relative.then(|| relative_steps(value)), now)?;
         }
         let (mut actions, mut launches) = (Vec::new(), Vec::new());
         let targets: Vec<(ModuleId, u16, f32, Option<f32>)> = self.patch.midi.iter().filter(|b| (b.channel, b.cc) == (channel, cc))
@@ -1045,36 +1084,33 @@ impl Session {
             }).collect();
         for (module, slot, value, position) in targets {
             if let Some(position) = position { self.encoder_positions.insert((module, slot), position); }
-            self.edit(Edit::SetParam { module, slot, value })?;
+            self.edit(Edit::SetParam { module, slot, value }, now)?;
         }
-        for (module, action) in actions { self.program(module, action)?; }
-        for (module, clip) in launches { self.apply(Command::LaunchClip { module, clip })?; }
+        for (module, action) in actions { self.program(module, action, now)?; }
+        for (module, clip) in launches { self.apply_at(Command::LaunchClip { module, clip }, now)?; }
         Ok(())
     }
 
-    fn open(&mut self, path: &Path) -> Result<(), String> {
+    /// Reads the patch at `path` and makes it the document; returns the absolute path.
+    fn open(&mut self, path: &Path) -> Result<PathBuf, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let patch = Patch::from_json(&text, |kind| self.registry.get(kind))?;
         let absolute = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
         self.patch = patch;
         self.asset_dir = absolute.parent().map(Path::to_path_buf);
         let example = self.examples_dir.as_deref().is_some_and(|dir| {
-            path.parent().and_then(|parent| std::fs::canonicalize(parent).ok()).as_deref() == Some(dir)
+            absolute.parent().and_then(|parent| std::fs::canonicalize(parent).ok()).as_deref() == Some(dir)
         });
         if example {
             self.path = None;
-            self.example = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            self.example = absolute.file_name().map(|n| n.to_string_lossy().into_owned());
         } else {
-            self.path = Some(path.to_owned());
-            self.patch_dir = path.parent().map(Path::to_path_buf);
+            self.path = Some(absolute.clone());
+            self.patch_dir = absolute.parent().map(Path::to_path_buf);
             self.example = None;
         }
-        self.modified = false;
-        self.module_errors.clear();
-        self.learn = None;
-        self.scene = None;
-        self.morph = None;
-        Ok(())
+        self.reset_document();
+        Ok(absolute)
     }
 
     fn write(&mut self, path: &Path) -> Result<(), String> {
@@ -1087,8 +1123,9 @@ impl Session {
         } else {
             self.patch.to_json()
         };
-        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_atomic(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         self.modified = false;
+        self.saved = self.patch.clone();
         self.status = format!("Saved {}", path.display());
         Ok(())
     }
@@ -1113,7 +1150,7 @@ impl Session {
             patch_dir: self.patch_dir.clone(), file_dir: self.file_dir.clone(), recent: self.recent.clone(),
             check_updates: Some(self.check_updates), update_checked: Some(self.update_checked) };
         if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
-        if let Ok(text) = serde_json::to_string_pretty(&settings) { let _ = std::fs::write(path, text); }
+        if let Ok(text) = serde_json::to_string_pretty(&settings) { let _ = write_atomic(path, text.as_bytes()); }
     }
 
     /// Applies what the engine reported with a frame.
@@ -1125,20 +1162,29 @@ impl Session {
             }
             EngineEvent::ModuleOk { module } => { self.module_errors.remove(&module); }
             EngineEvent::Recording { path, note } => {
-                if self.finishing_recording { return; }
-                self.recording = true;
+                if self.record == RecordState::Finishing { return; }
+                self.record = RecordState::Recording;
                 self.status = match note {
                     Some(note) => format!("Recording to {} ({note})", path.display()),
                     None => format!("Recording to {}", path.display()),
                 };
             }
             EngineEvent::RecordingStopped { path, error } => {
-                self.recording = false;
-                self.finishing_recording = false;
+                self.record = RecordState::Idle;
                 self.status = match error {
                     Some(error) => format!("Recording failed: {error}"),
                     None => format!("Recorded {}", path.display()),
                 };
+            }
+            EngineEvent::RecordingSplit { path, error } => {
+                self.status = match error {
+                    Some(error) => format!("Recording failed: {error}"),
+                    None => format!("Recorded {}", path.display()),
+                };
+            }
+            EngineEvent::RecordingCancelled => {
+                self.record = RecordState::Idle;
+                self.status = "Recording cancelled".into();
             }
             EngineEvent::ExportProgress { completed, total } => {
                 if matches!(self.export, Some(ExportState::Starting | ExportState::Rendering { .. })) {
@@ -1157,6 +1203,62 @@ impl Session {
         }
     }
 
+    /// The engine thread ended: drops the engine and returns export and recording to idle.
+    pub fn engine_lost(&mut self) {
+        self.engine = None;
+        self.export = None;
+        self.record = RecordState::Idle;
+    }
+
+    /// Starts or stops recording: Idle starts, Starting and Recording stop, Finishing waits for the engine.
+    fn toggle_recording(&mut self, from_start: bool) -> Result<(), String> {
+        if self.export.is_some() { return Err("Cancel the export or wait for it to finish before recording".into()); }
+        match self.record {
+            RecordState::Finishing => (),
+            RecordState::Starting | RecordState::Recording => {
+                self.record = RecordState::Finishing;
+                self.send(EngineMsg::StopRecording);
+                self.status = "Finishing the recording…".into();
+            }
+            RecordState::Idle => {
+                self.record = RecordState::Starting;
+                let path = vbash_engine::recording_path();
+                self.send(if from_start { EngineMsg::StartRecordingFromStart(path) } else { EngineMsg::StartRecording(path) });
+            }
+        }
+        Ok(())
+    }
+
+    /// After the patch was replaced by another document: forgets everything that belonged to the old one.
+    fn reset_document(&mut self) {
+        self.learn = None;
+        self.cc_learn = None;
+        self.scene = None;
+        self.scene_store = false;
+        self.morph = None;
+        self.taps.clear();
+        self.pending_scene = None;
+        self.warp_edit = None;
+        self.encoder_positions.clear();
+        self.module_errors.clear();
+        self.history = History::default();
+        self.saved = self.patch.clone();
+        self.modified = false;
+    }
+
+    /// Forgets what still points at a module that is gone: the warp, learn and CC-learn targets, encoder positions
+    /// and engine errors.
+    fn drop_stale_references(&mut self) {
+        let patch = &self.patch;
+        // Learning a patch control (scene, tap, morph) targets the patch itself.
+        let alive = |module: ModuleId| module == PATCH || patch.module(module).is_some();
+        if self.warp_edit.is_some_and(|m| !alive(m)) { self.warp_edit = None; }
+        if self.learn.is_some_and(|(m, _)| !alive(m)) { self.learn = None; }
+        if self.cc_learn.is_some_and(|m| !alive(m)) { self.cc_learn = None; }
+        self.encoder_positions.retain(|&(m, _), _| alive(m));
+        self.module_errors.retain(|&m, _| alive(m));
+    }
+
     /// `vbash — name`, with `*` when modified; an example reads `name (example)` until it is saved.
     pub fn title(&self) -> String {
         let name = match (&self.path, &self.example) {
@@ -1172,6 +1274,35 @@ fn file_parent(file: &str) -> Option<PathBuf> {
     Path::new(file).parent().filter(|dir| !dir.as_os_str().is_empty()).map(Path::to_path_buf)
 }
 
+/// `path` with `suffix` appended to its file name: `settings.json` and `.bak` make `settings.json.bak`.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Writes `bytes` to a temp file beside `path`, syncs it and renames it over `path`: a crash or a full disk
+/// leaves the old file whole.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = sibling(path, ".tmp");
+    let result = std::fs::File::create(&temp).and_then(|mut file| { file.write_all(bytes)?; file.sync_all() })
+        .and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result
+}
+
+/// Keeps a settings file that does not parse as `<name>.bak` before the next save replaces it, once: an earlier
+/// copy stays. Returns the status line that says so.
+fn keep_unreadable_settings(path: &Path, error: &serde_json::Error) -> String {
+    let backup = sibling(path, ".bak");
+    if backup.exists() { return format!("The settings cannot be read and will be replaced ({error}); {} keeps an earlier copy", backup.display()); }
+    match std::fs::copy(path, &backup) {
+        Ok(_) => format!("The settings cannot be read and will be replaced ({error}); the old file is kept as {}", backup.display()),
+        Err(e) => format!("The settings cannot be read and will be replaced ({error}); the old file cannot be kept: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,6 +1312,29 @@ mod tests {
         let def = session.registry.get(kind).unwrap();
         session.apply(Command::Edit(Edit::Add { kind: def, position: None })).unwrap();
         session
+    }
+
+    /// A temporary folder no other test or run uses, removed on drop, also when the test fails.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            for n in 0.. {
+                let dir = std::env::temp_dir().join(format!("vbash-{label}-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{}: {e}", dir.display()),
+                }
+            }
+            unreachable!()
+        }
+
+        fn path(&self) -> &Path { &self.0 }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
 
     fn midi(session: &mut Session, values: &[u8]) {
@@ -1246,7 +1400,8 @@ mod tests {
             s.apply(Command::Edit(Edit::Connect { from, to: (ModuleId(1), jack(param)) })).unwrap();
         };
         // Audio beat into zoom starts gentle; a ramp into rotate keeps the full range.
-        connect(&mut s, (ModuleId(2), 4), "zoom");
+        let beat = s.registry.get("audio").unwrap().output_index("beat").unwrap() as u8;
+        connect(&mut s, (ModuleId(2), beat), "zoom");
         assert_eq!(amount(&s, "zoom"), CONTROL_AMOUNT);
         connect(&mut s, (ModuleId(3), 0), "rotate");
         assert_eq!(amount(&s, "rotate"), 1.0);
@@ -1324,12 +1479,14 @@ mod tests {
 
     #[test]
     fn examples_load_whole() {
-        let registry = Registry::builtins();
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
         let mut loaded = 0;
         for path in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "vbash")) {
             let text = std::fs::read_to_string(&path).unwrap();
-            let patch = Patch::from_json(&text, |kind| registry.get(kind)).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let mut s = Session::new(None, std::env::temp_dir().join("vbash-no-user-modules"), None);
+            s.apply(Command::Open(path.clone())).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(s.asset_dir(), std::path::absolute(&dir).ok().as_deref(), "{}", path.display());
+            let patch = &s.patch;
             // Loading drops cables, bindings, scene values and params that do not resolve; the examples have none.
             let json: serde_json::Value = serde_json::from_str(&text).unwrap();
             let len = |key: &str| json[key].as_array().map_or(0, Vec::len);
@@ -1352,7 +1509,8 @@ mod tests {
 
     #[test]
     fn file_dialogs_remember_their_folders_across_launches() {
-        let dir = std::env::temp_dir().join(format!("vbash-dirs-{}", std::process::id()));
+        let guard = TempDir::new("dirs");
+        let dir = guard.path();
         let patches = dir.join("patches");
         std::fs::create_dir_all(&patches).unwrap();
         let (settings, modules) = (dir.join("settings.json"), std::env::temp_dir().join("vbash-no-user-modules"));
@@ -1363,13 +1521,13 @@ mod tests {
             files: vec![("/clips/night/a.mp4".into(), 3.0)], lengths: Vec::new() }).unwrap();
         s.apply(Command::SaveAs(patches.join("set"))).unwrap();
         let next = Session::new(Some(settings), modules, None);
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((next.patch_dir.as_deref(), next.file_dir.as_deref()), (Some(patches.as_path()), Some(Path::new("/clips/night"))));
     }
 
     #[test]
     fn examples_open_as_unsaved_copies() {
-        let dir = std::env::temp_dir().join(format!("vbash-examples-{}", std::process::id()));
+        let guard = TempDir::new("examples");
+        let dir = guard.path();
         let (examples, patches) = (dir.join("examples"), dir.join("patches"));
         std::fs::create_dir_all(&examples).unwrap();
         std::fs::create_dir_all(&patches).unwrap();
@@ -1394,7 +1552,6 @@ mod tests {
         assert_eq!((s.example.as_deref(), s.title().as_str()), (None, "vbash — mine.vbash"));
         s.apply(Command::Open(patches.join("mine.vbash"))).unwrap();
         assert_eq!(s.timeline_sources(module, 0).unwrap()[0].1, source);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn set(module: u32, slot: u16, value: f32) -> Command {
@@ -1616,7 +1773,8 @@ mod tests {
 
     #[test]
     fn recent_files_keep_the_last_ten_across_launches() {
-        let dir = std::env::temp_dir().join(format!("vbash-recent-{}", std::process::id()));
+        let guard = TempDir::new("recent");
+        let dir = guard.path();
         let (examples, patches) = (dir.join("examples"), dir.join("patches"));
         std::fs::create_dir_all(&examples).unwrap();
         std::fs::create_dir_all(&patches).unwrap();
@@ -1638,7 +1796,6 @@ mod tests {
         assert_eq!(next.recent, files(&[5, 11, 9, 8, 7, 6, 4, 3, 2]));
         next.apply(Command::ClearRecent).unwrap();
         let last = Session::new(Some(settings), modules, None);
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(next.recent.is_empty() && last.recent.is_empty());
     }
 
@@ -1651,14 +1808,15 @@ mod tests {
         assert!((s.patch.bpm - 150.0).abs() < 0.01, "{}", s.patch.bpm);
         assert_eq!((s.clock.anchor, s.clock.beats_at_anchor.fract()), (at(1600), 0.0));
         assert_eq!(s.undo_label().as_deref(), Some("Change tempo"));
-        s.apply(Command::Undo).unwrap();
+        s.apply_at(Command::Undo, at(3000)).unwrap();
         assert_eq!(s.patch.bpm, 120.0);
-        // Half and double keep the beat where it is.
-        for bpm in [60.0, 120.0] {
+        // Half and double keep the beat where it is: the new clock starts at the beat the old one had at that instant.
+        for (k, bpm) in [60.0, 120.0].into_iter().enumerate() {
             let before = s.clock;
-            s.apply(Command::Edit(Edit::SetTempo(bpm))).unwrap();
-            assert_eq!(s.clock.bpm, bpm);
-            assert!((s.clock.beats_at_anchor - before.beats(s.clock.anchor)).abs() < 1e-6);
+            let later = at(5000 + k as u64 * 4000);
+            s.apply_at(Command::Edit(Edit::SetTempo(bpm)), later).unwrap();
+            assert_eq!((s.clock.bpm, s.clock.anchor), (bpm, later));
+            assert!((s.clock.beats_at_anchor - before.beats(later)).abs() < 1e-9);
         }
     }
 
@@ -1733,5 +1891,307 @@ mod tests {
         }
         s.apply(Command::Undo).unwrap();
         assert_eq!(s.patch.module(ModuleId(2)).unwrap().setting(WARP_KEY), "");
+    }
+
+    #[test]
+    fn slow_taps_still_make_one_tempo_step() {
+        let mut s = session_with("ramps");
+        let t0 = Instant::now();
+        // 1.5 s apart: more than a knob gesture's second, less than the two that end a count.
+        for k in 0..4u64 { s.apply_at(Command::Tap, t0 + Duration::from_millis(k * 1500)).unwrap(); }
+        assert!((s.patch.bpm - 40.0).abs() < 0.01, "{}", s.patch.bpm);
+        assert_eq!(s.undo_label().as_deref(), Some("Change tempo"));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!((s.patch.bpm, s.undo_label().as_deref()), (120.0, Some("Add Ramps")));
+    }
+
+    #[test]
+    fn recording_follows_the_engine_from_start_to_idle() {
+        let mut s = session_with("ramps");
+        let recording = |name: &str| EngineEvent::Recording { path: name.into(), note: None };
+        let stopped = |name: &str, error: Option<&str>| EngineEvent::RecordingStopped { path: name.into(), error: error.map(str::to_owned) };
+        assert_eq!(s.record, RecordState::Idle);
+        s.toggle_recording(false).unwrap();
+        assert_eq!((s.record, s.record.active(), s.record.busy()), (RecordState::Starting, true, true));
+        s.engine_event(recording("a.mp4"));
+        assert_eq!(s.record, RecordState::Recording);
+        // A file that ends while the recording goes on changes only the message.
+        s.engine_event(EngineEvent::RecordingSplit { path: "a.mp4".into(), error: None });
+        assert_eq!((s.record, s.status.as_str()), (RecordState::Recording, "Recorded a.mp4"));
+        s.toggle_recording(false).unwrap();
+        assert_eq!((s.record, s.record.active(), s.record.busy()), (RecordState::Finishing, false, true));
+        // Another press and a late "recording" event leave it finishing.
+        s.toggle_recording(true).unwrap();
+        s.engine_event(recording("b.mp4"));
+        assert_eq!((s.record, s.status.as_str()), (RecordState::Finishing, "Finishing the recording…"));
+        s.engine_event(stopped("a.mp4", Some("disk full")));
+        assert_eq!((s.record, s.status.as_str()), (RecordState::Idle, "Recording failed: disk full"));
+        s.toggle_recording(false).unwrap();
+        s.engine_event(recording("c.mp4"));
+        s.engine_event(stopped("c.mp4", None));
+        assert_eq!((s.record, s.status.as_str()), (RecordState::Idle, "Recorded c.mp4"));
+        // Stopped before the engine answered: it reports the recording cancelled.
+        s.toggle_recording(true).unwrap();
+        s.toggle_recording(true).unwrap();
+        assert_eq!(s.record, RecordState::Finishing);
+        s.engine_event(EngineEvent::RecordingCancelled);
+        assert_eq!((s.record, s.status.as_str()), (RecordState::Idle, "Recording cancelled"));
+        // A running export keeps a recording from starting.
+        s.export = Some(ExportState::Starting);
+        assert!(s.toggle_recording(false).is_err());
+        assert_eq!(s.record, RecordState::Idle);
+    }
+
+    #[test]
+    fn a_cancelling_export_ignores_progress_and_a_lost_engine_ends_both_jobs() {
+        let mut s = session_with("ramps");
+        s.export = Some(ExportState::Starting);
+        s.engine_event(EngineEvent::ExportProgress { completed: 1, total: 9 });
+        assert_eq!(s.export, Some(ExportState::Rendering { completed: 1, total: 9 }));
+        s.export = Some(ExportState::Cancelling);
+        s.engine_event(EngineEvent::ExportProgress { completed: 2, total: 9 });
+        assert_eq!(s.export, Some(ExportState::Cancelling));
+        s.record = RecordState::Recording;
+        s.engine_lost();
+        assert_eq!((s.export, s.record, s.engine.is_none()), (None, RecordState::Idle, true));
+    }
+
+    #[test]
+    fn opening_a_patch_leaves_nothing_of_the_old_one_armed() {
+        let dir = TempDir::new("open");
+        let mut s = session_with("ramps");
+        s.apply(Command::Edit(Edit::SetQuantize(vbash_core::patch::Quantize::Bar))).unwrap();
+        s.apply(Command::ToggleSceneStore).unwrap();
+        s.apply(Command::Scene(0)).unwrap();
+        // The other patch has the same scene, but its knob stands elsewhere.
+        let mut other = s.patch.clone();
+        other.modules[0].values[0] = 0.4;
+        let other_path = dir.path().join("other.vbash");
+        std::fs::write(&other_path, other.to_json()).unwrap();
+        s.apply(set(1, 0, 0.3)).unwrap();
+        let t0 = Instant::now();
+        s.clock = Tempo::new(120.0, t0);
+        s.request_scene(0, t0 + Duration::from_millis(2500)).unwrap();
+        assert!(s.pending_scene.is_some());
+        s.apply(Command::LearnCc(ModuleId(1))).unwrap();
+        s.apply(Command::ToggleSceneStore).unwrap();
+        s.apply(Command::Open(other_path)).unwrap();
+        assert_eq!((s.pending_scene, s.cc_learn, s.scene_store), (None, None, false));
+        s.tick(t0 + Duration::from_millis(4000));
+        assert_eq!((s.patch.modules[0].values[0], s.scene), (0.4, None));
+    }
+
+    #[test]
+    fn a_learned_binding_is_its_own_undo_step() {
+        let mut s = session_with("ramps");
+        add(&mut s, "oscillator", None);
+        s.apply(Command::Edit(Edit::Connect { from: (ModuleId(1), 0), to: (ModuleId(2), 0) })).unwrap();
+        s.apply(Command::LearnMode(true)).unwrap();
+        s.apply(Command::LearnTarget(ModuleId(1), 0)).unwrap();
+        midi(&mut s, &[1]);
+        s.apply(Command::LearnTarget(ModuleId(2), 0)).unwrap();
+        s.apply(Command::Osc(OscMessage { address: "/a".into(), value: Some(0.5) })).unwrap();
+        assert_eq!((s.patch.midi.len(), s.patch.osc.len(), s.undo_label().as_deref()), (1, 1, Some("Bind")));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!((s.patch.midi.len(), s.patch.osc.len(), s.patch.cables.len()), (1, 0, 1));
+        s.apply(Command::Undo).unwrap();
+        assert_eq!((s.patch.midi.len(), s.patch.cables.len()), (0, 1));
+        s.apply(Command::Redo).unwrap();
+        assert_eq!(s.patch.midi.len(), 1);
+    }
+
+    #[test]
+    fn undo_and_redo_after_a_shader_reload_keep_the_new_definition() {
+        let dir = TempDir::new("modules");
+        let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/modules/ramps.wgsl")).unwrap();
+        let mine = source.replacen("id = \"ramps\"", "id = \"mine\"", 1);
+        let file = dir.path().join("mine.wgsl");
+        std::fs::write(&file, &mine).unwrap();
+        let mut s = Session::new(None, dir.path().to_path_buf(), None);
+        add(&mut s, "mine", None);
+        s.apply(set(1, 0, 0.2)).unwrap();
+        s.apply(Command::Undo).unwrap();
+        std::fs::write(&file, mine.replacen("name = \"Ramps\"", "name = \"Mine 2\"", 1)).unwrap();
+        s.apply(Command::ModulesChanged(vec![file])).unwrap();
+        let current = s.registry.get("mine").unwrap();
+        assert_eq!(current.name, "Mine 2");
+        assert!(Arc::ptr_eq(&s.patch.modules[0].def, &current));
+        s.apply(Command::Redo).unwrap();
+        assert!(Arc::ptr_eq(&s.patch.modules[0].def, &current));
+        s.apply(Command::Undo).unwrap();
+        assert!(Arc::ptr_eq(&s.patch.modules[0].def, &current));
+    }
+
+    #[test]
+    fn a_failing_multi_edit_leaves_the_patch_as_it_was() {
+        let mut s = session_with("ramps");
+        s.modified = false;
+        let (before, steps) = (s.patch.clone(), s.history.undo.len());
+        let now = Instant::now();
+        let result = s.record("Two edits".into(), None, now, |s| {
+            s.edit(Edit::SetParam { module: ModuleId(1), slot: 0, value: 0.3 }, now)?;
+            s.edit(Edit::Remove(ModuleId(9)), now)
+        });
+        assert_eq!(result.unwrap_err(), UNKNOWN);
+        assert!(same(&before, &s.patch));
+        assert_eq!((s.modified, s.history.undo.len()), (false, steps));
+    }
+
+    #[test]
+    fn a_program_swap_ends_the_morph_of_its_knobs() {
+        let mut s = session_with("ramps");
+        s.apply(Command::AddProgram { family: Family::Gen, position: None }).unwrap();
+        let program = ModuleId(2);
+        let c = s.patch.module(program).unwrap().def.slot_index("c").unwrap() as u16;
+        let def = s.patch.module(program).unwrap().def.clone();
+        let spec = def.slot_spec(usize::from(c));
+        let value = |s: &Session| s.patch.module(program).unwrap().values[usize::from(c)];
+        s.apply(set(2, c, spec.min)).unwrap();
+        s.apply(Command::ToggleSceneStore).unwrap();
+        s.apply(Command::Scene(0)).unwrap();
+        s.apply(set(2, c, spec.max)).unwrap();
+        s.apply(Command::Edit(Edit::SetMorph(10.0))).unwrap();
+        let t0 = Instant::now();
+        s.recall_scene(0, t0).unwrap();
+        s.tick(t0 + Duration::from_secs(1));
+        assert!(value(&s) < spec.max);
+        s.apply(Command::Program { module: program, action: 1 }).unwrap();
+        let swapped = s.patch.module(program).unwrap().values.clone();
+        s.tick(t0 + Duration::from_secs(9));
+        assert_eq!(s.patch.module(program).unwrap().values, swapped);
+    }
+
+    #[test]
+    fn references_to_a_removed_module_are_dropped() {
+        let mut s = session_with("ramps");
+        add(&mut s, "midi", None);
+        s.apply(Command::LearnMode(true)).unwrap();
+        // A target on the patch itself (a scene button) is not a module.
+        s.apply(Command::LearnTarget(PATCH, 1)).unwrap();
+        s.apply(set(1, 0, 0.1)).unwrap();
+        assert_eq!(s.learn, Some((PATCH, 1)));
+        s.apply(Command::LearnTarget(ModuleId(1), 0)).unwrap();
+        s.apply(Command::LearnCc(ModuleId(2))).unwrap();
+        s.encoder_positions.insert((ModuleId(1), 0), 0.5);
+        s.module_errors.insert(ModuleId(1), "bad".into());
+        s.module_errors.insert(ModuleId(2), "bad".into());
+        s.apply(Command::Edit(Edit::Remove(ModuleId(1)))).unwrap();
+        assert_eq!((s.learn, s.cc_learn), (None, Some(ModuleId(2))));
+        assert!(s.encoder_positions.is_empty());
+        assert_eq!(s.module_errors.keys().collect::<Vec<_>>(), [&ModuleId(2)]);
+        s.apply(Command::Edit(Edit::Remove(ModuleId(2)))).unwrap();
+        assert_eq!((s.cc_learn, s.module_errors.len()), (None, 0));
+    }
+
+    #[test]
+    fn modified_tracks_the_difference_from_the_saved_patch() {
+        let dir = TempDir::new("modified");
+        let mut s = session_with("ramps");
+        s.apply(Command::SaveAs(dir.path().join("a"))).unwrap();
+        assert!(!s.modified);
+        // An edit that changes nothing is no change.
+        s.apply(set(1, 0, 0.0)).unwrap();
+        assert!(!s.modified);
+        s.apply(set(1, 0, 0.4)).unwrap();
+        assert!(s.modified);
+        s.apply(Command::Undo).unwrap();
+        assert!(!s.modified);
+        s.apply(Command::Redo).unwrap();
+        assert!(s.modified);
+        s.apply(Command::Save).unwrap();
+        assert!(!s.modified);
+        s.apply(Command::Undo).unwrap();
+        assert!(s.modified);
+    }
+
+    #[test]
+    fn save_as_appends_vbash_to_a_foreign_suffix() {
+        let mut path = PathBuf::from("set.v2");
+        assert!(ensure_vbash(&mut path));
+        assert_eq!(path, Path::new("set.v2.vbash"));
+        assert!(!ensure_vbash(&mut path));
+        let mut bare = PathBuf::from("/x/set");
+        assert!(ensure_vbash(&mut bare));
+        assert_eq!(bare, Path::new("/x/set.vbash"));
+        let dir = TempDir::new("save-as");
+        let mut s = session_with("ramps");
+        s.apply(Command::SaveAs(dir.path().join("set.v2"))).unwrap();
+        assert_eq!(s.path.as_deref(), Some(dir.path().join("set.v2.vbash").as_path()));
+        assert!(dir.path().join("set.v2.vbash").is_file() && !dir.path().join("set.vbash").exists());
+    }
+
+    #[test]
+    fn a_write_replaces_the_file_whole_or_not_at_all() {
+        let dir = TempDir::new("atomic");
+        let file = dir.path().join("p.vbash");
+        std::fs::write(&file, "old").unwrap();
+        write_atomic(&file, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+        // A target that cannot be replaced stays, and no temp file is left beside it.
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(write_atomic(&folder, b"x").is_err());
+        let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["folder", "p.vbash"]);
+    }
+
+    #[test]
+    fn a_relative_patch_path_is_stored_absolute() {
+        // Cargo runs the tests in the package folder.
+        let mut names: Vec<_> = std::fs::read_dir("../../examples").unwrap().flatten().map(|e| e.file_name())
+            .filter(|n| Path::new(n).extension().is_some_and(|e| e == "vbash")).collect();
+        names.sort();
+        let relative = Path::new("../../examples").join(&names[0]);
+        let mut s = Session::new(None, std::env::temp_dir().join("vbash-no-user-modules"), None);
+        s.examples_dir = None;
+        s.apply(Command::Open(relative.clone())).unwrap();
+        let absolute = std::path::absolute(&relative).unwrap();
+        assert!(absolute.is_absolute());
+        assert_eq!((s.path.as_deref(), s.patch_dir.as_deref(), s.recent.first()), (Some(absolute.as_path()), absolute.parent(), Some(&absolute)));
+    }
+
+    #[test]
+    fn unreadable_settings_are_kept_once_before_they_are_replaced() {
+        let dir = TempDir::new("settings");
+        let (settings, modules) = (dir.path().join("settings.json"), std::env::temp_dir().join("vbash-no-user-modules"));
+        let backup = dir.path().join("settings.json.bak");
+        std::fs::write(&settings, "{\"fps\": \"fast\"}").unwrap();
+        let mut s = Session::new(Some(settings.clone()), modules.clone(), None);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{\"fps\": \"fast\"}");
+        assert!(s.status.contains("settings.json.bak"), "{}", s.status);
+        s.apply(Command::SetUpdateChecks(false)).unwrap();
+        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        // A second unreadable file does not replace the first copy.
+        std::fs::write(&settings, "garbage").unwrap();
+        let _ = Session::new(Some(settings), modules, None);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{\"fps\": \"fast\"}");
+    }
+
+    #[test]
+    fn a_scene_button_stores_while_store_is_armed() {
+        let mut s = session_with("ramps");
+        s.apply(Command::LearnMode(true)).unwrap();
+        s.apply(Command::LearnTarget(PATCH, 1)).unwrap();
+        midi(&mut s, &[127]);
+        s.apply(Command::LearnMode(false)).unwrap();
+        s.apply(Command::ToggleSceneStore).unwrap();
+        midi(&mut s, &[0, 127]);
+        assert!(s.patch.scenes.get(1).is_some_and(Option::is_some));
+        assert_eq!((s.scene_store, s.scene, s.status.as_str()), (false, Some(1), "Stored scene 2"));
+    }
+
+    #[test]
+    fn a_timeline_that_cannot_be_read_is_never_overwritten() {
+        let mut s = session_with("timeline");
+        let module = ModuleId(1);
+        let broken = "{\"lanes\": ";
+        s.apply(Command::Edit(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value: broken.into() })).unwrap();
+        let insert = Command::InsertTimelineClips { module, lane: 0, start: 0.0, files: vec![("a.mov".into(), 3.0)], lengths: Vec::new() };
+        assert!(s.apply(insert).unwrap_err().contains("cannot be read"));
+        let delete = Command::TimelineEdit { module, edit: TimelineEdit::Delete { lane: 0, index: 0 }, lengths: Vec::new() };
+        assert!(s.apply(delete).unwrap_err().contains("cannot be read"));
+        assert!(s.timeline_sources(module, 0).unwrap_err().contains("cannot be read"));
+        assert_eq!(s.timeline(module).unwrap(), broken);
     }
 }

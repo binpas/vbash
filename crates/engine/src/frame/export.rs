@@ -7,7 +7,7 @@ use vbash_core::{def::Native, patch::{ModuleId, Patch}, timeline::{Timeline, LAN
 use crate::{natives::{audio::RATE, FrameTime}, readback::Request, reader::{self, FrameCache}, record::ExportMovie,
     EngineEvent, Format, MediaAction};
 
-use super::{Gpu, Instance, MidiEvent, OscMessage, RenderStep, Renderer};
+use super::{Gpu, Instance, MidiEvent, OscMessage, Recording, RenderStep, Renderer};
 
 /// A fresh graph on the same device; exporting never seeks the live patch or reuses its feedback.
 pub(super) struct OfflineJob {
@@ -22,7 +22,7 @@ pub(super) struct OfflineJob {
 
 impl OfflineJob {
     pub(super) fn start(live: &Renderer, path: &Path, guide: ModuleId, loop_only: bool, format: Format) -> Result<Self, String> {
-        if live.recorder.is_some() || live.pending_recording.is_some() { return Err("Stop recording before exporting".into()); }
+        if !matches!(live.recording, Recording::Idle) { return Err("Stop recording before exporting".into()); }
         let limit = live.gpu.device.limits().max_texture_dimension_2d;
         if [format.width, format.height].into_iter().any(|n| n == 0 || n % 2 != 0 || n > limit) || !(1..=240).contains(&format.fps) {
             return Err(format!("Export requires even dimensions from 2 to {limit} pixels and 1–240 fps"));

@@ -174,12 +174,49 @@ fn module_files(dir: &Path, files: &mut Vec<PathBuf>) {
 mod tests {
     use super::*;
 
+    /// A temporary folder with a name no other run uses, removed on drop, also when the test fails.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            for n in 0.. {
+                let dir = std::env::temp_dir().join(format!("vbash-{label}-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{}: {e}", dir.display()),
+                }
+            }
+            unreachable!()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
     #[test]
     fn programs_list_by_family_and_keep_the_family_interface() {
+        use vbash_core::def::PROGRAM_PARAMS;
+
         let registry = Registry::builtins();
-        let gens = registry.family(Family::Gen);
-        assert_eq!(gens.len(), 14);
-        assert!(gens.windows(2).all(|w| w[0].name <= w[1].name));
+        for family in Family::ALL {
+            let programs = registry.family(family);
+            let id = family.id();
+            assert!(!programs.is_empty(), "no programs in family '{id}'");
+            assert!(programs.windows(2).all(|w| w[0].name <= w[1].name), "family '{id}' is not listed by name");
+            let first = &programs[0];
+            for def in &programs {
+                let name = &def.name;
+                assert_eq!(def.inputs.len(), first.inputs.len(), "{id}/{name}: inputs");
+                assert!(def.inputs.iter().zip(&first.inputs).all(|(p, q)| p.name == q.name && p.kind == q.kind), "{id}/{name}: inputs");
+                for param in PROGRAM_PARAMS {
+                    assert!(def.params.iter().any(|p| p.name == param && p.cv), "{id}/{name}: cv param '{param}'");
+                }
+                assert!(def.outputs.len() == 1 && def.outputs[0].name == "out", "{id}/{name}: outputs");
+                assert_eq!(def.geometry.is_some(), first.geometry.is_some(), "{id}/{name}: geometry");
+            }
+        }
         let plasma = BUILTIN.iter().find(|(f, _)| *f == "programs/gen_plasma.wgsl").unwrap().1;
         let broken = plasma.replacen("name = \"c\"", "name = \"cc\"", 1);
         assert_eq!(compile("mine.wgsl", &broken).unwrap_err(), "mine.wgsl: family 'gen' needs param 'c'");
@@ -188,8 +225,7 @@ mod tests {
     #[test]
     fn builtins_register_every_first_party_shader() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("modules");
-        let mut registered = BUILTIN.iter().filter_map(|(file, _)| file.ends_with(".wgsl").then_some(Path::new(file)))
-            .collect::<std::collections::BTreeSet<_>>();
+        let mut registered = BUILTIN.iter().map(|(file, _)| Path::new(file)).collect::<std::collections::BTreeSet<_>>();
         let mut dirs = vec![root.clone()];
         while let Some(dir) = dirs.pop() {
             for entry in dir.read_dir().unwrap() {
@@ -197,11 +233,13 @@ mod tests {
                 let path = entry.path();
                 if entry.file_type().unwrap().is_dir() {
                     dirs.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "wgsl") {
+                } else if is_module_file(&path) {
                     let rel = path.strip_prefix(&root).unwrap();
                     assert!(registered.remove(rel), "{} is not registered", rel.display());
-                    let source = std::fs::read_to_string(&path).unwrap();
-                    assert_eq!(source.lines().next(), Some("// SPDX-License-Identifier: GPL-3.0-only"), "{}", rel.display());
+                    if path.extension().is_some_and(|ext| ext == "wgsl") {
+                        let source = std::fs::read_to_string(&path).unwrap();
+                        assert_eq!(source.lines().next(), Some("// SPDX-License-Identifier: GPL-3.0-only"), "{}", rel.display());
+                    }
                 }
             }
         }
@@ -210,11 +248,10 @@ mod tests {
 
     #[test]
     fn all_builtins_validate() {
-        for (file, source) in BUILTIN {
-            compile(file, source).unwrap_or_else(|e| panic!("{e}"));
-        }
         let registry = Registry::builtins();
-        assert!(registry.entries.values().all(|e| e.error.is_none()));
+        for (key, entry) in &registry.entries {
+            if let Some(error) = &entry.error { panic!("{key}: {error}"); }
+        }
         assert_eq!(registry.entries.len(), BUILTIN.len() + natives::defs().len());
     }
 
@@ -294,8 +331,8 @@ mod tests {
 
     #[test]
     fn user_files_reload_and_conflict() {
-        let dir = std::env::temp_dir().join(format!("vbash-registry-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = TempDir::new("registry");
+        let dir = temp.0.clone();
         let ramps = BUILTIN[0].1;
         std::fs::write(dir.join("a.wgsl"), ramps.replacen("id = \"ramps\"", "id = \"mine\"", 1)).unwrap();
         std::fs::write(dir.join("b.wgsl"), ramps.replacen("id = \"ramps\"", "id = \"mine\"", 1)).unwrap();
@@ -316,6 +353,5 @@ mod tests {
         assert!(registry.reload_file(&dir.join("a.wgsl")).is_none());
         assert_eq!(registry.entries["mine"].error.as_deref(), Some("file deleted"));
         assert!(registry.get("mine").is_some());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -63,7 +63,8 @@ struct Split { @location(0) out: vec4f, @location(1) depth: vec4f }
 }
 "#;
 
-const SLOTS: u64 = 32;
+/// Draws per frame: every module may be a Model, and each draws once; the arena holds one uniform slot per draw.
+const SLOTS: u64 = vbash_core::patch::MAX_MODULES as u64;
 const SLOT: u64 = 256;
 const UNIFORM: u64 = 176;
 const SAMPLES: u32 = 4;
@@ -194,7 +195,8 @@ pub fn shape(index: usize) -> MeshData {
 /// Reads a Wavefront OBJ file: positions, texture coordinates and normals; polygons become triangle fans.
 pub fn load_obj(path: &Path) -> Result<MeshData, String> {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{name}: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+    let text = String::from_utf8_lossy(&bytes);
     parse_obj(&text).map_err(|error| error.replace("{}", &name))
 }
 
@@ -203,9 +205,9 @@ fn parse_obj(text: &str) -> Result<MeshData, String> {
     let not_obj = || "{}: not an OBJ file".to_owned();
     let (mut positions, mut uvs, mut normals) = (Vec::<[f32; 3]>::new(), Vec::<[f32; 2]>::new(), Vec::<[f32; 3]>::new());
     let mut faces: Vec<Vec<(usize, Option<usize>, Option<usize>)>> = Vec::new();
-    let floats = |words: std::str::SplitWhitespace<'_>, n: usize| -> Option<Vec<f32>> {
+    let floats = |words: std::str::SplitWhitespace<'_>, n: usize, least: usize| -> Option<Vec<f32>> {
         let values: Vec<f32> = words.take(n).map(|w| w.parse().ok()).collect::<Option<_>>()?;
-        (values.len() >= n.min(2)).then_some(values)
+        (values.len() >= least).then_some(values)
     };
     // 1-based indices, or negative ones counting back from the newest.
     let index = |word: &str, count: usize| -> Option<usize> {
@@ -217,15 +219,15 @@ fn parse_obj(text: &str) -> Result<MeshData, String> {
         let mut words = line.split_whitespace();
         match words.next() {
             Some("v") => {
-                let v = floats(words, 3).filter(|v| v.len() == 3).ok_or_else(not_obj)?;
+                let v = floats(words, 3, 3).ok_or_else(not_obj)?;
                 positions.push([v[0], v[1], v[2]]);
             }
             Some("vt") => {
-                let v = floats(words, 2).ok_or_else(not_obj)?;
+                let v = floats(words, 2, 1).ok_or_else(not_obj)?;
                 uvs.push([v[0], 1.0 - v.get(1).copied().unwrap_or(0.0)]);
             }
             Some("vn") => {
-                let v = floats(words, 3).filter(|v| v.len() == 3).ok_or_else(not_obj)?;
+                let v = floats(words, 3, 3).ok_or_else(not_obj)?;
                 normals.push(normalize3([v[0], v[1], v[2]]));
             }
             Some("f") => {
@@ -558,6 +560,12 @@ mod tests {
         let text = "# a square and a triangle\nv 0 0 0\nv 2 0 0\nv 2 2 0\nv 0 2 0\nvt 0 0\nvn 0 0 1\nf 1/1/1 2/1/1 3/1/1 4/1/1\nf -1 -2 -3\n";
         let mesh = parse_obj(text).unwrap();
         assert_eq!(mesh.indices.len(), 9);
+        // `f -1 -2 -3` is the last triangle: the fourth, third and second positions, centred on the square and scaled by 1/√2.
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let last: Vec<[f32; 3]> = mesh.indices[6..].iter().map(|&i| mesh.vertices[i as usize].pos).collect();
+        for (got, want) in last.iter().zip([[-h, h, 0.0], [h, h, 0.0], [h, -h, 0.0]]) {
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5), "{last:?}");
+        }
         // Centred and scaled into the unit sphere.
         let radius = mesh.vertices.iter().map(|v| v.pos.iter().map(|c| c * c).sum::<f32>().sqrt()).fold(0.0, f32::max);
         assert!((radius - 1.0).abs() < 1e-5);
@@ -565,6 +573,44 @@ mod tests {
         assert_eq!(parse_obj("hello world").unwrap_err(), "{}: not an OBJ file");
         assert_eq!(parse_obj("v 0 0 0\nv 1 0 0\nf 1 2\n").unwrap_err(), "{} has no triangles");
         assert_eq!(parse_obj("v 0 0 0\nf 1 2 9\n").unwrap_err(), "{}: not an OBJ file");
+    }
+
+    /// A temporary folder with a name no other run uses, removed on drop.
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            for n in 0.. {
+                let dir = std::env::temp_dir().join(format!("vbash-model-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{}: {e}", dir.display()),
+                }
+            }
+            unreachable!()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn obj_files_need_not_be_utf8() {
+        let temp = TempDir::new();
+        let path = temp.0.join("model.obj");
+        // Latin-1 bytes in a comment and an object name, as exporters write them.
+        std::fs::write(&path, b"# Caf\xe9 model\no Caf\xe9\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        assert_eq!(load_obj(&path).unwrap().indices.len(), 3);
+    }
+
+    #[test]
+    fn one_component_texture_coordinates_are_accepted() {
+        let mesh = parse_obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0.25\nvt 0.5 0.75\nf 1/1 2/2 3/1\n").unwrap();
+        assert_eq!(mesh.vertices.iter().map(|v| v.uv).collect::<Vec<_>>(), [[0.25, 1.0], [0.5, 0.25], [0.25, 1.0]]);
+        assert_eq!(parse_obj("v 0 0 0\nvt\n").unwrap_err(), "{}: not an OBJ file");
+        assert_eq!(parse_obj("v 0 0 0\nvt x\n").unwrap_err(), "{}: not an OBJ file");
     }
 
     #[test]

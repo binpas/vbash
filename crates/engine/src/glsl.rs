@@ -13,9 +13,11 @@ use vbash_core::def::{Body, Category, ModuleDef, ParamDef, PortDef, PortKind, Sc
 
 use crate::shader::{AUDIO_BINDING, JACK_SLOT, PARAM_SLOT};
 
-/// The most jacks and params a module has room for in the uniforms and bindings.
-const MAX_JACKS: usize = PARAM_SLOT - JACK_SLOT;
-const MAX_PARAMS: usize = crate::shader::AUDIO_SLOT - PARAM_SLOT;
+/// The most jacks and params a module has room for; `shader.rs` asserts that the uniform slots hold them.
+const MAX_JACKS: usize = vbash_core::def::MAX_INPUT_JACKS;
+const MAX_PARAMS: usize = vbash_core::def::MAX_PARAMS;
+/// The most choices of a `long` input, from `VALUES` or from `MIN..=MAX`.
+const MAX_CHOICES: usize = 64;
 
 /// What an imported file is, by its extension.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,6 +71,15 @@ fn param(name: &str, label: &str, min: f32, max: f32, default: f32) -> ParamDef 
         integer: false, choices: Vec::new(), cv: false }
 }
 
+/// The bounds of an ISF input's range, lowest first: `MIN > MAX` is swapped; equal or non-finite bounds, or a non-finite default, are errors.
+fn ordered_bounds(file: &str, name: &str, min: f32, max: f32, default: Option<f32>) -> Result<(f32, f32), String> {
+    if ![min, max, default.unwrap_or(min)].iter().all(|v| v.is_finite()) {
+        return Err(format!("{file}: input '{name}': MIN, MAX and DEFAULT must be finite"));
+    }
+    if min == max { return Err(format!("{file}: input '{name}': MIN and MAX must differ")); }
+    Ok((min.min(max), min.max(max)))
+}
+
 fn choice(name: &str, label: &str, choices: Vec<String>, default: usize) -> ParamDef {
     let max = choices.len().saturating_sub(1) as f32;
     ParamDef { integer: true, choices, ..param(name, label, 0.0, max, default as f32) }
@@ -116,8 +127,9 @@ impl Interface {
                         return clamp(q.x + q.y * vb_luma(vb_jack_{jack}(vb_uv())) * (q.w - q.z), q.z, q.w); }}");
                 }
                 Uniform::Long(i, values) => {
-                    let mut body = format!("return {};", values.last().copied().unwrap_or(0));
-                    for (k, v) in values.iter().enumerate().rev().skip(1) { body = format!("if (k == {k}) {{ return {v}; }} {body}"); }
+                    let mut body = String::new();
+                    for (k, v) in values.iter().enumerate().take(values.len().saturating_sub(1)) { let _ = write!(body, "if (k == {k}) {{ return {v}; }} "); }
+                    let _ = write!(body, "return {};", values.last().copied().unwrap_or(0));
                     let _ = writeln!(s, "int vb_long_{i}() {{ int k = int(vb_u[{}].x + 0.5); {body} }}", PARAM_SLOT + i);
                 }
                 Uniform::Image(j) => {
@@ -251,7 +263,7 @@ fn number(value: &Value) -> Option<f32> { value.as_f64().map(|v| v as f32).or_el
 /// An ISF file: the JSON header in the first comment describes its inputs.
 pub fn isf(file: &str, source: &str) -> Result<ModuleDef, String> {
     let start = source.find("/*").ok_or_else(|| format!("{file}: no ISF header (a JSON comment at the top)"))?;
-    let end = source[start..].find("*/").map(|e| start + e).ok_or_else(|| format!("{file}: the ISF header comment is not closed"))?;
+    let end = source[start + 2..].find("*/").map(|e| start + 2 + e).ok_or_else(|| format!("{file}: the ISF header comment is not closed"))?;
     let json: Value = serde_json::from_str(&source[start + 2..end]).map_err(|e| format!("{file}: ISF header: {e}"))?;
     let passes = json["PASSES"].as_array().map_or(0, Vec::len);
     if passes > 1 || json["PASSES"].as_array().is_some_and(|p| p.iter().any(|pass| pass.get("TARGET").is_some())) {
@@ -268,8 +280,9 @@ pub fn isf(file: &str, source: &str) -> Result<ModuleDef, String> {
         let index = interface.params.len();
         match kind {
             "float" => {
-                let (min, max) = (number(&input["MIN"]).unwrap_or(0.0), number(&input["MAX"]).unwrap_or(1.0));
-                interface.params.push(ParamDef { cv: true, ..param(name, label, min, max, number(&input["DEFAULT"]).unwrap_or(min)) });
+                let default = number(&input["DEFAULT"]);
+                let (min, max) = ordered_bounds(file, name, number(&input["MIN"]).unwrap_or(0.0), number(&input["MAX"]).unwrap_or(1.0), default)?;
+                interface.params.push(ParamDef { cv: true, ..param(name, label, min, max, default.unwrap_or(min)) });
                 interface.uniforms.push((name.into(), Uniform::Float(index)));
             }
             "bool" | "event" => {
@@ -278,9 +291,15 @@ pub fn isf(file: &str, source: &str) -> Result<ModuleDef, String> {
                 interface.uniforms.push((name.into(), Uniform::Bool(index)));
             }
             "long" => {
+                let too_many = || format!("{file}: input '{name}' has more than {MAX_CHOICES} values");
                 let values: Vec<i64> = match input["VALUES"].as_array() {
+                    Some(values) if values.len() > MAX_CHOICES => return Err(too_many()),
                     Some(values) => values.iter().filter_map(Value::as_i64).collect(),
-                    None => (number(&input["MIN"]).unwrap_or(0.0) as i64..=number(&input["MAX"]).unwrap_or(1.0) as i64).collect(),
+                    None => {
+                        let (min, max) = (number(&input["MIN"]).unwrap_or(0.0) as i64, number(&input["MAX"]).unwrap_or(1.0) as i64);
+                        if max.saturating_sub(min) >= MAX_CHOICES as i64 { return Err(too_many()); }
+                        (min..=max).collect()
+                    }
                 };
                 let labels: Vec<String> = match input["LABELS"].as_array() {
                     Some(labels) if labels.len() == values.len() => labels.iter().map(|l| l.as_str().unwrap_or_default().to_owned()).collect(),
@@ -301,8 +320,10 @@ pub fn isf(file: &str, source: &str) -> Result<ModuleDef, String> {
                 let range = |key: &str, k: usize| input[key].get(k).and_then(number);
                 let normalized = range("MIN", 0).is_none() || range("MAX", 0).is_none();
                 for (k, part) in ["x", "y"].iter().enumerate() {
-                    let (min, max) = if normalized { (0.0, 1.0) } else { (range("MIN", k).unwrap_or(0.0), range("MAX", k).unwrap_or(1.0)) };
-                    let default = if normalized { 0.5 } else { range("DEFAULT", k).unwrap_or((min + max) / 2.0) };
+                    let (min, max, default) = if normalized { (0.0, 1.0, 0.5) } else {
+                        let (min, max) = ordered_bounds(file, name, range("MIN", k).unwrap_or(0.0), range("MAX", k).unwrap_or(1.0), range("DEFAULT", k))?;
+                        (min, max, range("DEFAULT", k).unwrap_or((min + max) / 2.0))
+                    };
                     interface.params.push(param(&format!("{name}_{part}"), &format!("{label} {}", part.to_uppercase()), min, max, default));
                 }
                 interface.uniforms.push((name.into(), Uniform::Point(index, normalized)));
@@ -379,6 +400,10 @@ pub fn shadertoy(file: &str, source: &str) -> Result<ModuleDef, String> {
     });
     check_room(file, &interface)?;
     let mut header = interface.header();
+    if interface.audio {
+        header.push_str("vec4 vb_sound(vec2 c) { float v = textureLod(sampler2D(vb_audio, vb_samp), vec2(c.x, c.y < 0.5 ? 0.75 : 0.25), 0.0).r; \
+            if (c.y >= 0.5) { v = v * 0.5 + 0.5; } return vec4(v, v, v, 1.0); }\n");
+    }
     header.push_str("#define iResolution vec3(RENDERSIZE, 1.0)\n#define iTime TIME\n#define iTimeDelta TIMEDELTA\n\
         #define iFrame FRAMEINDEX\n#define iFrameRate 60.0\n#define iDate vec4(0.0)\n#define iSampleRate 44100.0\n\
         vec3 iChannelResolution[4];\n");
@@ -397,10 +422,6 @@ pub fn shadertoy(file: &str, source: &str) -> Result<ModuleDef, String> {
             // Shadertoy's sound texture has the spectrum in its lower row and the waveform above, 0 to 1.
             None => "vb_sound(c)".to_owned(),
         };
-        if jack.is_none() {
-            header.push_str("vec4 vb_sound(vec2 c) { float v = textureLod(sampler2D(vb_audio, vb_samp), vec2(c.x, c.y < 0.5 ? 0.75 : 0.25), 0.0).r; \
-                if (c.y >= 0.5) { v = v * 0.5 + 0.5; } return vec4(v, v, v, 1.0); }\n");
-        }
         let _ = writeln!(header, "vec4 vb_ch{n}(vec2 c) {{ return {read}; }}\nvec4 vb_ch{n}(vec2 c, float bias) {{ return vb_ch{n}(c); }}\n\
             vec4 vb_ch{n}_lod(vec2 c, float lod) {{ return vb_ch{n}(c); }}\n\
             vec4 vb_ch{n}_fetch(ivec2 p, int lod) {{ return vb_ch{n}((vec2(p) + 0.5) / RENDERSIZE); }}\n\
@@ -494,5 +515,62 @@ void main() {
         assert!(def.audio);
         assert_eq!(def.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["mouse_x", "mouse_y", "mouse_down"]);
         crate::shader::validate_named(&def, "Wobble.glsl").unwrap();
+    }
+
+    /// An ISF file whose only input is `input`, a JSON object.
+    fn isf_with(input: &str) -> String { format!("/*{{ \"INPUTS\": [ {input} ] }}*/\nvoid main() {{ gl_FragColor = vec4(1.0); }}\n") }
+
+    #[test]
+    fn a_comment_opening_with_slash_star_slash_is_an_error_not_a_panic() {
+        let error = isf("t.fs", "/*/ {} */\nvoid main() {}\n").unwrap_err();
+        assert!(error.starts_with("t.fs: ISF header: "), "{error}");
+        assert_eq!(isf("u.fs", "/*/ {}\nvoid main() {}\n").unwrap_err(), "u.fs: the ISF header comment is not closed");
+    }
+
+    #[test]
+    fn isf_float_bounds_are_ordered_and_must_be_finite_and_apart() {
+        let float = |extra: &str| isf("f.fs", &isf_with(&format!("{{ \"NAME\": \"x\", \"TYPE\": \"float\", {extra} }}")));
+        let def = float("\"MIN\": 1.0, \"MAX\": -1.0").unwrap();
+        assert_eq!((def.params[0].min, def.params[0].max, def.params[0].default), (-1.0, 1.0, -1.0));
+        assert_eq!(float("\"MIN\": 0.5, \"MAX\": 0.5").unwrap_err(), "f.fs: input 'x': MIN and MAX must differ");
+        let infinite = "f.fs: input 'x': MIN, MAX and DEFAULT must be finite";
+        assert_eq!(float("\"MIN\": 0.0, \"MAX\": 1e300").unwrap_err(), infinite);
+        assert_eq!(float("\"MIN\": -1e300, \"MAX\": 1.0").unwrap_err(), infinite);
+        assert_eq!(float("\"MIN\": 0.0, \"MAX\": 1.0, \"DEFAULT\": 1e300").unwrap_err(), infinite);
+    }
+
+    #[test]
+    fn isf_point_bounds_are_ordered_per_component_and_must_be_finite_and_apart() {
+        let point = |extra: &str| isf("p.fs", &isf_with(&format!("{{ \"NAME\": \"pt\", \"TYPE\": \"point2D\", {extra} }}")));
+        let def = point("\"MIN\": [1, 0], \"MAX\": [0, 2]").unwrap();
+        assert_eq!(def.params.iter().map(|p| (p.name.as_str(), p.min, p.max, p.default)).collect::<Vec<_>>(),
+            [("pt_x", 0.0, 1.0, 0.5), ("pt_y", 0.0, 2.0, 1.0)]);
+        assert_eq!(point("\"MIN\": [0, 1], \"MAX\": [1, 1]").unwrap_err(), "p.fs: input 'pt': MIN and MAX must differ");
+        let infinite = "p.fs: input 'pt': MIN, MAX and DEFAULT must be finite";
+        assert_eq!(point("\"MIN\": [0, 0], \"MAX\": [1e300, 1]").unwrap_err(), infinite);
+        assert_eq!(point("\"MIN\": [0, 0], \"MAX\": [1, 1], \"DEFAULT\": [0.5, 1e300]").unwrap_err(), infinite);
+    }
+
+    #[test]
+    fn isf_long_inputs_have_a_bounded_number_of_choices() {
+        let long = |extra: &str| isf("l.fs", &isf_with(&format!("{{ \"NAME\": \"n\", \"TYPE\": \"long\", {extra} }}")));
+        let too_many = "l.fs: input 'n' has more than 64 values";
+        assert_eq!(long("\"MIN\": 0, \"MAX\": 1e10").unwrap_err(), too_many);
+        assert_eq!(long("\"MIN\": -1e10, \"MAX\": 1e10").unwrap_err(), too_many);
+        assert_eq!(long("\"MIN\": 0, \"MAX\": 64").unwrap_err(), too_many);
+        let values: Vec<String> = (0..65).map(|v| v.to_string()).collect();
+        assert_eq!(long(&format!("\"VALUES\": [{}]", values.join(", "))).unwrap_err(), too_many);
+        let def = long("\"MIN\": 0, \"MAX\": 63").unwrap();
+        assert_eq!(def.params[0].choices.len(), 64);
+        crate::shader::validate_named(&def, "l.fs").unwrap();
+    }
+
+    #[test]
+    fn shadertoy_with_two_audio_channels_defines_the_sound_helper_once() {
+        let src = "// vbash: audio iChannel0\n// vbash: audio iChannel1\nvoid mainImage(out vec4 fragColor, in vec2 fragCoord) {\n\
+            fragColor = texture(iChannel0, vec2(fragCoord.x / iResolution.x, 0.25)) + texture(iChannel1, vec2(0.5, 0.75));\n}\n";
+        let def = shadertoy("Two.glsl", src).unwrap();
+        assert!(def.audio && def.inputs.is_empty());
+        crate::shader::validate_named(&def, "Two.glsl").unwrap();
     }
 }

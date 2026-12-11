@@ -183,6 +183,14 @@ impl ReadbackSet {
 
     pub fn copied_frame(&self) -> Option<u64> { self.copied.as_ref().map(|c| c.frame) }
 
+    /// Frees the full-resolution buffers that nothing asks for any more: the Output buffers unless `outputs`, the
+    /// recorder's unwarped one unless `record`. A set with copies in flight keeps them.
+    pub fn release(&mut self, outputs: bool, record: bool) {
+        if self.copied.is_some() { return; }
+        if !outputs { self.outputs.clear(); }
+        if !record { self.record = None; }
+    }
+
     /// Releases disabled preview buffers without copying pixels once their maps finish.
     fn collect_preview(buffer: &mut Option<Readback>, rows: u32, enabled: bool) -> Option<image::RgbaImage> {
         if !enabled {

@@ -4,7 +4,7 @@
 //! and inspector, the status bar, and the loops that feed it engine frames, MIDI, OSC and module file changes.
 
 use std::{
-    mem, path::PathBuf,
+    iter, mem, path::PathBuf,
     sync::{atomic::{AtomicU64, Ordering}, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -38,13 +38,15 @@ use super::{
     timeline::clip_options,
     APP_ID,
 };
-use crate::{midi::Midi, osc::OscListener, session::{Command, ExportState, Session}, update::{self, Installer, Release}, watch::watch};
+use crate::{midi::Midi, osc::OscListener, session::{ensure_vbash, Command, ExportState, RecordState, Session}, update::{self, Installer, Release}, watch::watch};
 
 mod export_dialog;
 mod panes;
 mod timeline_editor;
 use panes::{PaneKind, Panes};
 pub(super) use timeline_editor::TimelineEditor;
+#[cfg(test)]
+pub(super) use timeline_editor::{GUTTER, NAV, RULER};
 
 /// What the scene strip does, for its tooltip.
 const SCENES_HELP: &str = "Scenes save every knob in the patch. Click Store, then a number, to save; click a number to recall it. \
@@ -54,6 +56,62 @@ const SCENES_HELP: &str = "Scenes save every knob in the patch. Click Store, the
 
 /// How long the MIDI and OSC lamps stay lit after a message.
 const LAMP: Duration = Duration::from_millis(150);
+
+/// An action that replaces the patch or ends the session, so changes made since the last save would be lost.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Discard {
+    New,
+    Open(PathBuf),
+    Quit,
+}
+
+impl Discard {
+    /// What the patch is about to go through, for the unsaved-changes dialog.
+    fn what(&self) -> &'static str {
+        match self {
+            Self::New => "starting a new patch",
+            Self::Open(_) => "opening another patch",
+            Self::Quit => "quitting",
+        }
+    }
+}
+
+/// The unsaved-changes dialog's buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Save,
+    DontSave,
+    Cancel,
+}
+
+/// What must happen before a discarding action runs.
+#[derive(Debug, PartialEq, Eq)]
+enum Before {
+    Run,
+    Ask,
+}
+
+/// What a discarding action does after the user answered. A save runs the action only once it succeeded.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Run,
+    Save,
+    SaveAs,
+    Stop,
+}
+
+/// A patch that matches its file loses nothing, so only a modified one asks first.
+fn before_discarding(modified: bool) -> Before { if modified { Before::Ask } else { Before::Run } }
+
+/// Save writes to the patch's file when it has one, else asks where; Don't Save goes on, Cancel stops.
+fn after_answer(answer: Answer, has_file: bool) -> Next {
+    match answer {
+        Answer::Save if has_file => Next::Save,
+        Answer::Save => Next::SaveAs,
+        Answer::DontSave => Next::Run,
+        Answer::Cancel => Next::Stop,
+    }
+}
 
 pub(super) struct VbashWindow {
     pub(super) session: Session,
@@ -89,14 +147,19 @@ pub(super) struct VbashWindow {
     record_from_start: bool,
     midi: Option<Midi>,
     last_midi: Option<Instant>,
-    /// The OSC listener, its port, and where it sends messages (set once the window starts).
+    /// The OSC listener, the port it was last asked to bind, why that failed, and where it sends messages (set once
+    /// the window starts).
     osc: Option<OscListener>,
     osc_bound: u16,
+    osc_error: Option<String>,
     osc_tx: Option<async_channel::Sender<OscMessage>>,
     last_osc: Option<Instant>,
     _watcher: Option<notify::RecommendedWatcher>,
     title: String,
-    choosing: bool,
+    /// A native file dialog is open: only one at a time.
+    file_dialog: bool,
+    /// Clip files are being read for their lengths.
+    probing: bool,
     /// A pending clip picker must not apply to a different patch or to a module ID reused after undo.
     patch_epoch: u64,
     morph_slider: Entity<SliderState>,
@@ -125,8 +188,19 @@ impl MainWindow {
         if window.window_handle() == self.handle {
             let _ = self.view.update(cx, |main, cx| f(main, window, cx));
         } else {
-            let _ = self.handle.update(cx, |_, window, cx| self.view.update(cx, |main, cx| f(main, window, cx)));
+            self.with(cx, f);
         }
+    }
+
+    /// Runs `f` on the main window, from code that has no window of its own to pass.
+    fn with(&self, cx: &mut App, f: impl FnOnce(&mut VbashWindow, &mut Window, &mut Context<VbashWindow>)) {
+        let _ = self.handle.update(cx, |_, window, cx| self.view.update(cx, |main, cx| f(main, window, cx)));
+    }
+
+    /// Runs `f` on the main window once the update in progress is done.
+    fn defer_update(&self, cx: &mut App, f: impl FnOnce(&mut VbashWindow, &mut Window, &mut Context<VbashWindow>) + 'static) {
+        let main = self.clone();
+        cx.defer(move |cx| main.with(cx, f));
     }
 
     pub(super) fn send(&self, cmd: Command, window: &mut Window, cx: &mut App) {
@@ -134,10 +208,7 @@ impl MainWindow {
     }
 
     pub(super) fn defer_send(&self, cmd: Command, cx: &mut App) {
-        let main = self.clone();
-        cx.defer(move |cx| {
-            let _ = main.handle.update(cx, |_, window, cx| main.send(cmd, window, cx));
-        });
+        self.defer_update(cx, |main, window, cx| main.send(cmd, window, cx));
     }
 
     fn listener<E>(
@@ -162,42 +233,27 @@ impl ChoiceOwner for VbashWindow {
 }
 
 impl Owner for VbashWindow {
-    fn send(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) {
-        let reload_library = matches!(&cmd, Command::ModulesChanged(_));
-        if !matches!(&cmd, Command::Edit(Edit::SetParam { .. })) {
-            self.inspector_generation = self.inspector_generation.wrapping_add(1);
-        }
-        let new_document = matches!(&cmd, Command::New | Command::Open(_));
-        let replaces_patch = new_document || matches!(&cmd, Command::Undo | Command::Redo);
-        match self.session.apply(cmd) {
-            Ok(()) if replaces_patch => {
-                self.patch_epoch = self.patch_epoch.wrapping_add(1);
-                if new_document {
-                    self.timeline_module = None;
-                    self.close_timeline(cx);
-                }
-            }
-            Ok(()) => (),
-            Err(error) => self.session.status = error,
-        }
-        if reload_library {
-            self.panes.reload_library(&self.session.registry.entries, cx);
-        }
-        self.follow_up(window, cx);
-    }
+    fn send(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) { self.run(cmd, window, cx); }
 
     fn pick_file(&mut self, module: ModuleId, key: String, title: String, extensions: Vec<String>, window: &mut Window,
         cx: &mut Context<Self>)
     {
-        if mem::replace(&mut self.choosing, true) { return; }
+        if !self.claim_dialog(cx) { return; }
+        let epoch = self.patch_epoch;
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title(title);
         if let Some(dir) = &self.session.file_dir { dialog = dialog.set_directory(dir); }
         if !extensions.is_empty() { dialog = dialog.add_filter("Supported files", &extensions); }
         cx.spawn_in(window, async move |this, cx| {
             let file = dialog.pick_file().await.map(|f| f.path().to_string_lossy().into_owned());
             let _ = this.update_in(cx, |this, window, cx| {
-                this.choosing = false;
-                if let Some(value) = file { this.send(Command::Edit(Edit::SetSetting { module, key, value }), window, cx); }
+                this.file_dialog = false;
+                let Some(value) = file else { return };
+                if this.patch_epoch == epoch && this.session.patch.module(module).is_some() {
+                    this.send(Command::Edit(Edit::SetSetting { module, key, value }), window, cx);
+                } else {
+                    this.session.status = "The patch changed while choosing a file; the file was not used".into();
+                    this.follow_up(window, cx);
+                }
             });
         }).detach();
     }
@@ -210,8 +266,10 @@ impl Owner for VbashWindow {
         let Some(m) = self.session.patch.module(module) else { return };
         let setting = m.setting(TIMELINE_KEY).to_owned();
         let timeline = Timeline::parse(&setting);
-        let (view, epoch) = (cx.weak_entity(), self.patch_epoch);
-        clip_options(timeline, lane, clip, window, cx, move |timeline, window, cx| {
+        let (view, epoch, bpm) = (cx.weak_entity(), self.patch_epoch, self.session.patch.bpm);
+        // From the floating Timeline this runs in the main window, which may be behind.
+        window.activate_window();
+        clip_options(timeline, lane, clip, bpm, window, cx, move |timeline, window, cx| {
             let _ = view.update(cx, |this, cx| {
                 if this.patch_epoch == epoch && this.session.patch.module(module).is_some_and(|m| m.setting(TIMELINE_KEY) == setting) {
                     this.send(Command::Edit(Edit::SetSetting { module, key: TIMELINE_KEY.into(), value: timeline.to_setting() }), window, cx);
@@ -233,6 +291,129 @@ fn lamp(last: Option<Instant>, on: Hsla, off: Hsla) -> impl IntoElement {
 }
 
 impl VbashWindow {
+    /// Applies `cmd` and everything that follows from it but the redraw; whether it worked. A failure goes to the
+    /// status line.
+    fn apply(&mut self, cmd: Command, cx: &mut Context<Self>) -> bool {
+        let reload_library = matches!(&cmd, Command::ModulesChanged(_));
+        if !matches!(&cmd, Command::Edit(Edit::SetParam { .. })) {
+            self.inspector_generation = self.inspector_generation.wrapping_add(1);
+        }
+        let new_document = matches!(&cmd, Command::New | Command::Open(_));
+        let replaces_patch = new_document || matches!(&cmd, Command::Undo | Command::Redo);
+        let done = match self.session.apply(cmd) {
+            Ok(()) => {
+                if replaces_patch {
+                    self.patch_epoch = self.patch_epoch.wrapping_add(1);
+                }
+                if new_document {
+                    // Module IDs of the old document would name unrelated modules of the new one.
+                    self.timeline_module = None;
+                    self.close_timeline(cx);
+                    self.patch_view.reset();
+                    self.open_choice = None;
+                }
+                true
+            }
+            Err(error) => {
+                self.session.status = error;
+                false
+            }
+        };
+        if reload_library {
+            self.panes.reload_library(&self.session.registry.entries, cx);
+        }
+        done
+    }
+
+    /// [`apply`](Self::apply), then the redraw.
+    fn run(&mut self, cmd: Command, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let done = self.apply(cmd, cx);
+        self.follow_up(window, cx);
+        done
+    }
+
+    /// Applies a queue of commands with one redraw after all of them.
+    fn run_batch(&mut self, cmds: impl IntoIterator<Item = Command>, window: &mut Window, cx: &mut Context<Self>) {
+        for cmd in cmds { self.apply(cmd, cx); }
+        self.follow_up(window, cx);
+    }
+
+    /// Whether a native file dialog is open, which the status line says.
+    fn dialog_busy(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.file_dialog {
+            self.session.status = "A file dialog is already open".into();
+            cx.notify();
+        }
+        self.file_dialog
+    }
+
+    /// Takes the one native file dialog, or says why it is not free.
+    fn claim_dialog(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.dialog_busy(cx) { return false; }
+        self.file_dialog = true;
+        true
+    }
+
+    /// Runs a discarding action now when nothing would be lost, else asks about the changes first.
+    fn confirm_discard(&mut self, action: Discard, window: &mut Window, cx: &mut Context<Self>) {
+        match before_discarding(self.session.modified) {
+            Before::Run => self.discard(action, window, cx),
+            Before::Ask => self.ask_to_save(action, window, cx),
+        }
+    }
+
+    fn discard(&mut self, action: Discard, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            Discard::New => self.send(Command::New, window, cx),
+            Discard::Open(path) => self.send(Command::Open(path), window, cx),
+            Discard::Quit => cx.quit(),
+        }
+    }
+
+    /// The main window's close button: quits, unless unsaved changes need an answer first.
+    pub(super) fn close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if before_discarding(self.session.modified) == Before::Run {
+            cx.quit();
+            return true;
+        }
+        self.ask_to_save(Discard::Quit, window, cx);
+        false
+    }
+
+    /// Asks whether to save the changes before `action` discards them.
+    fn ask_to_save(&mut self, action: Discard, window: &mut Window, cx: &mut Context<Self>) {
+        // From a floating pane this runs in the main window, which may be behind.
+        window.activate_window();
+        let view = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let choice = |id: &'static str, label: &'static str, answer: Answer| {
+                let (view, action) = (view.clone(), action.clone());
+                button(id, label).on_click(move |_, window, cx| {
+                    window.close_dialog(cx);
+                    let _ = view.update(cx, |this, cx| this.answered(answer, action.clone(), window, cx));
+                })
+            };
+            dialog.title("Save changes?").width(px(440.))
+                .child(div().flex().flex_col().gap_3()
+                    .child(format!("The patch has unsaved changes. Save them before {}?", action.what()))
+                    .child(div().flex().justify_end().gap_2()
+                        .child(choice("unsaved-cancel", "Cancel", Answer::Cancel).ghost())
+                        .child(choice("unsaved-discard", "Don't Save", Answer::DontSave))
+                        .child(choice("unsaved-save", "Save", Answer::Save).primary())))
+        });
+    }
+
+    fn answered(&mut self, answer: Answer, action: Discard, window: &mut Window, cx: &mut Context<Self>) {
+        match after_answer(answer, self.session.path.is_some()) {
+            Next::Run => self.discard(action, window, cx),
+            Next::Save => {
+                if self.run(Command::Save, window, cx) { self.discard(action, window, cx); }
+            }
+            Next::SaveAs => self.save_dialog(Some(action), window, cx),
+            Next::Stop => (),
+        }
+    }
+
     fn pick_timeline_at(&mut self, module: ModuleId, lane: usize, start: f64, window: &mut Window, cx: &mut Context<Self>) {
         self.load_timeline_files(module, lane, start, None, window, cx);
     }
@@ -246,7 +427,12 @@ impl VbashWindow {
     fn load_timeline_files(&mut self, module: ModuleId, lane: usize, start: f64, paths: Option<Vec<PathBuf>>,
         window: &mut Window, cx: &mut Context<Self>)
     {
-        if self.choosing || paths.as_ref().is_some_and(Vec::is_empty) { return; }
+        if paths.as_ref().is_some_and(Vec::is_empty) || (paths.is_none() && self.dialog_busy(cx)) { return; }
+        if self.probing {
+            self.session.status = "Still reading the clips' lengths; try again in a moment".into();
+            cx.notify();
+            return;
+        }
         let Some(before) = self.session.patch.module(module).map(|m| m.setting(TIMELINE_KEY).to_owned()) else { return };
         let sources = match self.session.timeline_sources(module, lane) {
             Ok(sources) => sources,
@@ -256,7 +442,8 @@ impl VbashWindow {
                 return;
             }
         };
-        self.choosing = true;
+        self.file_dialog |= paths.is_none();
+        self.probing = true;
         let epoch = self.patch_epoch;
         let dialog = paths.is_none().then(|| {
             let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title(format!("Insert clips into Lane {}", lane + 1));
@@ -266,7 +453,11 @@ impl VbashWindow {
         cx.spawn_in(window, async move |this, cx| {
             let paths = match (paths, dialog) {
                 (Some(paths), _) => paths,
-                (_, Some(dialog)) => dialog.pick_files().await.unwrap_or_default().iter().map(|file| file.path().to_owned()).collect(),
+                (_, Some(dialog)) => {
+                    let picked: Vec<PathBuf> = dialog.pick_files().await.unwrap_or_default().iter().map(|file| file.path().to_owned()).collect();
+                    if this.update(cx, |this, _| this.file_dialog = false).is_err() { return; }
+                    picked
+                }
                 _ => unreachable!("there is a picker or a file drop"),
             };
             let result = if paths.is_empty() { None } else {
@@ -286,7 +477,7 @@ impl VbashWindow {
                 }).await)
             };
             let _ = this.update_in(cx, |this, window, cx| {
-                this.choosing = false;
+                this.probing = false;
                 if this.patch_epoch != epoch
                     || this.session.patch.module(module).is_none_or(|m| m.setting(TIMELINE_KEY) != before)
                 {
@@ -335,8 +526,9 @@ impl VbashWindow {
             timeline_editor, timeline_module: None,
             _pane_closed: pane_closed, inspector_generation: 0, outputs: Vec::new(),
             devices: Devices::default(), devices_for: None, audio_inputs: Vec::new(),
-            stats: Stats::default(), recording_since: None, record_from_start: false, midi: None, last_midi: None, osc: None, osc_bound: 0, osc_tx: None,
-            last_osc: None, _watcher: None, title: String::new(), choosing: false, patch_epoch: 0,
+            stats: Stats::default(), recording_since: None, record_from_start: false, midi: None, last_midi: None, osc: None, osc_bound: 0,
+            osc_error: None, osc_tx: None,
+            last_osc: None, _watcher: None, title: String::new(), file_dialog: false, probing: false, patch_epoch: 0,
             morph_slider, _morph_changed: morph_changed,
             update: None, update_progress: None, checking_update: false, update_file: None };
         this.follow_up(window, cx);
@@ -354,10 +546,7 @@ impl VbashWindow {
                     if this.update_in(cx, |this, window, cx| this.on_bundle(bundle, window, cx)).is_err() { break; }
                 }
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.session.engine.take();
-                    this.session.export = None;
-                    this.session.recording = false;
-                    this.session.finishing_recording = false;
+                    this.session.engine_lost();
                     this.follow_up(window, cx);
                 });
             }).detach();
@@ -366,9 +555,11 @@ impl VbashWindow {
         self.midi = Some(midi);
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
+                // Everything queued while the last batch ran is applied before one redraw.
+                let batch: Vec<_> = iter::once(event).chain(iter::from_fn(|| events.try_recv().ok())).map(Command::Midi).collect();
                 let sent = this.update_in(cx, |this, window, cx| {
                     this.last_midi = Some(Instant::now());
-                    this.send(Command::Midi(event), window, cx);
+                    this.run_batch(batch, window, cx);
                 });
                 if sent.is_err() { break; }
             }
@@ -394,25 +585,29 @@ impl VbashWindow {
         self.listen_osc();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(message) = osc_rx.recv().await {
+                let batch: Vec<_> = iter::once(message).chain(iter::from_fn(|| osc_rx.try_recv().ok())).map(Command::Osc).collect();
                 let sent = this.update_in(cx, |this, window, cx| {
                     this.last_osc = Some(Instant::now());
-                    this.send(Command::Osc(message), window, cx);
+                    this.run_batch(batch, window, cx);
                 });
                 if sent.is_err() { break; }
             }
         }).detach();
-        if let Some((watcher, changes)) = watch(&self.session.modules_dir) {
-            self._watcher = Some(watcher);
-            cx.spawn_in(window, async move |this, cx| {
-                while let Ok(first) = changes.recv().await {
-                    cx.background_executor().timer(Duration::from_millis(250)).await;
-                    let mut paths = vec![first];
-                    while let Ok(path) = changes.try_recv() { paths.push(path); }
-                    paths.sort();
-                    paths.dedup();
-                    if this.update_in(cx, |this, window, cx| this.send(Command::ModulesChanged(paths), window, cx)).is_err() { break; }
-                }
-            }).detach();
+        match watch(&self.session.modules_dir) {
+            Ok((watcher, changes)) => {
+                self._watcher = Some(watcher);
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(first) = changes.recv().await {
+                        cx.background_executor().timer(Duration::from_millis(250)).await;
+                        let mut paths = vec![first];
+                        while let Ok(path) = changes.try_recv() { paths.push(path); }
+                        paths.sort();
+                        paths.dedup();
+                        if this.update_in(cx, |this, window, cx| this.send(Command::ModulesChanged(paths), window, cx)).is_err() { break; }
+                    }
+                }).detach();
+            }
+            Err(error) => self.session.status = format!("Module hot reload is off: {error}"),
         }
     }
 
@@ -438,15 +633,19 @@ impl VbashWindow {
         self.follow_up(window, cx);
     }
 
-    /// (Re)binds the OSC port the session asks for; port 0 is off.
+    /// (Re)binds the OSC port the session asks for; port 0 is off. A bind that fails stays in `osc_error`.
     fn listen_osc(&mut self) {
         let Some(tx) = self.osc_tx.clone() else { return };
         self.osc = None;
+        self.osc_error = None;
         self.osc_bound = self.session.osc_port;
         if self.osc_bound == 0 { return; }
         match OscListener::start(self.osc_bound, tx) {
             Ok(listener) => self.osc = Some(listener),
-            Err(error) => self.session.status = error,
+            Err(error) => {
+                self.osc_error = Some(error.clone());
+                self.session.status = error;
+            }
         }
     }
 
@@ -461,10 +660,12 @@ impl VbashWindow {
             window.set_window_title(&title);
             self.title = title;
         }
-        match (self.session.recording, self.recording_since) {
-            (true, None) => self.recording_since = Some(Instant::now()),
-            (false, Some(_)) => self.recording_since = None,
-            _ => (),
+        // The timer starts when the engine confirms the recording, not at the click.
+        match (self.session.record, self.recording_since) {
+            (RecordState::Recording, None) => self.recording_since = Some(Instant::now()),
+            (RecordState::Recording, Some(_)) => (),
+            (_, Some(_)) => self.recording_since = None,
+            (_, None) => (),
         }
         self.sync_outputs(cx);
         self.sync_timeline(cx);
@@ -498,7 +699,7 @@ impl VbashWindow {
     }
 
     fn set_record_from_start(&mut self, checked: bool, cx: &mut Context<Self>) {
-        if self.session.recording || self.session.finishing_recording || self.session.export.is_some() { return; }
+        if self.session.record.busy() || self.session.export.is_some() { return; }
         self.record_from_start = checked;
         self.sync_menus(cx);
         cx.notify();
@@ -521,8 +722,7 @@ impl VbashWindow {
             audio_inputs: self.audio_inputs.clone(),
             osc_port: s.osc_port,
             output: s.output_open,
-            recording: s.recording,
-            finishing_recording: s.finishing_recording,
+            record: s.record,
             exporting: s.export.is_some(),
             cancelling_export: s.export == Some(ExportState::Cancelling),
             record_from_start: self.record_from_start,
@@ -581,8 +781,7 @@ impl VbashWindow {
 
     /// Opens output window `number` for an Output module: fullscreen on its display, else a plain window.
     fn open_output(&mut self, module: ModuleId, display: String, number: usize, cx: &mut Context<Self>) {
-        let main = cx.entity().downgrade();
-        let main_window = self.main.clone();
+        let main = self.main.clone();
         let screen = displays(cx).into_iter().find(|d| d.key == display).map(|d| d.display);
         self.outputs.push(OutputView { module, display: display.clone(), window: None });
         // The new window renders at once, so open it after this update.
@@ -599,15 +798,15 @@ impl VbashWindow {
                         ..Default::default() }
                 }
             };
-            let closing = main.clone();
+            let (closing, link) = (main.clone(), main.clone());
             let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                 window.on_window_should_close(cx, move |_, cx| {
-                    let _ = closing.update(cx, |this, cx| this.output_closed(module, cx));
+                    closing.defer_update(cx, move |this, window, cx| this.output_closed(module, window, cx));
                     true
                 });
-                cx.new(|cx| OutputWindow::new(module, main_window, window, cx))
+                cx.new(|cx| OutputWindow::new(module, link, window, cx))
             });
-            let _ = main.update(cx, |this, cx| {
+            main.with(cx, move |this, window, cx| {
                 let slot = this.outputs.iter_mut().find(|o| o.module == module && o.display == display && o.window.is_none());
                 match (opened, slot) {
                     (Ok((handle, view)), Some(slot)) => slot.window = Some((handle, view.downgrade())),
@@ -615,56 +814,66 @@ impl VbashWindow {
                     (Ok((handle, _)), None) => { let _ = handle.update(cx, |_, window, _| window.remove_window()); }
                     (Err(error), _) => {
                         this.outputs.retain(|o| o.module != module || o.window.is_some());
+                        if this.session.output_open { this.apply(Command::ToggleOutput, cx); }
                         this.session.status = format!("Cannot open the output window: {error}");
-                        if this.session.output_open { let _ = this.session.apply(Command::ToggleOutput); }
                     }
                 }
-                this.sync_outputs(cx);
-                cx.notify();
+                this.follow_up(window, cx);
             });
         });
     }
 
     /// The user closed an output window: Output goes off, closing the others too.
-    fn output_closed(&mut self, module: ModuleId, cx: &mut Context<Self>) {
+    fn output_closed(&mut self, module: ModuleId, window: &mut Window, cx: &mut Context<Self>) {
         self.outputs.retain(|o| o.module != module);
-        if self.session.output_open { let _ = self.session.apply(Command::ToggleOutput); }
-        self.sync_outputs(cx);
-        cx.notify();
+        if self.session.output_open { self.apply(Command::ToggleOutput, cx); }
+        self.follow_up(window, cx);
     }
 
-    /// The Open dialog, in the last patch's folder.
+    /// The Open dialog, in the last patch's folder. The chosen patch replaces the current one after the unsaved
+    /// changes were dealt with.
     fn open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if mem::replace(&mut self.choosing, true) { return; }
+        if !self.claim_dialog(cx) { return; }
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Open patch").add_filter("vbash patch", &["vbash"]);
         if let Some(dir) = &self.session.patch_dir { dialog = dialog.set_directory(dir); }
         cx.spawn_in(window, async move |this, cx| {
             let file = dialog.pick_file().await.map(|f| f.path().to_path_buf());
             let _ = this.update_in(cx, |this, window, cx| {
-                this.choosing = false;
-                if let Some(path) = file { this.send(Command::Open(path), window, cx); }
+                this.file_dialog = false;
+                if let Some(path) = file { this.confirm_discard(Discard::Open(path), window, cx); }
             });
         }).detach();
     }
 
-    fn save_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if mem::replace(&mut self.choosing, true) { return; }
+    /// The Save As dialog. `then` is the action that waits for the save, and runs once it succeeded.
+    fn save_dialog(&mut self, then: Option<Discard>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.claim_dialog(cx) { return; }
         let name = self.session.path.as_deref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
             .or_else(|| self.session.example.clone()).unwrap_or_else(|| "Untitled.vbash".into());
         let mut dialog = rfd::AsyncFileDialog::new().set_parent(window).set_title("Save patch").add_filter("vbash patch", &["vbash"])
             .set_file_name(name);
         if let Some(dir) = &self.session.patch_dir { dialog = dialog.set_directory(dir); }
+        let replace = rfd::AsyncMessageDialog::new().set_parent(window).set_title("Replace the existing patch?")
+            .set_level(rfd::MessageLevel::Warning).set_buttons(rfd::MessageButtons::YesNo);
         cx.spawn_in(window, async move |this, cx| {
-            let file: Option<PathBuf> = dialog.save_file().await.map(|f| f.path().to_path_buf());
+            let mut file: Option<PathBuf> = dialog.save_file().await.map(|f| f.path().to_path_buf());
+            // If adding the extension changes the destination, the save picker did not confirm that file.
+            if let Some(path) = &mut file
+                && ensure_vbash(path) && path.exists()
+                && replace.set_description(format!("{} already exists.", path.display())).show().await != rfd::MessageDialogResult::Yes
+            {
+                file = None;
+            }
             let _ = this.update_in(cx, |this, window, cx| {
-                this.choosing = false;
-                if let Some(path) = file { this.send(Command::SaveAs(path), window, cx); }
+                this.file_dialog = false;
+                let Some(path) = file else { return };
+                if this.run(Command::SaveAs(path), window, cx) && let Some(action) = then { this.discard(action, window, cx); }
             });
         }).detach();
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.path.is_some() { self.send(Command::Save, window, cx) } else { self.save_dialog(window, cx) }
+        if self.session.path.is_some() { self.send(Command::Save, window, cx) } else { self.save_dialog(None, window, cx) }
     }
 
     /// Copies the selected module and selects the copy.
@@ -727,7 +936,7 @@ impl VbashWindow {
     /// Asks for the latest release in the background. A `manual` check (Help ▸ Check for Updates) shows its answer;
     /// the daily one stays quiet, and a release it finds waits in the status bar.
     fn check_for_update(&mut self, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if mem::replace(&mut self.checking_update, true) { return; }
+        if self.update_progress.is_some() || mem::replace(&mut self.checking_update, true) { return; }
         if manual { self.session.status = "Checking for updates…".into(); }
         cx.spawn_in(window, async move |this, cx| {
             let result = cx.background_executor().spawn(async { update::check(env!("CARGO_PKG_VERSION")) }).await;
@@ -751,7 +960,7 @@ impl VbashWindow {
 
     /// What keeps an update from restarting vbash now.
     fn update_blocker(&self) -> Option<&'static str> {
-        if self.session.recording || self.session.finishing_recording { return Some("Stop recording first: updating restarts vbash."); }
+        if self.session.record.busy() { return Some("Stop recording first: updating restarts vbash."); }
         if self.session.export.is_some() { return Some("Finish or cancel the export first: updating restarts vbash."); }
         self.session.modified.then_some("Save the patch first: updating restarts vbash and reopens it.")
     }
@@ -765,7 +974,7 @@ impl VbashWindow {
             return;
         };
         let blocker = match (update::installer(), &release.asset) {
-            (_, None) => Some(format!("This release has no download for this system ({}).", update::PLATFORM)),
+            (_, None) => Some(format!("This release has no download for this system ({}-{}).", std::env::consts::OS, std::env::consts::ARCH)),
             (Installer::Manual(why), _) => Some(format!("{why}: download the new version from its release page.")),
             _ => self.update_blocker().map(str::to_owned),
         };
@@ -797,9 +1006,10 @@ impl VbashWindow {
         let progress = Arc::new(AtomicU64::new(0));
         self.update_progress = Some(progress.clone());
         cx.spawn_in(window, async move |this, cx| {
+            let downloading = asset.clone();
             let file = match ready {
                 Some(file) => Ok(file),
-                None => cx.background_executor().spawn(async move { update::download(&asset, &progress) }).await,
+                None => cx.background_executor().spawn(async move { update::download(&downloading, &progress) }).await,
             };
             let ready = this.update_in(cx, |this, window, cx| {
                 let file = match file {
@@ -821,10 +1031,22 @@ impl VbashWindow {
                 Some(file)
             });
             let Ok(Some(file)) = ready else { return };
-            let installed = cx.background_executor().spawn(async move { update::install(&update::installer(), &file) }).await;
+            let installed = cx.background_executor().spawn(async move { update::install(&update::installer(), &file, &asset) }).await;
             let _ = this.update_in(cx, |this, window, cx| match installed {
-                Ok(()) => cx.quit(),
+                // Recording, an export or edits may have begun during the install, and quitting would lose them.
+                Ok(()) => match this.update_blocker() {
+                    None => cx.quit(),
+                    Some(why) => {
+                        this.update = None;
+                        this.update_file = None;
+                        this.update_progress = None;
+                        this.session.status = format!("The update is installed and has started. {why}");
+                        this.follow_up(window, cx);
+                    }
+                },
                 Err(error) => {
+                    // A cached file that failed its check must not be installed again.
+                    this.update_file = None;
                     this.update_progress = None;
                     this.session.status = error;
                     this.follow_up(window, cx);
@@ -850,11 +1072,15 @@ impl VbashWindow {
     /// The menu bar (not on macOS), MIDI learn's progress, and the performance buttons.
     fn top_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let session = &self.session;
-        let recording = session.recording;
-        let recording_blocked = session.finishing_recording || session.export.is_some();
+        let recording = session.record.active();
+        let recording_blocked = session.record == RecordState::Finishing || session.export.is_some();
         let elapsed = self.recording_since.map_or(0, |t| t.elapsed().as_secs());
-        let record_label = if recording { format!("● {:02}:{:02}", elapsed / 60, elapsed % 60) }
-            else if session.finishing_recording { "Finishing…".into() } else { "Record".into() };
+        let record_label = match session.record {
+            RecordState::Recording => format!("● {:02}:{:02}", elapsed / 60, elapsed % 60),
+            RecordState::Starting => "Starting…".into(),
+            RecordState::Finishing => "Finishing…".into(),
+            RecordState::Idle => "Record".into(),
+        };
         let mut record = button("record", record_label).w(px(88.)).flex_none().selected(recording).disabled(recording_blocked)
             .tooltip(if session.export.is_some() { "Finish or cancel the export before recording" } else { "Start or stop recording the main output" })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_recording(window, cx)));
@@ -916,7 +1142,13 @@ impl VbashWindow {
             .children(level.map(|level| div().h_full().rounded_full().bg(on).w(gpui_kit::relative(level))));
         let ports: Vec<&str> = self.midi.as_ref().map(|m| m.ports().collect()).unwrap_or_default();
         let midi_tip = SharedString::from(if ports.is_empty() { "No MIDI inputs".to_owned() } else { format!("MIDI: {}", ports.join(", ")) });
-        let osc = if session.osc_port == 0 { "OSC off".to_owned() } else { format!("OSC :{}", session.osc_port) };
+        let osc = match (session.osc_port, &self.osc_error) {
+            (0, _) => "OSC off".to_owned(),
+            (port, Some(_)) => format!("OSC :{port} failed"),
+            (port, None) => format!("OSC :{port}"),
+        };
+        let osc_failure = self.osc_error.clone().map(SharedString::from);
+        let danger = theme.danger;
         let muted = theme.muted_foreground;
         let item = |id: &'static str| div().id(id).flex().items_center().gap_1p5().text_color(muted);
         let audio_tip = SharedString::from(match level {
@@ -930,18 +1162,28 @@ impl VbashWindow {
                 .tooltip(move |window, cx| Tooltip::new(audio_tip.clone()).build(window, cx)))
             .child(item("status-midi").child("MIDI").child(lamp(self.last_midi, on, off))
                 .tooltip(move |window, cx| Tooltip::new(midi_tip.clone()).build(window, cx)))
-            .child(item("status-osc").child(osc).child(lamp(self.last_osc, on, off)))
+            .child(item("status-osc").child(osc).child(lamp(self.last_osc, on, off))
+                .when_some(osc_failure, move |item, why| {
+                    item.text_color(danger).tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
+                }))
             .child(div().id("status-message").test_support().flex_1().min_w_0().truncate().text_right().child(session.status.clone()))
             .children(self.export_status(cx))
             .children(self.update_status(cx))
             .into_any_element()
     }
 
-    /// Reads the camera list again when a camera dropdown opens, so cameras plugged in later show up.
-    fn refresh_devices(&mut self) {
+    /// Reads the camera list again when a camera dropdown opens, so cameras plugged in later show up. The probe runs in
+    /// the background; the list fills when it is done.
+    fn refresh_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.open_choice.clone().filter(|id| id.ends_with("-device"));
         if open.is_some() && open != self.devices_for {
-            self.devices = Devices { cameras: vbash_engine::list_cameras() };
+            cx.spawn_in(window, async move |this, cx| {
+                let cameras = cx.background_executor().spawn(async { vbash_engine::list_cameras() }).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.devices = Devices { cameras };
+                    cx.notify();
+                });
+            }).detach();
         }
         self.devices_for = open;
     }
@@ -1059,7 +1301,7 @@ impl VbashWindow {
 impl Render for VbashWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.images.drop_retired(window);
-        self.refresh_devices();
+        self.refresh_devices(window, cx);
         let top_bar = self.top_bar(cx);
         let scenes = self.perform_strip(cx);
         let status_bar = self.status_bar(cx);
@@ -1080,69 +1322,99 @@ impl Render for VbashWindow {
                 .children(right_column))
             .children(timeline)
             .child(status_bar);
-        self.actions(root, cx)
+        document_actions(root, &self.main)
     }
 }
 
-impl VbashWindow {
-    /// What the menus and shortcuts do.
-    fn actions(&self, root: gpui_kit::Stateful<gpui_kit::Div>, cx: &mut Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
-        root.on_action(cx.listener(|this, _: &CancelLearn, window, cx| this.escape(window, cx)))
-            .on_action(cx.listener(|this, _: &NewPatch, window, cx| this.send(Command::New, window, cx)))
-            .on_action(cx.listener(|this, _: &OpenPatch, window, cx| this.open_dialog(window, cx)))
-            .on_action(cx.listener(|this, open: &OpenPath, window, cx| this.send(Command::Open(open.0.clone()), window, cx)))
-            .on_action(cx.listener(|this, _: &SavePatch, window, cx| this.save(window, cx)))
-            .on_action(cx.listener(|this, _: &SavePatchAs, window, cx| this.save_dialog(window, cx)))
-            .on_action(cx.listener(|this, _: &ExportPatch, window, cx| this.export_dialog(window, cx)))
-            .on_action(cx.listener(|this, _: &CancelExport, window, cx| this.send(Command::CancelExport, window, cx)))
-            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
-            .on_action(cx.listener(|this, _: &ClearRecent, window, cx| this.send(Command::ClearRecent, window, cx)))
-            .on_action(cx.listener(|this, _: &Undo, window, cx| this.send(Command::Undo, window, cx)))
-            .on_action(cx.listener(|this, _: &Redo, window, cx| this.send(Command::Redo, window, cx)))
-            .on_action(cx.listener(|this, _: &DuplicateModule, window, cx| this.duplicate(window, cx)))
-            .on_action(cx.listener(|this, _: &ResetModule, window, cx| {
-                if let Some(id) = this.selected() { this.send(Command::ResetModule(id), window, cx); }
-            }))
-            .on_action(cx.listener(|this, _: &DeleteModule, window, cx| {
-                if let Some(id) = this.selected() { this.send(Command::Edit(Edit::Remove(id)), window, cx); }
-            }))
-            .on_action(cx.listener(|this, _: &ToggleCollapsed, window, cx| this.toggle_collapsed(window, cx)))
-            .on_action(cx.listener(|this, _: &FindModule, window, cx| this.find_module(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleLibrary, _, cx| this.toggle_pane(PaneKind::Library, cx)))
-            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| this.toggle_pane(PaneKind::Inspector, cx)))
-            .on_action(cx.listener(|this, _: &ToggleMainPreview, _, cx| this.toggle_pane(PaneKind::Preview, cx)))
-            .on_action(cx.listener(|this, _: &ToggleTimeline, _, cx| this.toggle_pane(PaneKind::Timeline, cx)))
-            .on_action(cx.listener(|this, _: &ToggleModuleDisplays, _, cx| this.toggle_module_displays(cx)))
-            .on_action(cx.listener(|this, _: &ToggleOutput, window, cx| this.send(Command::ToggleOutput, window, cx)))
-            .on_action(cx.listener(|this, _: &CycleCables, _, cx| this.cycle_cables(cx)))
-            .on_action(cx.listener(|this, _: &ToggleRecording, window, cx| this.toggle_recording(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleRecordFromStart, _, cx| this.set_record_from_start(!this.record_from_start, cx)))
-            .on_action(cx.listener(|this, _: &ToggleLearn, window, cx| {
-                let on = !this.session.learning;
-                this.send(Command::LearnMode(on), window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSceneStore, window, cx| this.send(Command::ToggleSceneStore, window, cx)))
-            .on_action(cx.listener(|this, scene: &RecallScene, window, cx| this.scene(scene.0, false, window, cx)))
-            .on_action(cx.listener(|this, _: &TapTempo, window, cx| this.send(Command::Tap, window, cx)))
-            .on_action(cx.listener(|this, column: &LaunchColumn, window, cx| this.send(Command::LaunchColumn(column.0), window, cx)))
-            .on_action(cx.listener(|this, scene: &StoreScene, window, cx| this.scene(scene.0, true, window, cx)))
-            .on_action(cx.listener(|this, pick: &SetResolution, window, cx| {
-                let (width, height) = RESOLUTIONS[pick.0];
-                let format = Format { width, height, ..this.session.format };
-                this.set_format(format, window, cx);
-            }))
-            .on_action(cx.listener(|this, pick: &SetFrameRate, window, cx| {
-                let format = Format { fps: RATES[pick.0], ..this.session.format };
-                this.set_format(format, window, cx);
-            }))
-            .on_action(cx.listener(|this, pick: &SetAudioInput, window, cx| this.send(Command::SetAudioDevice(pick.0.clone()), window, cx)))
-            .on_action(cx.listener(|this, pick: &SetOscPort, window, cx| this.send(Command::SetOscPort(pick.0), window, cx)))
-            .on_action(cx.listener(|this, _: &ShowShortcuts, window, cx| this.shortcuts_dialog(window, cx)))
-            .on_action(cx.listener(|this, _: &About, window, cx| this.about_dialog(window, cx)))
-            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| this.check_for_update(true, window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleUpdateChecks, window, cx| {
-                let on = !this.session.check_updates;
-                this.send(Command::SetUpdateChecks(on), window, cx);
-            }))
+/// The document-level actions of the menus and shortcuts. The main window and every floating pane register them from
+/// this one table, so a floating pane's shortcuts cannot fall behind the main window's; each runs in the main window.
+pub(super) fn document_actions(root: gpui_kit::Stateful<gpui_kit::Div>, main: &MainWindow) -> gpui_kit::Stateful<gpui_kit::Div> {
+    root.on_action(main.listener(|this, _: &CancelLearn, window, cx| this.escape(window, cx)))
+        .on_action(main.listener(|this, _: &NewPatch, window, cx| this.confirm_discard(Discard::New, window, cx)))
+        .on_action(main.listener(|this, _: &OpenPatch, window, cx| this.open_dialog(window, cx)))
+        .on_action(main.listener(|this, open: &OpenPath, window, cx| this.confirm_discard(Discard::Open(open.0.clone()), window, cx)))
+        .on_action(main.listener(|this, _: &SavePatch, window, cx| this.save(window, cx)))
+        .on_action(main.listener(|this, _: &SavePatchAs, window, cx| this.save_dialog(None, window, cx)))
+        .on_action(main.listener(|this, _: &ExportPatch, window, cx| this.export_dialog(window, cx)))
+        .on_action(main.listener(|this, _: &CancelExport, window, cx| this.send(Command::CancelExport, window, cx)))
+        .on_action(main.listener(|this, _: &Quit, window, cx| this.confirm_discard(Discard::Quit, window, cx)))
+        .on_action(main.listener(|this, _: &ClearRecent, window, cx| this.send(Command::ClearRecent, window, cx)))
+        .on_action(main.listener(|this, _: &Undo, window, cx| this.send(Command::Undo, window, cx)))
+        .on_action(main.listener(|this, _: &Redo, window, cx| this.send(Command::Redo, window, cx)))
+        .on_action(main.listener(|this, _: &DuplicateModule, window, cx| this.duplicate(window, cx)))
+        .on_action(main.listener(|this, _: &ResetModule, window, cx| {
+            if let Some(id) = this.selected() { this.send(Command::ResetModule(id), window, cx); }
+        }))
+        .on_action(main.listener(|this, _: &DeleteModule, window, cx| {
+            if let Some(id) = this.selected() { this.send(Command::Edit(Edit::Remove(id)), window, cx); }
+        }))
+        .on_action(main.listener(|this, _: &ToggleCollapsed, window, cx| this.toggle_collapsed(window, cx)))
+        .on_action(main.listener(|this, _: &FindModule, window, cx| this.find_module(window, cx)))
+        .on_action(main.listener(|this, _: &ToggleLibrary, _, cx| this.toggle_pane(PaneKind::Library, cx)))
+        .on_action(main.listener(|this, _: &ToggleInspector, _, cx| this.toggle_pane(PaneKind::Inspector, cx)))
+        .on_action(main.listener(|this, _: &ToggleMainPreview, _, cx| this.toggle_pane(PaneKind::Preview, cx)))
+        .on_action(main.listener(|this, _: &ToggleTimeline, _, cx| this.toggle_pane(PaneKind::Timeline, cx)))
+        .on_action(main.listener(|this, _: &ToggleModuleDisplays, _, cx| this.toggle_module_displays(cx)))
+        .on_action(main.listener(|this, _: &ToggleOutput, window, cx| this.send(Command::ToggleOutput, window, cx)))
+        .on_action(main.listener(|this, _: &CycleCables, _, cx| this.cycle_cables(cx)))
+        .on_action(main.listener(|this, _: &ToggleRecording, window, cx| this.toggle_recording(window, cx)))
+        .on_action(main.listener(|this, _: &ToggleRecordFromStart, _, cx| this.set_record_from_start(!this.record_from_start, cx)))
+        .on_action(main.listener(|this, _: &ToggleLearn, window, cx| {
+            let on = !this.session.learning;
+            this.send(Command::LearnMode(on), window, cx);
+        }))
+        .on_action(main.listener(|this, _: &ToggleSceneStore, window, cx| this.send(Command::ToggleSceneStore, window, cx)))
+        .on_action(main.listener(|this, scene: &RecallScene, window, cx| this.scene(scene.0, false, window, cx)))
+        .on_action(main.listener(|this, _: &TapTempo, window, cx| this.send(Command::Tap, window, cx)))
+        .on_action(main.listener(|this, column: &LaunchColumn, window, cx| this.send(Command::LaunchColumn(column.0), window, cx)))
+        .on_action(main.listener(|this, scene: &StoreScene, window, cx| this.scene(scene.0, true, window, cx)))
+        .on_action(main.listener(|this, pick: &SetResolution, window, cx| {
+            let (width, height) = RESOLUTIONS[pick.0];
+            let format = Format { width, height, ..this.session.format };
+            this.set_format(format, window, cx);
+        }))
+        .on_action(main.listener(|this, pick: &SetFrameRate, window, cx| {
+            let format = Format { fps: RATES[pick.0], ..this.session.format };
+            this.set_format(format, window, cx);
+        }))
+        .on_action(main.listener(|this, pick: &SetAudioInput, window, cx| this.send(Command::SetAudioDevice(pick.0.clone()), window, cx)))
+        .on_action(main.listener(|this, pick: &SetOscPort, window, cx| this.send(Command::SetOscPort(pick.0), window, cx)))
+        .on_action(main.listener(|this, _: &ShowShortcuts, window, cx| {
+            window.activate_window();
+            this.shortcuts_dialog(window, cx);
+        }))
+        .on_action(main.listener(|this, _: &About, window, cx| {
+            window.activate_window();
+            this.about_dialog(window, cx);
+        }))
+        .on_action(main.listener(|this, _: &CheckForUpdates, window, cx| {
+            window.activate_window();
+            this.check_for_update(true, window, cx);
+        }))
+        .on_action(main.listener(|this, _: &ToggleUpdateChecks, window, cx| {
+            let on = !this.session.check_updates;
+            this.send(Command::SetUpdateChecks(on), window, cx);
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_modified_patch_asks_before_it_is_discarded() {
+        assert_eq!(before_discarding(false), Before::Run);
+        assert_eq!(before_discarding(true), Before::Ask);
+    }
+
+    #[test]
+    fn the_answer_decides_whether_and_where_the_patch_is_saved_before_the_action_runs() {
+        assert_eq!(after_answer(Answer::Save, true), Next::Save);
+        // A patch without a file asks where to save, and the action waits for that save.
+        assert_eq!(after_answer(Answer::Save, false), Next::SaveAs);
+        assert_eq!(after_answer(Answer::DontSave, true), Next::Run);
+        assert_eq!(after_answer(Answer::DontSave, false), Next::Run);
+        assert_eq!(after_answer(Answer::Cancel, true), Next::Stop);
+        assert_eq!(after_answer(Answer::Cancel, false), Next::Stop);
     }
 }

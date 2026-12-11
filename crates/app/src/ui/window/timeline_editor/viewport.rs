@@ -66,12 +66,11 @@ pub(super) struct Snap {
 /// Magnetic marks win over the ruler grid. Either edge of a moving clip can align to a mark.
 /// `allowed` rules out candidates that would overlap a clip in the destination lane.
 pub(super) fn snap(
-    start: f64, length: Option<f64>, enabled: bool, scale: f64, grid: Option<f64>,
+    start: f64, length: Option<f64>, scale: f64, grid: Option<f64>,
     marks: impl IntoIterator<Item = f64>, allowed: impl Fn(f64) -> bool,
 ) -> Snap {
     let start = start.max(0.0);
     let mut best = Snap { time: start, guide: None };
-    if !enabled { return best; }
     let mut limit = SNAP_PIXELS / scale;
     let offsets = [Some(0.0), length];
     let mut align = |offset: f64, mark: f64| {
@@ -121,32 +120,39 @@ pub(super) fn ticks(scale: f64, bpm: f32, bars: bool) -> (f64, f64) {
     }
 }
 
+/// Shift and the Snap toggle keep a dragged position as it is.
+pub(super) fn snap_bypassed(magnetic: bool, shift: bool) -> bool { !magnetic || shift }
+
+/// The first and last ruler mark and how many minor marks make a major one. A degenerate view (scale 0, so infinite
+/// spacings) has one mark and a period of one.
+pub(super) fn ruler_steps(left: f64, right: f64, major: f64, minor: f64) -> (u64, u64, u64) {
+    ((left / minor).ceil() as u64, (right / minor).floor() as u64, ((major / minor).round() as u64).max(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn snap_aligns_the_trailing_edge_and_shift_keeps_the_raw_position() {
-        let active = snap(2.25, Some(1.23), true, 100.0, Some(1.0), [3.5], |_| true);
+    fn snap_aligns_the_trailing_edge_of_a_clip_to_a_mark() {
+        let active = snap(2.25, Some(1.23), 100.0, Some(1.0), [3.5], |_| true);
         assert_eq!(active, Snap { time: 3.5 - 1.23, guide: Some(3.5) });
-        assert_eq!(snap(2.25, Some(1.23), false, 100.0, Some(1.0), [3.5], |_| true),
-            Snap { time: 2.25, guide: None });
     }
 
     #[test]
     fn snapping_uses_pixels_and_cannot_move_a_clip_before_zero() {
-        assert_eq!(snap(2.06, None, true, 100.0, Some(1.0), [], |_| true).time, 2.0);
-        assert_eq!(snap(2.06, None, true, 200.0, Some(1.0), [], |_| true).time, 2.06);
-        assert_eq!(snap(0.20, Some(0.85), true, 30.0, Some(4.0), [0.95], |_| true).time, 0.95 - 0.85);
-        assert_eq!(snap(0.20, Some(1.10), true, 30.0, Some(4.0), [1.05], |_| true).time, 0.0);
+        assert_eq!(snap(2.06, None, 100.0, Some(1.0), [], |_| true).time, 2.0);
+        assert_eq!(snap(2.06, None, 200.0, Some(1.0), [], |_| true).time, 2.06);
+        assert_eq!(snap(0.20, Some(0.85), 30.0, Some(4.0), [0.95], |_| true).time, 0.95 - 0.85);
+        assert_eq!(snap(0.20, Some(1.10), 30.0, Some(4.0), [1.05], |_| true).time, 0.0);
     }
 
     #[test]
     fn magnetic_marks_beat_grid_and_skip_an_occupied_drop() {
         // 4.0 is closer, but landing the left edge there would overlap the preceding clip.
-        let place = snap(4.01, Some(1.0), true, 100.0, Some(0.5), [4.0, 5.06], |start| start >= 4.05);
+        let place = snap(4.01, Some(1.0), 100.0, Some(0.5), [4.0, 5.06], |start| start >= 4.05);
         assert_eq!(place, Snap { time: 5.06 - 1.0, guide: Some(5.06) });
-        assert_eq!(snap(4.01, None, true, 100.0, Some(0.5), [4.06], |_| true).time, 4.06);
+        assert_eq!(snap(4.01, None, 100.0, Some(0.5), [4.06], |_| true).time, 4.06);
     }
 
     #[test]
@@ -165,9 +171,30 @@ mod tests {
     }
 
     #[test]
-    fn range_grips_have_a_minimum_visible_time_span() {
+    fn a_zero_width_range_still_spans_the_minimum_visible_time() {
         let min_span = View::min_span(600.0);
         let view = View::range(8.0, 8.0, 600.0, 100.0);
         assert_eq!(view.time(600.0) - view.left, min_span);
+    }
+
+    #[test]
+    fn the_snap_toggle_and_shift_bypass_snapping() {
+        assert!(!snap_bypassed(true, false));
+        assert!(snap_bypassed(true, true));
+        assert!(snap_bypassed(false, false));
+        assert!(snap_bypassed(false, true));
+    }
+
+    #[test]
+    fn the_ruler_has_marks_and_a_nonzero_period_even_when_the_view_is_degenerate() {
+        let (first, last, period) = ruler_steps(0.0, 10.0, 2.0, 0.5);
+        assert_eq!((first, last, period), (0, 20, 4));
+        // Scale 0 puts the right edge at infinity and both tick spacings too.
+        let view = View { left: 0.0, scale: 0.0 };
+        let (major, minor) = ticks(view.scale, 120.0, false);
+        let (first, last, period) = ruler_steps(view.left, view.time(600.0), major, minor);
+        assert!(period >= 1 && last - first <= 1, "{first} {last} {period}");
+        let (major, minor) = ticks(0.0, 120.0, true);
+        assert!(ruler_steps(0.0, f64::INFINITY, major, minor).2 >= 1);
     }
 }

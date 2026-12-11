@@ -50,4 +50,36 @@ mod tests {
         assert_eq!((triggers, bars), (8, 2));
         assert!((118..=122).contains(&gate), "{gate}");
     }
+
+    /// A division's length in beats, from its label alone: "2 bars", "1 bar", or a note value like "1/8" of a 4-beat bar.
+    fn beats_of(label: &str) -> f64 {
+        if let Some(bars) = label.strip_suffix(" bars").or_else(|| label.strip_suffix(" bar")) { return 4.0 * bars.parse::<f64>().unwrap(); }
+        let (numerator, denominator) = label.split_once('/').unwrap();
+        4.0 * numerator.parse::<f64>().unwrap() / denominator.parse::<f64>().unwrap()
+    }
+
+    #[test]
+    fn every_division_fires_on_its_label_and_ramps_across_its_step() {
+        for (division, label) in DIVISIONS.iter().enumerate() {
+            let len = beats_of(label);
+            let mut clock = Clock::default();
+            let mut t = FrameTime { dt: 1.0 / 60.0, time: 0.0, audio: None, midi: Vec::new(), osc: Vec::new(), beats: 0.0, bpm: 120.0 };
+            let mut outputs = [0.0; 4];
+            let values = [division as f32, 0.5];
+            clock.process(&t, &values, &[], &mut outputs);
+            let (mut triggers, mut bars, mut gate) = (0, 0, 0);
+            // 32 beats in sixteenths of a beat.
+            for k in 1..=512 {
+                t.beats = f64::from(k) / 16.0;
+                clock.process(&t, &values, &[], &mut outputs);
+                triggers += usize::from(outputs[0] == 1.0);
+                bars += usize::from(outputs[3] == 1.0);
+                gate += usize::from(outputs[1] == 1.0);
+                assert_eq!(f64::from(outputs[2]), (t.beats / len).fract(), "{label}: ramp at beat {}", t.beats);
+            }
+            assert_eq!(triggers, (32.0 / len) as usize, "{label}");
+            assert_eq!(bars, 8, "{label}");
+            assert_eq!(gate, 256, "{label}: the gate is high for the first half of each step");
+        }
+    }
 }

@@ -103,11 +103,14 @@ impl Clip {
 }
 
 impl Timeline {
-    /// The timeline a setting holds; an empty or unreadable setting is an empty timeline.
-    pub fn parse(setting: &str) -> Timeline {
-        if setting.trim().is_empty() { return Timeline::default(); }
-        serde_json::from_str(setting).unwrap_or_default()
+    /// The timeline a setting holds; an empty setting is an empty timeline and a malformed one is an error to show.
+    pub fn try_parse(setting: &str) -> Result<Timeline, String> {
+        if setting.trim().is_empty() { return Ok(Timeline::default()); }
+        serde_json::from_str(setting).map_err(|e| format!("The timeline cannot be read: {e}"))
     }
+
+    /// As [`Self::try_parse`], reading a malformed setting as an empty timeline.
+    pub fn parse(setting: &str) -> Timeline { Self::try_parse(setting).unwrap_or_default() }
 
     /// One clip of a whole file from the start, on the first lane: a Media module's file.
     pub fn single(path: &str) -> Timeline {
@@ -154,6 +157,14 @@ mod tests {
         let mut timeline = Timeline::single("/a.mp4");
         assert!(timeline.resolve_lengths(0, &[], 120.0).is_err(), "the end of a.mp4 is not known");
         assert_eq!(timeline, Timeline::single("/a.mp4"), "a refused insert changes nothing");
+        // One clip is measurable and the next is not: the measurable one must not be frozen on its own.
+        let mut two = Timeline::single("/a.mp4");
+        two.lanes[0].clips.push(Clip { start: 10.0, ..Clip::new("/b.mp4".into()) });
+        let before = two.clone();
+        assert_eq!(two.resolve_lengths(0, &[("/a.mp4".into(), 4.5)], 120.0).unwrap_err(), "The length of /b.mp4 is not known");
+        assert_eq!(two, before);
+        two.resolve_lengths(0, &[("/a.mp4".into(), 4.5), ("/b.mp4".into(), 3.0)], 120.0).unwrap();
+        assert_eq!(two.lanes[0].clips.iter().map(|c| c.length).collect::<Vec<_>>(), [Some(4.5), Some(3.0)]);
         assert!(timeline.resolve_lengths(LANES, &[], 120.0).is_err());
         timeline.resolve_lengths(0, &[("/a.mp4".into(), 4.5)], 120.0).unwrap();
         TimelineEdit::Insert { lane: 0, clip: Clip { start: 4.5, length: Some(2.0), ..Clip::new("/b.mp4".into()) } }
@@ -173,7 +184,10 @@ mod tests {
         clip.offset = 1.0;
         clip.source_out = Some(5.0);
         clip.speed = 2.0;
+        // Beat 4 is 2 s at 120 bpm, 4 s at 60 and 1 s at 240; the 4 s of source play at double speed in 2 s.
+        assert_eq!(clip.end_at(120.0), Some(4.0));
         assert_eq!(clip.end_at(60.0), Some(6.0));
+        assert_eq!(clip.end_at(240.0), Some(3.0));
     }
 
     #[test]
@@ -196,5 +210,17 @@ mod tests {
         TimelineEdit::Delete { lane: 1, index: 0 }.apply(&mut timeline, 120.0).unwrap();
         assert_eq!((timeline.lanes.len(), timeline.to_setting()), (0, String::new()));
         assert_eq!(Timeline::parse("not json"), Timeline::default());
+    }
+
+    #[test]
+    fn an_unreadable_setting_is_an_error_but_parse_stays_lenient() {
+        assert_eq!(Timeline::try_parse(""), Ok(Timeline::default()));
+        assert_eq!(Timeline::try_parse("  \n"), Ok(Timeline::default()));
+        let single = Timeline::single("/a.mp4");
+        assert_eq!(Timeline::try_parse(&single.to_setting()), Ok(single));
+        let error = Timeline::try_parse("{\"lanes\":[{\"clips\":[{\"start\":1}]}]}").unwrap_err();
+        assert!(error.starts_with("The timeline cannot be read: ") && error.contains("path"), "{error}");
+        assert!(Timeline::try_parse("not json").is_err());
+        assert_eq!(Timeline::parse("{\"lanes\":[{\"clips\":[{\"start\":1}]}]}"), Timeline::default());
     }
 }

@@ -8,7 +8,7 @@
 //! stepping on continues the decoder. Sound comes from a second pipeline, opened on first use, that a contiguous
 //! read continues and any other read seeks accurately.
 
-use std::{collections::VecDeque, path::Path, sync::{Arc, Mutex}};
+use std::{collections::VecDeque, path::Path, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
@@ -22,6 +22,8 @@ use crate::natives::audio::RATE;
 const FORWARD: i64 = 2_000_000_000;
 /// The longest a pipeline may take to open, or to deliver its next sample.
 const WAIT: gst::ClockTime = gst::ClockTime::from_seconds(10);
+/// How long a wait for a sample lasts before the bus and the stop flag are looked at again.
+const SLICE: gst::ClockTime = gst::ClockTime::from_mseconds(100);
 /// How far apart (frames at [`RATE`]) a sound buffer's time and the end of the queue may be and still join up: 1 ms.
 const JITTER: i64 = RATE as i64 / 1000;
 
@@ -41,7 +43,12 @@ impl Drop for DecodePipeline {
 struct Pipe {
     pipeline: DecodePipeline,
     sink: gst_app::AppSink,
+    bus: gst::Bus,
     eos: bool,
+    /// The first error the bus held that no pull has returned yet.
+    failure: Option<String>,
+    /// Set when the reader's owner has gone: a wait for a sample then ends at once.
+    stop: Arc<AtomicBool>,
 }
 
 /// An opened pipeline: its appsink unless the file has no stream of the kind, and the kinds the file holds.
@@ -102,15 +109,19 @@ fn open_pipeline(uri: &str, kind: &'static str, branch: &'static str, caps: gst:
     });
     // Streams of the other kind leave the demuxer undecoded: the sound pipeline must not decode the picture.
     decode.connect("autoplug-continue", false, move |values| {
-        let pad = values.get(1)?.get::<gst::Pad>().ok()?;
-        let caps = values.get(2)?.get::<gst::Caps>().ok()?;
-        let name = caps.structure(0).map(|s| s.name().as_str().to_owned()).unwrap_or_default();
-        let klass = pad.parent_element().and_then(|e| e.factory())
-            .and_then(|f| f.metadata(gst::ELEMENT_METADATA_KLASS).map(str::to_owned)).unwrap_or_default();
-        let elementary = klass.contains("Demux") || klass.contains("Parser");
-        Some((!elementary || name.starts_with(kind)).to_value())
+        let plug_on = || -> Option<bool> {
+            let pad = values.get(1)?.get::<gst::Pad>().ok()?;
+            let caps = values.get(2)?.get::<gst::Caps>().ok()?;
+            let name = caps.structure(0).map(|s| s.name().as_str().to_owned()).unwrap_or_default();
+            let klass = pad.parent_element().and_then(|e| e.factory())
+                .and_then(|f| f.metadata(gst::ELEMENT_METADATA_KLASS).map(str::to_owned)).unwrap_or_default();
+            let elementary = klass.contains("Demux") || klass.contains("Parser");
+            Some(!elementary || name.starts_with(kind))
+        };
+        // The signal must return a value; where the arguments cannot be read, plug on as decodebin would.
+        Some(plug_on().unwrap_or(true).to_value())
     });
-    pipeline.set_state(gst::State::Paused).map_err(|_| bus_error(&pipeline).unwrap_or_else(|| "Cannot open the file".into()))?;
+    pipeline.set_state(gst::State::Paused).map_err(|_| pipeline.bus().and_then(|bus| bus_error(&bus)).unwrap_or_else(|| "Cannot open the file".into()))?;
     let bus = pipeline.bus().ok_or("no bus")?;
     match bus.timed_pop_filtered(WAIT, &[gst::MessageType::AsyncDone, gst::MessageType::Error]) {
         Some(message) => if let gst::MessageView::Error(error) = message.view() { return Err(error.error().to_string()); },
@@ -128,31 +139,45 @@ fn picture_info(info: &gst_video::VideoInfo) -> VideoInfo {
     VideoInfo { width: info.width(), height: info.height(), frame_duration }
 }
 
-/// The pipeline's last error message, if it posted one.
-fn bus_error(pipeline: &gst::Pipeline) -> Option<String> {
-    let message = pipeline.bus()?.pop_filtered(&[gst::MessageType::Error])?;
-    match message.view() {
-        gst::MessageView::Error(error) => Some(error.error().to_string()),
-        _ => None,
+/// Empties the bus and returns the first error message it held. Everything else, such as the state changes and
+/// tags every seek posts, is dropped: nothing reads it, and it would queue for the life of the pipeline.
+fn bus_error(bus: &gst::Bus) -> Option<String> {
+    let mut first = None;
+    while let Some(message) = bus.pop() {
+        if let gst::MessageView::Error(error) = message.view() { first = first.or_else(|| Some(error.error().to_string())); }
     }
+    first
 }
 
 impl Pipe {
-    fn start(opened: Opened) -> Result<Option<Self>, String> {
+    fn start(opened: Opened, stop: Arc<AtomicBool>) -> Result<Option<Self>, String> {
         let Some(sink) = opened.sink else { return Ok(None) };
+        let bus = opened.pipeline.bus().ok_or("no bus")?;
         opened.pipeline.set_state(gst::State::Playing).map_err(|e| e.to_string())?;
-        Ok(Some(Self { pipeline: opened.pipeline, sink, eos: false }))
+        Ok(Some(Self { pipeline: opened.pipeline, sink, bus, eos: false, failure: None, stop }))
     }
 
-    /// The next decoded sample; `None` at the end of the stream.
+    /// Empties the bus, keeping the first error for the pull that has nothing else to return.
+    fn drain_bus(&mut self) {
+        if let Some(error) = bus_error(&self.bus) && self.failure.is_none() { self.failure = Some(error); }
+    }
+
+    /// The next decoded sample; `None` at the end of the stream. The wait is taken in [`SLICE`]s, so an error on
+    /// the bus or a stop shows within one of them instead of after the whole [`WAIT`].
     fn pull(&mut self) -> Result<Option<gst::Sample>, String> {
         if self.eos { return Ok(None); }
-        if let Some(sample) = self.sink.try_pull_sample(WAIT) { return Ok(Some(sample)); }
-        if self.sink.is_eos() {
-            self.eos = true;
-            return Ok(None);
+        self.drain_bus();
+        for _ in 0..WAIT.nseconds() / SLICE.nseconds() {
+            if self.stop.load(Ordering::Acquire) { return Err("The reader was closed".into()); }
+            if let Some(sample) = self.sink.try_pull_sample(SLICE) { return Ok(Some(sample)); }
+            if self.sink.is_eos() {
+                self.eos = true;
+                return Ok(None);
+            }
+            self.drain_bus();
+            if let Some(error) = self.failure.take() { return Err(error); }
         }
-        Err(bus_error(&self.pipeline).unwrap_or_else(|| "The file stopped decoding".into()))
+        Err("The file stopped decoding".into())
     }
 
     fn seek(&mut self, at: i64, flags: gst::SeekFlags) -> Result<(), String> {
@@ -276,14 +301,16 @@ pub(super) struct GstReader {
     cache: FrameCache,
     key: SourceKey,
     stats: ReaderStats,
+    stop: Arc<AtomicBool>,
 }
 
 impl GstReader {
-    pub(super) fn open(path: &Path, cache: FrameCache, key: SourceKey) -> Result<Self, String> {
-        Self::open_size(path, cache, key, false)
+    /// `stop` ends the waits for the decoder once it is set.
+    pub(super) fn open(path: &Path, cache: FrameCache, key: SourceKey, stop: Arc<AtomicBool>) -> Result<Self, String> {
+        Self::open_size(path, cache, key, false, stop)
     }
 
-    pub(super) fn open_size(path: &Path, cache: FrameCache, key: SourceKey, scaled: bool) -> Result<Self, String> {
+    pub(super) fn open_size(path: &Path, cache: FrameCache, key: SourceKey, scaled: bool, stop: Arc<AtomicBool>) -> Result<Self, String> {
         gst::init().map_err(|e| format!("Cannot start GStreamer: {e}"))?;
         let path = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let uri = gst::glib::filename_to_uri(&path, None).map_err(|e| e.to_string())?.to_string();
@@ -302,9 +329,9 @@ impl GstReader {
         if opened.video && video_info.is_none() { return Err("The file's picture could not be decoded".into()); }
         let video_info = opened.source_video.or(video_info);
         let frame_duration = video_info.and_then(|v| v.frame_duration);
-        let video = Pipe::start(opened)?.map(|pipe| VideoPipe { pipe, last: None, pending: None, frame_duration });
+        let video = Pipe::start(opened, stop.clone())?.map(|pipe| VideoPipe { pipe, last: None, pending: None, frame_duration });
         let info = MediaInfo { duration, video: video_info, audio: has_audio };
-        Ok(Self { uri, info, video, audio: None, cache, key, stats: ReaderStats::default() })
+        Ok(Self { uri, info, video, audio: None, cache, key, stats: ReaderStats::default(), stop })
     }
 
     /// Opens the sound pipeline on first use.
@@ -314,7 +341,7 @@ impl GstReader {
             .field("channels", 2i32).field("rate", RATE as i32).build();
         let opened = open_pipeline(&self.uri, "audio/",
             "audioconvert ! audioresample ! appsink name=sink sync=false max-buffers=8 drop=false", caps, false)?;
-        let pipe = Pipe::start(opened)?.ok_or("The file has no sound")?;
+        let pipe = Pipe::start(opened, self.stop.clone())?.ok_or("The file has no sound")?;
         self.audio = Some(AudioPipe { pipe, queue: VecDeque::new(), head: None, pending: None });
         Ok(())
     }

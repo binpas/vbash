@@ -8,7 +8,9 @@
 
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
@@ -26,13 +28,15 @@ const MANIFEST: &str = "update.json";
 /// The minisign public key whose secret half signs the release manifests (see `packaging/update.pub`).
 const PUBLIC_KEY: &str = include_str!("../../../packaging/update.pub");
 
-/// This build's entry in the manifest.
-pub const PLATFORM: &str = if cfg!(target_os = "windows") {
-    "windows-x64"
-} else if cfg!(target_os = "macos") {
-    "macos-arm64"
+/// This build's entry in the manifest; `None` on a system with no published build.
+pub const PLATFORM: Option<&str> = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+    Some("windows-x64")
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    Some("macos-arm64")
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some("linux-x86_64")
 } else {
-    "linux-x86_64"
+    None
 };
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -70,17 +74,26 @@ pub fn version(text: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
-/// Where the manifest is: the latest release, or `VBASH_UPDATE_URL` (a folder of files) for testing. The manifest
-/// must still carry the release key's signature.
-fn source() -> String {
-    env::var("VBASH_UPDATE_URL").ok().filter(|url| !url.is_empty())
-        .map_or_else(|| LATEST.to_owned(), |url| url.trim_end_matches('/').to_owned())
+/// `VBASH_UPDATE_URL` (a folder of files), for testing.
+fn override_url() -> Option<String> {
+    env::var("VBASH_UPDATE_URL").ok().filter(|url| !url.is_empty()).map(|url| url.trim_end_matches('/').to_owned())
 }
 
-fn agent(timeout: Option<Duration>) -> ureq::Agent {
+/// Where the manifest is: the latest release, or `VBASH_UPDATE_URL`. The manifest must still carry the release key's
+/// signature.
+fn source() -> String { override_url().unwrap_or_else(|| LATEST.to_owned()) }
+
+/// How long a download may go without receiving a byte before it fails.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// `timeout` bounds a whole request, `idle` each wait for the next bytes. Requests are HTTPS only unless
+/// `VBASH_UPDATE_URL` points them elsewhere.
+fn agent(timeout: Option<Duration>, idle: Option<Duration>) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(timeout)
+        .timeout_per_read(idle)
+        .https_only(override_url().is_none())
         .user_agent(format!("vbash/{}", env!("CARGO_PKG_VERSION")))
         .build();
     ureq::Agent::new_with_config(config)
@@ -93,7 +106,7 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
 
 /// Asks for the latest release; `Some` when it is newer than `current`. Blocks for up to 30 s.
 pub fn check(current: &str) -> Result<Option<Release>, String> {
-    let agent = agent(Some(Duration::from_secs(30)));
+    let agent = agent(Some(Duration::from_secs(30)), None);
     let base = source();
     let manifest = fetch(&agent, &format!("{base}/{MANIFEST}"))?;
     let signature = fetch(&agent, &format!("{base}/{MANIFEST}.minisig"))?;
@@ -111,43 +124,78 @@ fn verify(manifest: &[u8], signature: &str, public_key: &str) -> Result<Manifest
 
 fn newer(manifest: Manifest, current: &str) -> Option<Release> {
     (version(&manifest.version)? > version(current)?).then(|| Release {
-        asset: manifest.files.get(PLATFORM).cloned(),
+        asset: PLATFORM.and_then(|key| manifest.files.get(key)).cloned(),
         version: manifest.version,
         notes: manifest.notes,
     })
 }
 
-/// Downloads `asset` into the cache, counting bytes into `received`, and checks its size and SHA-256.
+/// Downloads `asset` into the cache, counting bytes into `received`, and checks its size and SHA-256. The other files
+/// in the cache (older installers, a failed download's leftovers) go afterwards.
 pub fn download(asset: &Asset, received: &AtomicU64) -> Result<PathBuf, String> {
     let name = asset.url.rsplit('/').next().filter(|n| !n.is_empty() && !n.contains(['\\', ':']) && *n != "..")
         .ok_or("The update's file name is invalid")?;
-    let dir = dirs::cache_dir().unwrap_or_else(env::temp_dir).join("vbash").join("updates");
+    let dir = dirs::cache_dir().ok_or("There is no cache folder to store the update in")?.join("vbash").join("updates");
     fs::create_dir_all(&dir).map_err(|e| format!("Cannot store the update in {}: {e}", dir.display()))?;
     let path = dir.join(name);
-    let partial = dir.join(format!("{name}.part"));
     let failed = |e: &dyn std::fmt::Display| format!("The update download failed: {e}");
-    let response = agent(None).get(&asset.url).call().map_err(|e| failed(&e))?;
+    let response = agent(None, Some(IDLE)).get(&asset.url).call().map_err(|e| failed(&e))?;
     let mut body = response.into_body().into_with_config().limit(asset.size).reader();
-    let mut file = fs::File::create(&partial).map_err(|e| failed(&e))?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1 << 16];
+    let (partial, file) = create_partial(&dir, name).map_err(|e| failed(&e))?;
     received.store(0, Ordering::Relaxed);
+    let stored = write_body(&mut body, file, received).map_err(|e| failed(&e)).and_then(|()| check_file(&partial, asset))
+        .and_then(|()| fs::rename(&partial, &path).map_err(|e| failed(&e)));
+    if let Err(error) = stored {
+        let _ = fs::remove_file(&partial);
+        return Err(error);
+    }
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).unwrap_or_default();
+        if stale(&entry.file_name().to_string_lossy(), entry.path() == path, age) { let _ = fs::remove_file(entry.path()); }
+    }
+    Ok(path)
+}
+
+/// How old a temp file must be before it counts as a crashed download's leftover, not another instance's.
+const ABANDONED: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether a cache entry goes after a download: everything but the new file, except a recent `.part` file, which
+/// another vbash may still be writing.
+fn stale(name: &str, kept: bool, age: Duration) -> bool {
+    !kept && (!name.ends_with(".part") || age > ABANDONED)
+}
+
+/// A new, empty temp file in `dir`; the name carries the process id so two vbash instances never share one.
+fn create_partial(dir: &Path, name: &str) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut attempt = 0u32;
     loop {
-        let n = body.read(&mut buffer).map_err(|e| failed(&e))?;
+        let path = dir.join(format!(".{name}.{}-{attempt}.part", std::process::id()));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            file => return file.map(|file| (path, file)),
+        }
+    }
+}
+
+fn write_body(body: &mut impl Read, mut file: fs::File, received: &AtomicU64) -> std::io::Result<()> {
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let n = body.read(&mut buffer)?;
         if n == 0 { break; }
-        hash.update(&buffer[..n]);
-        file.write_all(&buffer[..n]).map_err(|e| failed(&e))?;
+        file.write_all(&buffer[..n])?;
         received.fetch_add(n as u64, Ordering::Relaxed);
     }
-    file.sync_all().map_err(|e| failed(&e))?;
-    drop(file);
+    file.sync_all()
+}
+
+/// Fails unless the file at `path` has `asset`'s size and SHA-256: the check that binds what was verified to what runs.
+fn check_file(path: &Path, asset: &Asset) -> Result<(), String> {
+    let read = |e: std::io::Error| format!("Cannot read the update {}: {e}", path.display());
+    let mut hash = Sha256::new();
+    let size = std::io::copy(&mut fs::File::open(path).map_err(read)?, &mut hash).map_err(read)?;
     let digest: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if received.load(Ordering::Relaxed) != asset.size || !digest.eq_ignore_ascii_case(&asset.sha256) {
-        let _ = fs::remove_file(&partial);
-        return Err("The update download is damaged; try again".into());
-    }
-    fs::rename(&partial, &path).map_err(|e| failed(&e))?;
-    Ok(path)
+    if size != asset.size || !digest.eq_ignore_ascii_case(&asset.sha256) { return Err("The update file is damaged; try again".into()); }
+    Ok(())
 }
 
 /// How this copy of vbash can update itself.
@@ -181,16 +229,23 @@ pub fn installer() -> Installer {
             None => Installer::Manual("This copy of vbash isn't an app bundle"),
         };
     }
-    match env::var_os("APPIMAGE") {
-        Some(path) => Installer::AppImage(PathBuf::from(path)),
-        None => Installer::Manual("Only the AppImage updates itself"),
-    }
+    appimage_installer(&exe, env::var_os("APPDIR").as_deref(), env::var_os("APPIMAGE").as_deref())
 }
 
-/// Installs the downloaded `file` and starts the new vbash; the caller then quits.
-pub fn install(installer: &Installer, file: &Path) -> Result<(), String> {
+/// `Installer::AppImage(appimage)` only when `exe` runs from the mounted `appdir`. The AppImage runtime exports both
+/// variables to every process below it, so a copy of vbash started from another AppImage inherits a stranger's.
+fn appimage_installer(exe: &Path, appdir: Option<&OsStr>, appimage: Option<&OsStr>) -> Installer {
+    let manual = Installer::Manual("Only the AppImage updates itself");
+    let (Some(appdir), Some(appimage)) = (appdir.filter(|v| !v.is_empty()), appimage.filter(|v| !v.is_empty())) else { return manual };
+    let inside = fs::canonicalize(appdir).and_then(|dir| Ok(fs::canonicalize(exe)?.starts_with(dir))).unwrap_or(false);
+    if inside { Installer::AppImage(PathBuf::from(appimage)) } else { manual }
+}
+
+/// Installs the downloaded `file`, which must still be `asset`, and starts the new vbash; the caller then quits.
+pub fn install(installer: &Installer, file: &Path, asset: &Asset) -> Result<(), String> {
     match installer {
         Installer::Windows => {
+            check_file(file, asset)?;
             // Upgrades in place (the installer finds the old install by its AppId), closes this vbash if it is still
             // running, and starts the new one: see the [Run] section of packaging/windows/vbash.iss.
             Command::new(file).args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1"])
@@ -198,19 +253,33 @@ pub fn install(installer: &Installer, file: &Path) -> Result<(), String> {
             Ok(())
         }
         Installer::AppImage(target) => {
-            let failed = |e: std::io::Error| format!("Cannot replace {}: {e}", target.display());
-            let dir = target.parent().ok_or_else(|| format!("Cannot replace {}", target.display()))?;
-            // Copied beside the old file first, so the rename that replaces it is atomic.
-            let staged = dir.join(".vbash-update.AppImage");
-            fs::copy(file, &staged).map_err(failed)?;
-            set_executable(&staged).map_err(failed)?;
-            fs::rename(&staged, target).map_err(failed)?;
+            replace_appimage(file, asset, target)?;
             relaunch(target).spawn().map_err(|e| format!("Cannot start the new vbash: {e}"))?;
             Ok(())
         }
-        Installer::MacApp(bundle) => install_mac(bundle, file),
+        Installer::MacApp(bundle) => {
+            check_file(file, asset)?;
+            install_mac(bundle, file)
+        }
         Installer::Manual(why) => Err((*why).to_owned()),
     }
+}
+
+/// Replaces the AppImage `target` with `file`, keeping its permissions. The copy beside it is what gets checked
+/// against `asset`, so the bytes installed are the bytes verified.
+fn replace_appimage(file: &Path, asset: &Asset, target: &Path) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("Cannot replace {}: {e}", target.display());
+    let dir = target.parent().ok_or_else(|| format!("Cannot replace {}", target.display()))?;
+    // Copied beside the old file first, so the rename that replaces it is atomic.
+    let staged = dir.join(".vbash-update.AppImage");
+    let replaced = (|| {
+        fs::copy(file, &staged).map_err(failed)?;
+        check_file(&staged, asset)?;
+        fs::set_permissions(&staged, fs::metadata(target).map_err(failed)?.permissions()).map_err(failed)?;
+        fs::rename(&staged, target).map_err(failed)
+    })();
+    if replaced.is_err() { let _ = fs::remove_file(&staged); }
+    replaced
 }
 
 /// What the old AppImage's runtime and `use_bundled_gstreamer` set; the new vbash sets its own.
@@ -218,19 +287,19 @@ const INHERITED: [&str; 7] =
     ["APPDIR", "APPIMAGE", "ARGV0", "OWD", "GST_PLUGIN_SYSTEM_PATH_1_0", "GST_PLUGIN_SCANNER_1_0", "GIO_MODULE_DIR"];
 
 /// Starts the new AppImage as if from scratch. An open file this vbash inherits from its mount would keep the old
-/// AppImage mounted, its daemon running, for as long as the new vbash runs, so the child closes every descriptor
-/// above stderr.
+/// AppImage mounted, its daemon running, for as long as the new vbash runs, so the child marks every descriptor above
+/// stderr close-on-exec (not closed: std reports an exec failure over one of them).
 #[cfg(target_os = "linux")]
 fn relaunch(program: &Path) -> Command {
     use std::os::unix::process::CommandExt;
     let mut command = Command::new(program);
     for var in INHERITED { command.env_remove(var); }
-    // SAFETY: only async-signal-safe calls between fork and exec.
+    // SAFETY: only async-signal-safe calls (syscall, fcntl) between fork and exec.
     unsafe {
         command.pre_exec(|| {
-            if libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, 0) != 0 {
+            if libc::syscall(libc::SYS_close_range, 3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) != 0 {
                 // Kernels before 5.9 have no close_range.
-                for fd in 3..1024 { libc::close(fd); }
+                for fd in 3..1024 { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC); }
             }
             Ok(())
         });
@@ -244,15 +313,6 @@ fn relaunch(program: &Path) -> Command {
     for var in INHERITED { command.env_remove(var); }
     command
 }
-
-#[cfg(unix)]
-fn set_executable(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-}
-
-#[cfg(not(unix))]
-fn set_executable(_: &Path) -> std::io::Result<()> { Ok(()) }
 
 /// Runs a tool, failing with its output.
 fn run(program: &str, args: &[&Path]) -> Result<(), String> {
@@ -296,7 +356,7 @@ mod tests {
     fn manifest(version: &str) -> Manifest {
         let file = Asset { url: "https://example.com/vbash".into(), size: 3, sha256: "00".into() };
         Manifest { version: version.into(), notes: "https://example.com/notes".into(),
-            files: [(PLATFORM.to_owned(), file)].into_iter().collect() }
+            files: [(PLATFORM.expect("a system with a published build").to_owned(), file)].into_iter().collect() }
     }
 
     #[test]
@@ -320,16 +380,108 @@ mod tests {
         assert_eq!(newer(other, "0.2.0").map(|r| r.asset), Some(None));
     }
 
+    /// A throwaway folder for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("vbash-update-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch folder");
+        dir
+    }
+
+    fn asset_of(bytes: &[u8]) -> Asset {
+        let sha256 = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+        Asset { url: "https://example.com/vbash.AppImage".into(), size: bytes.len() as u64, sha256 }
+    }
+
     #[test]
     fn only_the_keys_signature_counts() {
         let text = include_bytes!("../testdata/update/update.json");
         let signature = include_str!("../testdata/update/update.json.minisig");
+        minisign_verify::PublicKey::decode(PUBLIC_KEY).expect("the embedded release key decodes");
         assert_eq!(verify(text, signature, TEST_KEY).expect("signed").version, "9.9.9");
         let mut tampered = text.to_vec();
         let at = tampered.iter().position(|&b| b == b'9').expect("a digit");
         tampered[at] = b'8';
-        assert!(verify(&tampered, signature, TEST_KEY).is_err());
+        let mismatch = "The update's signature does not match; it was ignored";
+        assert_eq!(verify(&tampered, signature, TEST_KEY).err().as_deref(), Some(mismatch));
         // Signed, but not by the release key.
-        assert!(verify(text, signature, PUBLIC_KEY).is_err());
+        assert_eq!(verify(text, signature, PUBLIC_KEY).err().as_deref(), Some(mismatch));
+    }
+
+    #[test]
+    fn only_the_running_appimage_updates_itself() {
+        let root = scratch("appimage-env");
+        let (mount, other) = (root.join("mount"), root.join("other"));
+        fs::create_dir_all(mount.join("usr/bin")).expect("mount");
+        fs::create_dir_all(&other).expect("other");
+        let (inside, outside) = (mount.join("usr/bin/vbash"), other.join("vbash"));
+        fs::write(&inside, "").expect("exe");
+        fs::write(&outside, "").expect("exe");
+        let (appdir, image) = (mount.as_os_str(), OsStr::new("/home/u/vbash.AppImage"));
+        assert_eq!(appimage_installer(&inside, Some(appdir), Some(image)), Installer::AppImage(PathBuf::from(image)));
+        // Variables inherited from a parent AppImage: this vbash is not inside that mount.
+        assert!(matches!(appimage_installer(&outside, Some(appdir), Some(image)), Installer::Manual(_)));
+        assert!(matches!(appimage_installer(&inside, None, None), Installer::Manual(_)));
+        assert!(matches!(appimage_installer(&inside, Some(appdir), None), Installer::Manual(_)));
+        assert!(matches!(appimage_installer(&inside, None, Some(image)), Installer::Manual(_)));
+        // A sibling folder that merely shares the mount's name prefix is not inside it.
+        let sibling = root.join("mount-2");
+        fs::create_dir_all(&sibling).expect("sibling");
+        fs::write(sibling.join("vbash"), "").expect("exe");
+        assert!(matches!(appimage_installer(&sibling.join("vbash"), Some(appdir), Some(image)), Installer::Manual(_)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_cache_clean_up_spares_a_download_in_progress() {
+        let day = Duration::from_secs(24 * 60 * 60);
+        assert!(!stale(".vbash.AppImage.7-0.part", false, Duration::from_secs(60)));
+        assert!(stale(".vbash.AppImage.7-0.part", false, day + Duration::from_secs(1)));
+        assert!(stale("vbash-0.2.4.AppImage", false, Duration::ZERO));
+        assert!(!stale("vbash-0.2.5.AppImage", true, day * 30));
+    }
+
+    #[test]
+    fn a_file_changed_after_its_download_is_refused() {
+        let dir = scratch("check-file");
+        let file = dir.join("vbash.AppImage");
+        fs::write(&file, b"release bytes").expect("file");
+        let asset = asset_of(b"release bytes");
+        assert_eq!(check_file(&file, &asset), Ok(()));
+        // Same size, other bytes.
+        fs::write(&file, b"tampered byte").expect("file");
+        assert!(check_file(&file, &asset).is_err());
+        // Same prefix, other size.
+        fs::write(&file, b"release bytes and more").expect("file");
+        assert!(check_file(&file, &asset).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_appimage_is_replaced_with_the_verified_bytes_and_the_old_permissions() {
+        let dir = scratch("replace");
+        let (file, target) = (dir.join("download"), dir.join("vbash.AppImage"));
+        fs::write(&file, b"new").expect("download");
+        fs::write(&target, b"old").expect("target");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).expect("mode");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("mode");
+        }
+        // A download that no longer matches what was verified leaves the old AppImage alone and no staged file behind.
+        let before = fs::read_dir(&dir).expect("dir").count();
+        assert!(replace_appimage(&file, &asset_of(b"other"), &target).is_err());
+        assert_eq!(fs::read(&target).expect("target"), b"old");
+        assert_eq!(fs::read_dir(&dir).expect("dir").count(), before);
+        replace_appimage(&file, &asset_of(b"new"), &target).expect("replaced");
+        assert_eq!(fs::read(&target).expect("target"), b"new");
+        assert_eq!(fs::read_dir(&dir).expect("dir").count(), before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&target).expect("target").permissions().mode() & 0o777, 0o700);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

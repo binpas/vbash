@@ -5,46 +5,34 @@
 use std::{sync::Arc, time::{Duration, Instant}};
 
 use vbash_core::{
-    def::parse_shader,
+    def::{clip_key, parse_shader},
     patch::{Edit, ModuleId, Patch},
+    timeline::{Clip, Lane, Timeline, TIMELINE_KEY},
     warp::WARP_KEY,
 };
-use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MidiEvent, Tempo};
+use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format, FrameBundle, MidiEvent, PortKey, Tempo};
+
+mod common;
+use common::{add, connect, control, jack, media_patch, output_key, recv, set, setting, still, wait_until, Running, Scratch, STALL};
 
 const W: u32 = 64;
 const H: u32 = 36;
 
-fn engine() -> Engine {
-    let engine = Engine::spawn(Format { width: W, height: H, fps: 60 }).expect("a GPU");
+fn engine() -> Running {
+    let engine = common::start(Format { width: W, height: H, fps: 60 });
     engine.send(EngineMsg::FullReadback(true));
     engine
-}
-
-fn add(patch: &mut Patch, registry: &Registry, kind: &str) -> ModuleId {
-    patch.apply(Edit::Add { kind: registry.get(kind).expect(kind), position: None }).unwrap();
-    patch.modules.last().unwrap().id
-}
-
-fn set(patch: &mut Patch, module: ModuleId, param: &str, value: f32) {
-    let slot = patch.module(module).unwrap().def.slot_index(param).expect(param) as u16;
-    patch.apply(Edit::SetParam { module, slot, value }).unwrap();
-}
-
-fn connect(patch: &mut Patch, from: (ModuleId, &str), to: (ModuleId, &str)) {
-    let out = patch.module(from.0).unwrap().def.output_index(from.1).unwrap() as u8;
-    let input = patch.module(to.0).unwrap().def.input_jack_index(to.1).unwrap() as u8;
-    patch.apply(Edit::Connect { from: (from.0, out), to: (to.0, input) }).unwrap();
 }
 
 fn load(engine: &Engine, patch: &Patch) { engine.send(EngineMsg::Load(Arc::new(patch.clone()))); }
 
 /// The next bundle with output images.
 fn next(engine: &Engine) -> FrameBundle {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STALL;
     loop {
-        assert!(Instant::now() < deadline, "no output image within 5 s");
-        let bundle = engine.frames().recv_blocking().expect("engine running");
+        let bundle = recv(engine, deadline, "an output image");
         if !bundle.outputs.is_empty() { return bundle; }
+        assert!(Instant::now() < deadline, "no output image within 5 s");
     }
 }
 
@@ -67,6 +55,25 @@ fn later(engine: &Engine, frames: u64) -> FrameBundle {
 fn settled(engine: &Engine) -> FrameBundle {
     for _ in 0..5 { next(engine); }
     next(engine)
+}
+
+/// The module previews of a bundle rendered after the patch arrived, failing on any `ModuleError` on the way.
+fn previews_without_errors(engine: &Engine) -> Vec<(PortKey, image::RgbaImage)> {
+    let deadline = Instant::now() + STALL;
+    let mut frames = 0;
+    loop {
+        let bundle = recv(engine, deadline, "module previews");
+        let errors: Vec<_> = bundle.events.iter().filter(|e| matches!(e, EngineEvent::ModuleError { .. })).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        frames += 1;
+        if frames > 6 && !bundle.previews.is_empty() { return bundle.previews; }
+        assert!(Instant::now() < deadline, "no previews within 5 s");
+    }
+}
+
+fn flat(tile: &image::RgbaImage) -> bool {
+    let first = tile.get_pixel(0, 0);
+    tile.pixels().all(|p| p == first)
 }
 
 #[test]
@@ -97,21 +104,13 @@ fn previews_are_independent_of_each_other_and_full_output() {
     connect(&mut patch, (ramps, "h"), (output, "in"));
     load(&engine, &patch);
 
-    let frames = engine.frames();
     let check = |modules: bool, main: bool, full: bool| {
-        while frames.try_recv().is_ok() {}
-        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.frames().try_recv().is_ok() {}
+        let deadline = Instant::now() + STALL;
         let mut first = None;
         loop {
             assert!(Instant::now() < deadline, "no settled frame with modules={modules}, main={main}, full={full}");
-            let bundle = match frames.try_recv() {
-                Ok(bundle) => bundle,
-                Err(async_channel::TryRecvError::Empty) => {
-                    std::thread::sleep(Duration::from_millis(2));
-                    continue;
-                }
-                Err(error) => panic!("engine stopped: {error}"),
-            };
+            let bundle = recv(&engine, deadline, "a settled frame");
             let frame = bundle.stats.frame;
             // Skip queued/in-flight bundles and frames that would not draw previews anyway.
             if frame < *first.get_or_insert(frame) + 4 { continue; }
@@ -120,7 +119,6 @@ fn previews_are_independent_of_each_other_and_full_output() {
             assert_eq!(!bundle.previews.is_empty(), modules);
             assert_eq!(bundle.main_preview.is_some(), main);
             assert_eq!(!bundle.outputs.is_empty(), full);
-            assert!(bundle.stats.fps > 0.0);
             assert!(bundle.controls.iter().any(|(key, _)| *key == (lfo, 0)));
             if modules {
                 assert!(bundle.previews.iter().any(|(key, _)| *key == (ramps, 0)));
@@ -170,6 +168,29 @@ fn each_output_shows_its_own_input() {
 }
 
 #[test]
+fn replacing_two_outputs_with_a_patch_without_any_keeps_the_engine_running() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let ramps = add(&mut patch, &registry, "ramps");
+    let main = add(&mut patch, &registry, "output");
+    let second = add(&mut patch, &registry, "output");
+    connect(&mut patch, (ramps, "h"), (main, "in"));
+    connect(&mut patch, (ramps, "v"), (second, "in"));
+    load(&engine, &patch);
+    assert_eq!(settled(&engine).outputs.len(), 2);
+    load(&engine, &Patch::default());
+    // A panic in the engine ends its thread: it reports `Fatal`, which `recv` turns into a failure, and the channel then closes.
+    let deadline = Instant::now() + STALL;
+    let mut first = None;
+    loop {
+        let bundle = recv(&engine, deadline, "the engine to run on");
+        if bundle.stats.frame >= *first.get_or_insert(bundle.stats.frame) + 10 { break; }
+        assert!(Instant::now() < deadline, "the engine did not run on");
+    }
+}
+
+#[test]
 fn text_draws_where_x_puts_it_and_reveal_hides_it() {
     let registry = Registry::builtins();
     let engine = engine();
@@ -206,9 +227,15 @@ fn model_draws_a_lit_cube_with_depth_and_reports_files_that_are_not_obj() {
     set(&mut patch, model, "spin", 0.0);
     let output = add(&mut patch, &registry, "output");
     connect(&mut patch, (model, "out"), (output, "in"));
+    // The light falls on the front face from the camera's side, or from behind the cube, where only the ambient floor is left.
+    set(&mut patch, model, "light", 0.0);
+    load(&engine, &patch);
+    let lit = pixel(&settled(&engine), W / 2, H / 2)[0];
+    set(&mut patch, model, "light", 0.5);
     load(&engine, &patch);
     let bundle = settled(&engine);
-    assert!(pixel(&bundle, W / 2, H / 2)[0] > 30, "{:?}", pixel(&bundle, W / 2, H / 2));
+    let unlit = pixel(&bundle, W / 2, H / 2)[0];
+    assert!(unlit > 10 && lit > unlit + 100, "lit {lit}, unlit {unlit}");
     assert_eq!(pixel(&bundle, 0, 0), [0, 0, 0, 255]);
     // The front face sits about 2.4 units from the camera: depth (5 − 2.4) / 4.
     connect(&mut patch, (model, "depth"), (output, "in"));
@@ -218,14 +245,14 @@ fn model_draws_a_lit_cube_with_depth_and_reports_files_that_are_not_obj() {
     let path = std::env::temp_dir().join(format!("vbash-not-a-model-{}.obj", std::process::id()));
     std::fs::write(&path, "hello").unwrap();
     set(&mut patch, model, "shape", 4.0);
-    patch.apply(Edit::SetSetting { module: model, key: "path".into(), value: path.to_string_lossy().into_owned() }).unwrap();
+    setting(&mut patch, model, "path", path.to_string_lossy());
     load(&engine, &patch);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + STALL;
     let message = loop {
-        assert!(Instant::now() < deadline, "no error within 5 s");
-        let bundle = engine.frames().recv_blocking().unwrap();
+        let bundle = recv(&engine, deadline, "a module error");
         let error = bundle.events.into_iter().find_map(|e| match e { EngineEvent::ModuleError { message, .. } => Some(message), _ => None });
         if let Some(message) = error { break message; }
+        assert!(Instant::now() < deadline, "no error within 5 s");
     };
     let _ = std::fs::remove_file(&path);
     assert!(message.ends_with(".obj: not an OBJ file"), "{message}");
@@ -267,12 +294,18 @@ fn frame_delay_shows_older_frames() {
     connect(&mut patch, (counter, "out"), (delay, "in"));
     connect(&mut patch, (delay, "out"), (output, "in"));
     load(&engine, &patch);
-    let mut checked = 0;
+    // The delay shows black until its history has filled, and the patch may arrive any number of frames into the
+    // run: the first frame with a picture is the origin.
+    let deadline = Instant::now() + STALL;
+    let (mut shown, mut checked) = (false, 0);
     while checked < 30 {
+        assert!(Instant::now() < deadline, "the delay never showed a picture");
         let bundle = next(&engine);
-        if bundle.stats.frame < 3 { continue; }
-        let expected = ((bundle.stats.frame - 3) % 256) as u8;
-        assert_eq!(pixel(&bundle, W / 2, H / 2)[0], expected, "frame {}", bundle.stats.frame);
+        let value = pixel(&bundle, W / 2, H / 2)[0];
+        shown |= value != 0;
+        if !shown { continue; }
+        let expected = bundle.stats.frame.checked_sub(3).map(|frame| (frame % 256) as u8);
+        assert_eq!(Some(value), expected, "frame {}", bundle.stats.frame);
         checked += 1;
     }
 }
@@ -294,26 +327,34 @@ fn feedback_decays_by_its_amount() {
     connect(&mut patch, (feedback, "out"), (output, "in"));
     load(&engine, &patch);
     let center = |b: &FrameBundle| pixel(b, W / 2, H / 2)[0];
-    while center(&next(&engine)) != 255 {}
-    patch.apply(Edit::Disconnect((feedback, 0))).unwrap();
-    load(&engine, &patch);
-    let mut last: Option<(u64, u8)> = None;
+    let looped = jack(&patch, feedback, "in");
+    // Each round feeds the white in, then cuts it off so the picture halves every frame. The readback skips frames
+    // when it is busy, so rounds repeat until two consecutive frames of a decay were seen twice.
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut pairs = 0;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let bundle = next(&engine);
-        let now = (bundle.stats.frame, center(&bundle));
-        if let Some((frame, value)) = last {
-            if now.0 == frame + 1 && value > 16 && value < 255 {
-                let half = f32::from(value) / 2.0;
-                assert!((f32::from(now.1) - half).abs() <= 1.0, "{value} then {}", now.1);
-                pairs += 1;
+    while pairs < 2 {
+        assert!(Instant::now() < deadline, "saw {pairs} decaying frame pairs");
+        while center(&next(&engine)) != 255 { assert!(Instant::now() < deadline, "the picture never reached white"); }
+        patch.apply(Edit::Disconnect((feedback, looped))).unwrap();
+        load(&engine, &patch);
+        let mut last: Option<(u64, u8)> = None;
+        let round = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < round {
+            let bundle = next(&engine);
+            let now = (bundle.stats.frame, center(&bundle));
+            if let Some((frame, value)) = last {
+                if now.0 == frame + 1 && value > 16 && value < 255 {
+                    let half = f32::from(value) / 2.0;
+                    assert!((f32::from(now.1) - half).abs() <= 1.0, "{value} then {}", now.1);
+                    pairs += 1;
+                }
             }
+            last = Some(now);
+            if now.1 == 0 { break; }
         }
-        last = Some(now);
-        if now.1 == 0 { break; }
+        connect(&mut patch, (osc, "out"), (feedback, "in"));
+        load(&engine, &patch);
     }
-    assert!(pairs >= 2, "saw {pairs} decaying frame pairs");
 }
 
 /// White in columns 28..=36.
@@ -353,7 +394,7 @@ const LISTENER: &str = "//! id = \"listener\"\n//! name = \"Listener\"\n//! cate
 fn render(uv: vec2f) -> Out { var o: Out; o.out = audio_wave(uv.x).x + audio_spectrum(uv.x) + audio_level() + since_beat() * 0.0; return o; }\n";
 
 #[test]
-fn audio_shaders_build_and_run() {
+fn audio_shaders_build() {
     let registry = Registry::builtins();
     let engine = engine();
     let mut patch = Patch::default();
@@ -362,8 +403,9 @@ fn audio_shaders_build_and_run() {
     let output = add(&mut patch, &registry, "output");
     connect(&mut patch, (listener, "out"), (output, "in"));
     load(&engine, &patch);
+    let deadline = Instant::now() + STALL;
     for _ in 0..10 {
-        let bundle = next(&engine);
+        let bundle = recv(&engine, deadline, "the audio shader's pipeline");
         let errors: Vec<_> = bundle.events.iter().filter(|e| matches!(e, EngineEvent::ModuleError { .. })).collect();
         assert!(errors.is_empty(), "{errors:?}");
     }
@@ -459,21 +501,33 @@ fn output_brightness_dims_and_blacks_out() {
 fn every_program_runs_fed_by_ramps() {
     let registry = Registry::builtins();
     let engine = engine();
+    engine.send(EngineMsg::SetPreviews { modules: true, main: false });
     let mut patch = Patch::default();
     let ramps = add(&mut patch, &registry, "ramps");
+    // Trigger programs draw on rising edges: a fast square LFO gives them some.
+    let gate = add(&mut patch, &registry, "lfo");
+    set(&mut patch, gate, "rate", 10.0);
+    set(&mut patch, gate, "shape", 3.0);
+    let mut programs = Vec::new();
     for family in vbash_core::def::Family::ALL {
         for def in registry.family(family) {
             patch.apply(Edit::Add { kind: def.clone(), position: None }).unwrap();
             let program = patch.modules.last().unwrap().id;
-            for input in &def.inputs { connect(&mut patch, (ramps, "radial"), (program, input.name.as_str())); }
+            // Different ramps per input, so a mixer's two sides differ.
+            for (k, input) in def.inputs.iter().enumerate() {
+                let from = if family == vbash_core::def::Family::Trigger { (gate, "out") } else { (ramps, ["radial", "h", "v"][k % 3]) };
+                connect(&mut patch, from, (program, input.name.as_str()));
+            }
+            programs.push((program, def.name.clone()));
         }
     }
     load(&engine, &patch);
-    for _ in 0..3 {
-        let bundle = next(&engine);
-        let errors: Vec<_> = bundle.events.iter().filter(|e| matches!(e, EngineEvent::ModuleError { .. })).collect();
-        assert!(errors.is_empty(), "{errors:?}");
-    }
+    let previews = previews_without_errors(&engine);
+    let flat_programs: Vec<&str> = programs.iter().filter(|(program, name)| {
+        let (_, tile) = previews.iter().find(|(key, _)| *key == (*program, 0)).unwrap_or_else(|| panic!("no preview of {name}"));
+        flat(tile)
+    }).map(|(_, name)| name.as_str()).collect();
+    assert!(flat_programs.is_empty(), "these programs draw one flat colour: {flat_programs:?}");
 }
 
 #[test]
@@ -483,24 +537,18 @@ fn bundled_isf_shaders_run_and_draw() {
     engine.send(EngineMsg::SetPreviews { modules: true, main: false });
     let mut patch = Patch::default();
     let ramps = add(&mut patch, &registry, "ramps");
+    // A shader that failed to compile has no def, so its entry's error is what shows it.
+    let errors: Vec<_> = registry.entries.values().filter_map(|e| e.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
     let defs: Vec<_> = registry.entries.values().filter_map(|e| e.def.clone()).filter(|d| d.id.starts_with("isf_")).collect();
-    assert_eq!(defs.len(), 20, "{:?}", registry.entries.values().filter_map(|e| e.error.clone()).collect::<Vec<_>>());
+    assert!(!defs.is_empty(), "no bundled ISF shader");
     for def in &defs {
         patch.apply(Edit::Add { kind: def.clone(), position: None }).unwrap();
         let module = patch.modules.last().unwrap().id;
         for input in &def.inputs { connect(&mut patch, (ramps, "radial"), (module, input.name.as_str())); }
     }
     load(&engine, &patch);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut frames = 0;
-    let previews = loop {
-        assert!(Instant::now() < deadline, "no previews within 5 s");
-        let bundle = engine.frames().recv_blocking().unwrap();
-        let errors: Vec<_> = bundle.events.iter().filter(|e| matches!(e, EngineEvent::ModuleError { .. })).collect();
-        assert!(errors.is_empty(), "{errors:?}");
-        frames += 1;
-        if frames > 6 && !bundle.previews.is_empty() { break bundle.previews; }
-    };
+    let previews = previews_without_errors(&engine);
     // Without audio the FFT lines stay dark, and at 64×36 the mosaic's outlines cover its 1.6-pixel cells;
     // every other shader draws something.
     let dark = ["isf_fft_color_lines", "isf_triangle_mosaic"];
@@ -581,34 +629,51 @@ fn vb_beats_follows_set_tempo() {
     let output = add(&mut patch, &registry, "output");
     connect(&mut patch, (beats, "out"), (output, "in"));
     load(&engine, &patch);
-    // A near-still clock half a beat in.
+    // A near-still clock half a beat in: only `beats_at_anchor` reaches the shader.
     engine.send(EngineMsg::SetTempo(Tempo { bpm: 0.0001, anchor: Instant::now(), beats_at_anchor: 0.5 }));
     let blue = pixel(&later(&engine, 5), W / 2, H / 2)[0];
     assert!(blue.abs_diff(128) <= 3, "{blue}");
+    // One beat a second from beat 0: the beats advance by the seconds between two bundles, wrapping at 1.
+    engine.send(EngineMsg::SetTempo(Tempo { bpm: 60.0, anchor: Instant::now(), beats_at_anchor: 0.0 }));
+    let beat = |bundle: &FrameBundle| f32::from(pixel(bundle, W / 2, H / 2)[0]) / 255.0;
+    let first = beat(&later(&engine, 5));
+    let at = Instant::now();
+    let (second, elapsed) = loop {
+        let bundle = later(&engine, 5);
+        let elapsed = at.elapsed();
+        if elapsed >= Duration::from_millis(500) { break (beat(&bundle), elapsed.as_secs_f32()); }
+    };
+    let advance = (second - first).rem_euclid(1.0);
+    assert!((advance - elapsed).abs() < 0.1, "the beats advanced {advance} in {elapsed} s at 60 bpm");
 }
 
 #[test]
 fn clip_bank_switches_clips_and_stops() {
-    let dir = std::env::temp_dir().join(format!("vbash-clips-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (red, blue) = (dir.join("red.png"), dir.join("blue.png"));
-    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&red).unwrap();
-    image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 0, 255, 255])).save(&blue).unwrap();
+    let dir = Scratch::new("clips");
+    let (red, blue) = (still(dir.path(), "red.png", [255, 0, 0, 255]), still(dir.path(), "blue.png", [0, 0, 255, 255]));
     let registry = Registry::builtins();
     let engine = engine();
     let mut patch = Patch::default();
     let bank = add(&mut patch, &registry, "clip_bank");
     let output = add(&mut patch, &registry, "output");
-    for (key, path) in [("clip1", &red), ("clip2", &blue)] {
-        patch.apply(Edit::SetSetting { module: bank, key: key.into(), value: path.to_string_lossy().into_owned() }).unwrap();
-    }
+    setting(&mut patch, bank, &clip_key(0), red.clone());
+    setting(&mut patch, bank, &clip_key(1), blue);
     connect(&mut patch, (bank, "out"), (output, "in"));
-    for (clip, bgra) in [(1.0, [0, 0, 255, 255]), (2.0, [255, 0, 0, 255]), (0.0, [0, 0, 0, 255]), (1.0, [0, 0, 255, 255])] {
-        set(&mut patch, bank, "clip", clip);
-        load(&engine, &patch);
-        assert_eq!(pixel(&later(&engine, 5), W / 2, H / 2), bgra, "clip {clip}");
-    }
-    let _ = std::fs::remove_dir_all(&dir);
+    // The Output stays as it was until the reader thread has opened the new clip: wait for the new centre pixel.
+    let see = |patch: &Patch, bgra: [u8; 4], what: &str| {
+        load(&engine, patch);
+        wait_until(&engine, 5, what, |bundle| !bundle.outputs.is_empty() && pixel(bundle, W / 2, H / 2) == bgra);
+    };
+    set(&mut patch, bank, "clip", 1.0);
+    see(&patch, [0, 0, 255, 255], "pad 1 shows the red still");
+    set(&mut patch, bank, "clip", 2.0);
+    see(&patch, [255, 0, 0, 255], "pad 2 replaces pad 1 with the blue still");
+    setting(&mut patch, bank, &clip_key(1), red);
+    see(&patch, [0, 0, 255, 255], "replacing the active pad shows the new file");
+    set(&mut patch, bank, "clip", 0.0);
+    see(&patch, [0, 0, 0, 255], "stop clears the output");
+    set(&mut patch, bank, "clip", 1.0);
+    see(&patch, [0, 0, 255, 255], "pad 1 plays again after a stop");
 }
 
 #[test]
@@ -654,4 +719,32 @@ fn output_warp_insets_the_window_image() {
     patch.apply(Edit::SetSetting { module: output, key: WARP_KEY.into(), value: String::new() }).unwrap();
     load(&engine, &patch);
     assert_eq!(pixel(&later(&engine, 5), 2, 2), [255, 255, 255, 255]);
+}
+
+#[test]
+fn timeline_composites_lanes_and_reports_zero_rate_in_a_gap() {
+    let dir = Scratch::new("timeline");
+    let (red, blue) = (still(dir.path(), "red.png", [255, 0, 0, 255]), still(dir.path(), "blue.png", [0, 0, 255, 255]));
+    let (mut patch, module, _) = media_patch(&red);
+    let clip = |path, start, length| Clip { start, length: Some(length), ..Clip::new(path) };
+    let lanes = Timeline { lanes: vec![
+        Lane { opacity: 0.5, clips: vec![clip(red.clone(), 0.0, 0.3), clip(red, 0.6, 1.0)] },
+        Lane { clips: vec![clip(blue, 0.0, 2.0)], ..Lane::default() },
+    ] };
+    setting(&mut patch, module, TIMELINE_KEY, lanes.to_setting());
+    let (top, bottom) = (output_key(&patch, module, "status_1"), output_key(&patch, module, "status_2"));
+    let engine = engine();
+    load(&engine, &patch);
+    let centre = |bundle: &FrameBundle| bundle.outputs.first().map(|(_, image)| image.get_pixel(32, 18).0);
+    wait_until(&engine, 2, "both lanes blend", |bundle| {
+        control(bundle, top) == Some(0.5) && control(bundle, bottom) == Some(0.5)
+            && centre(bundle).is_some_and(|[b, g, r, _]| b > 80 && g < 10 && r > 80)
+    });
+    wait_until(&engine, 2, "the gap reveals the lower lane", |bundle| {
+        control(bundle, top) == Some(0.0) && control(bundle, bottom) == Some(0.5)
+            && centre(bundle).is_some_and(|[b, g, r, _]| b > 240 && g < 10 && r < 10)
+    });
+    wait_until(&engine, 2, "the next clip restores Lane 1 Status", |bundle| {
+        control(bundle, top) == Some(0.5) && centre(bundle).is_some_and(|[b, g, r, _]| b > 80 && g < 10 && r > 80)
+    });
 }

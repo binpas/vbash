@@ -40,6 +40,8 @@ pub(super) struct ModuleLibrary {
     search: Entity<InputState>,
     /// What Enter in the search field adds: the first match of the last render.
     first: Rc<RefCell<Option<Command>>>,
+    /// The keys of the rows the last render put on screen.
+    shown: RefCell<Vec<String>>,
     _subscription: Subscription,
 }
 
@@ -71,7 +73,7 @@ impl ModuleLibrary {
                 _ => (),
             }
         });
-        Self { state, main, owner: cx.entity_id(), search, first, _subscription: subscription }
+        Self { state, main, owner: cx.entity_id(), search, first, shown: RefCell::default(), _subscription: subscription }
     }
 
     /// Puts the cursor in the search field.
@@ -81,6 +83,7 @@ impl ModuleLibrary {
 
     pub fn render(&self, entries: &BTreeMap<String, Entry>, docked: bool, cx: &App) -> AnyElement {
         let query = self.search.read(cx).value().trim().to_lowercase();
+        self.shown.borrow_mut().clear();
         let mut counts = [0; Family::ALL.len()];
         for family in entries.values().filter_map(|entry| entry.def.as_ref()?.family) {
             counts[family as usize] += 1;
@@ -126,15 +129,25 @@ impl ModuleLibrary {
                 .when(!empty, |list| list.child(div().px_2().pt_1().child(dim("Enter adds the first.", cx))))
                 .into_any_element()
         };
-        div().flex().flex_col().gap_2().child(search)
+        let body = div().flex().flex_col().gap_2().child(search)
             .when(!docked, |body| body.child(div().px_1().child(dim("Click or search + Enter to add. Dock the library to drag.", cx))))
-            .child(list).into_any_element()
+            .child(list).into_any_element();
+        // GPUI reports hover changes only from painted rows, so a row that left the list cannot clear its own entry.
+        let mut pointed = self.state.pointed.borrow_mut();
+        if pointed.as_ref().is_some_and(|key| !self.shown.borrow().contains(key)) { *pointed = None; }
+        body
     }
 
     /// A category: a header that collapses it, and its entries.
     fn group(&self, id: &str, label: &str, bit: u16, items: Vec<AnyElement>, cx: &App) -> AnyElement {
         let bit = 1 << bit;
         let expanded = self.state.collapsed.get() & bit == 0;
+        if !expanded {
+            // The items were just built by `module` and `family`; a collapsed group does not show them.
+            let mut shown = self.shown.borrow_mut();
+            let keep = shown.len() - items.len();
+            shown.truncate(keep);
+        }
         let collapsed = self.state.collapsed.clone();
         let owner = self.owner;
         let theme = cx.theme();
@@ -170,6 +183,7 @@ impl ModuleLibrary {
     }
 
     fn module(&self, key: &str, entry: &Entry, docked: bool, cx: &App) -> AnyElement {
+        self.shown.borrow_mut().push(key.to_owned());
         let theme = cx.theme();
         let (name, color) = match &entry.def {
             Some(def) if entry.error.is_none() => (def.name.clone(), palette::category(def.category)),
@@ -199,6 +213,7 @@ impl ModuleLibrary {
 
     /// A program family: dragging or clicking adds a random program of it.
     fn family(&self, family: Family, count: usize, width: Option<gpui_kit::Pixels>, cx: &App) -> AnyElement {
+        self.shown.borrow_mut().push(format!("family:{}", family.id()));
         let color = palette::orange(cx.theme());
         let main = self.main.clone();
         row(format!("module-library-family-{}", family.id()), color, family.label().to_owned(), Some(count.to_string()), cx)

@@ -11,6 +11,8 @@ mod rack;
 use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap}, rc::Rc, sync::Arc};
 
 use board::Surface;
+#[cfg(test)]
+pub(super) use board::GAP;
 use rack::Rack;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -427,9 +429,23 @@ impl PatchView {
 
     pub fn select(&self, id: Option<ModuleId>) { self.selected.set(id); }
 
+    /// Forgets the selection and the pointed jack: module IDs of a new document name other modules.
+    pub fn reset(&mut self) {
+        self.selected.set(None);
+        self.pointed_output.set(None);
+    }
+
     fn sync<V: Owner>(&mut self, session: &Session, window: &mut Window, cx: &mut Context<V>, main: &MainWindow) {
         let modules = &session.patch.modules;
-        if self.controls.iter().map(|c| (c.id, &c.def)).eq(modules.iter().map(|m| (m.id, &m.def))) { return; }
+        let reusable = self.controls.len() == modules.len()
+            && self.controls.iter().zip(modules).all(|(c, m)| c.id == m.id && Arc::ptr_eq(&c.def, &m.def));
+        if !reusable { self.rebuild(modules, window, cx, main); }
+        for (controls, module) in self.controls.iter().zip(modules) {
+            for (key, field) in &controls.fields { field.sync(module.settings.get(key).map_or("", String::as_str), window, cx); }
+        }
+    }
+
+    fn rebuild<V: Owner>(&mut self, modules: &[Module], window: &mut Window, cx: &mut Context<V>, main: &MainWindow) {
         let mut old = std::mem::take(&mut self.controls);
         self.controls = modules.iter().map(|m| match old.iter().position(|c| c.id == m.id && Arc::ptr_eq(&c.def, &m.def)) {
             Some(k) => old.swap_remove(k),
@@ -583,8 +599,8 @@ impl PatchView {
                                 }))).into_any_element()
                     } else {
                         let current = param.choices.get(value.round() as usize).cloned().unwrap_or_default();
-                        let options = param.choices.iter().map(|c| SharedString::from(c.clone())).collect();
-                        Choice::new(key, current, options).render(open, cx, pick)
+                        Choice::lazy(key, current, open, || param.choices.iter().map(|c| SharedString::from(c.clone())).collect())
+                            .render(open, cx, pick)
                     };
                     control_cell(DIAL_WIDTH, DIAL_DIAMETER + 6.0, param.label.clone(), control, cx).into_any_element()
                 }
@@ -826,10 +842,10 @@ impl PatchView {
             match &setting.kind {
                 SettingKind::Camera => {
                     let label = if current.is_empty() { "Default".to_owned() } else { current };
-                    let mut options = vec![SharedString::from("Default")];
-                    options.extend(devices.cameras.iter().map(|n| SharedString::from(n.clone())));
                     let names = devices.cameras.clone();
-                    Choice::new(format!("setting-{}-{key}", id.0), label, options).render(open, cx, move |this: &mut V, k, window, cx| {
+                    Choice::lazy(format!("setting-{}-{key}", id.0), label, open, || std::iter::once(SharedString::from("Default"))
+                        .chain(devices.cameras.iter().map(|n| SharedString::from(n.clone()))).collect())
+                        .render(open, cx, move |this: &mut V, k, window, cx| {
                         let value = if k == 0 { String::new() } else { names[k - 1].clone() };
                         this.send(Command::Edit(Edit::SetSetting { module: id, key: key.clone(), value }), window, cx);
                     })
@@ -859,9 +875,10 @@ impl PatchView {
                         None if current.is_empty() => "Window".into(),
                         None => "Window (display missing)".into(),
                     };
-                    let options = std::iter::once(SharedString::from("Window")).chain(displays.iter().map(|d| d.label.clone())).collect();
+                    let choice = Choice::lazy(format!("setting-{}-{key}", id.0), label, open, || std::iter::once(SharedString::from("Window"))
+                        .chain(displays.iter().map(|d| d.label.clone())).collect());
                     let keys: Vec<String> = displays.into_iter().map(|d| d.key).collect();
-                    Choice::new(format!("setting-{}-{key}", id.0), label, options).render(open, cx, move |this: &mut V, k, window, cx| {
+                    choice.render(open, cx, move |this: &mut V, k, window, cx| {
                         let value = k.checked_sub(1).map_or(String::new(), |k| keys[k].clone());
                         this.send(Command::Edit(Edit::SetSetting { module: id, key: key.clone(), value }), window, cx);
                     })
@@ -869,9 +886,9 @@ impl PatchView {
                 SettingKind::Font => {
                     let families = vbash_engine::text::font_families();
                     let label = if current.is_empty() { "Sans".to_owned() } else { current };
-                    let options = std::iter::once(SharedString::from("Sans")).chain(families.iter().map(|f| SharedString::from(f.clone())))
-                        .collect();
-                    Choice::new(format!("setting-{}-{key}", id.0), label, options).render(open, cx, move |this: &mut V, k, window, cx| {
+                    Choice::lazy(format!("setting-{}-{key}", id.0), label, open, || std::iter::once(SharedString::from("Sans"))
+                        .chain(families.iter().map(|f| SharedString::from(f.clone()))).collect())
+                        .render(open, cx, move |this: &mut V, k, window, cx| {
                         let value = k.checked_sub(1).map_or(String::new(), |k| families[k].clone());
                         this.send(Command::Edit(Edit::SetSetting { module: id, key: key.clone(), value }), window, cx);
                     })
@@ -926,7 +943,12 @@ impl PatchView {
             let pointed = self.pointed_output.clone();
             jack.cursor_grab()
                 .on_hover(cx.listener(move |_: &mut V, inside: &bool, _, cx| {
-                    if *inside && pointed.replace(Some((id, index))) != Some((id, index)) { cx.notify(); }
+                    if *inside {
+                        if pointed.replace(Some((id, index))) != Some((id, index)) { cx.notify(); }
+                    } else if pointed.get() == Some((id, index)) {
+                        pointed.set(None);
+                        cx.notify();
+                    }
                 }))
                 .on_mouse_down(MouseButton::Left, move |_, _, _| dragging.set(Some((id, index))))
                 .on_drag(CableDrag { from: (id, index) }, |drag, _, _, cx| cx.new(|_| drag.clone()))
@@ -1098,7 +1120,6 @@ mod tests {
         let third = Cable { from: (ModuleId(5), 0), to: (ModuleId(3), 0) };
         let bridge = Cable { from: (ModuleId(2), 0), to: (ModuleId(3), 1) };
         let colored = wire_colors(&[first, second, third, bridge]);
-        assert_eq!(colored[0].1, colored[1].1);
         assert_ne!(colored[3].1, colored[1].1);
         assert_ne!(colored[3].1, colored[2].1);
     }

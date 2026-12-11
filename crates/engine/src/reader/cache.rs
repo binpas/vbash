@@ -60,8 +60,11 @@ impl FrameCache {
         let (pts, bytes, used) = (frame.pts, frame.rgba.len(), inner.tick);
         let old = inner.frames.entry(key).or_default().insert(pts, Slot { frame, used });
         inner.bytes += bytes;
-        if let Some(old) = old { inner.bytes -= old.frame.rgba.len(); }
-        inner.evict((key, pts));
+        if let Some(old) = &old { inner.bytes -= old.frame.rgba.len(); }
+        let evicted = inner.evict((key, pts));
+        // Freed after the lock goes: dropping an eighth of the budget takes long enough to stall every lookup.
+        drop(inner);
+        drop((old, evicted));
     }
 
     /// The frame of `key` shown at `at`, if the cache has it.
@@ -83,22 +86,27 @@ impl FrameCache {
 }
 
 impl Inner {
-    /// Over budget, drops the least recently used frames down to 7/8 of it, so a full cache does not sort on
-    /// every insert. `keep` (the frame just inserted) stays.
-    fn evict(&mut self, keep: (SourceKey, i64)) {
-        if self.bytes <= self.budget { return; }
+    /// Over budget, takes out the least recently used frames down to 7/8 of it, so a full cache does not sort on
+    /// every insert, and hands them back to be dropped outside the lock. `keep` (the frame just inserted) stays.
+    fn evict(&mut self, keep: (SourceKey, i64)) -> Vec<Slot> {
+        if self.bytes <= self.budget { return Vec::new(); }
         let mut slots: Vec<(u64, SourceKey, i64)> = self.frames.iter()
             .flat_map(|(key, frames)| frames.iter().map(move |(pts, slot)| (slot.used, *key, *pts)))
             .filter(|(_, key, pts)| (*key, *pts) != keep)
             .collect();
         slots.sort_unstable_by_key(|(used, _, _)| *used);
         let target = self.budget / 8 * 7;
+        let mut evicted = Vec::new();
         for (_, key, pts) in slots {
             if self.bytes <= target { break; }
             let Some(frames) = self.frames.get_mut(&key) else { continue };
-            if let Some(slot) = frames.remove(&pts) { self.bytes -= slot.frame.rgba.len(); }
+            if let Some(slot) = frames.remove(&pts) {
+                self.bytes -= slot.frame.rgba.len();
+                evicted.push(slot);
+            }
             if frames.is_empty() { self.frames.remove(&key); }
         }
+        evicted
     }
 }
 

@@ -27,13 +27,13 @@ const MARKER: &str = if cfg!(windows) { "lib/gstreamer-1.0/vbash-bundle.txt" }
 const CAMERA: &str = if cfg!(windows) { "mfvideosrc" } else if cfg!(target_os = "macos") { "avfvideosrc" } else { "v4l2src" };
 
 /// Every element vbash creates or relies on uridecodebin finding: reading, the common containers and codecs
-/// (Vorbis and Opus from GStreamer's own plugins, which gst-libav leaves alone), recording to H.264 and AAC in
-/// MP4, and cameras.
-const NEEDED: [&str; 28] = [
+/// (Vorbis and Opus from GStreamer's own plugins, which gst-libav leaves alone), recording to MP4, and cameras.
+/// Recording also needs one H.264 and one AAC encoder, any the recorder accepts.
+const NEEDED: [&str; 26] = [
     "uridecodebin", "appsink", "appsrc", "videoconvert", "videoscale", "audioconvert", "audioresample", "fakesink", "queue",
     "qtdemux", "matroskademux", "oggdemux", "avidemux", "wavparse", "id3demux", "h264parse", "mpegaudioparse",
     "avdec_h264", "avdec_aac", "avdec_mp3", "avdec_flac", "vorbisdec", "opusdec",
-    "x264enc", "avenc_aac", "mp4mux", "filesink", CAMERA,
+    "mp4mux", "filesink", CAMERA,
 ];
 
 /// The executable's folder, when a bundled GStreamer is there.
@@ -80,10 +80,21 @@ pub fn check_media() -> Result<String, String> {
     let origin = bundle().map_or_else(|| "the system's".to_owned(), |dir| format!("bundled beside {}", dir.display()));
     let mut report = format!("{}, {origin}\n", gst::version_string());
     let mut missing = false;
+    let loads = |name: &str| gst::ElementFactory::make(name).build().is_ok();
     for name in NEEDED {
-        let found = gst::ElementFactory::make(name).build().is_ok();
+        let found = loads(name);
         missing |= !found;
         let _ = writeln!(report, "{} {name}", if found { "ok     " } else { "MISSING" });
+    }
+    for (what, names) in [("H.264 encoder", crate::record::h264_encoders().collect::<Vec<_>>()),
+        ("AAC encoder", crate::record::aac_encoders().collect())]
+    {
+        let any = names.into_iter().find(|&name| loads(name));
+        missing |= any.is_none();
+        let _ = match any {
+            Some(name) => writeln!(report, "ok      {name} ({what})"),
+            None => writeln!(report, "MISSING {what}"),
+        };
     }
     if missing { Err(report) } else { Ok(report) }
 }

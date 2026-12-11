@@ -17,7 +17,7 @@ use vbash_engine::reader::{self, artwork::{ArtworkCache, Thumbnail}};
 
 use crate::ui::{images::convert, palette};
 use super::{Area, CLIP_INSET, Clip, ClipDrag, ClipId, Document, EPS, Ghost, LANES, MediaInfo, MediaState, SourceTime,
-    STILL_LENGTH, TrimEdge, View, extent, fitted_view, nanos, seconds, value, viewport::{beat_seconds, ticks}};
+    STILL_LENGTH, TrimEdge, View, extent, fitted_view, nanos, seconds, value, viewport::{beat_seconds, ruler_steps, ticks}};
 
 const MIN_CLIP_PIXELS: f64 = 3.0;
 const MAX_THUMBS: usize = 48;
@@ -306,9 +306,7 @@ impl Painter<'_> {
         self.text(point(area.0.left() + px(8.0), top + px(5.0)), if bars { "BAR" } else { "SEC" }.into(), self.colors.muted);
         let (major, minor) = ticks(view.scale, bpm, bars);
         let right = view.time(area.width());
-        let first = (view.left / minor).ceil() as u64;
-        let last = (right / minor).floor() as u64;
-        let subdivisions = (major / minor).round() as u64;
+        let (first, last, subdivisions) = ruler_steps(view.left, right, major, minor);
         for i in first..=last {
             let time = i as f64 * minor;
             let x = coords.at(time);

@@ -2,7 +2,7 @@
 
 //! Timeline and Clip Bank share a sample clock. A patched lane advances independently on that clock.
 
-use std::path::Path;
+use std::{path::Path, time::{Duration, Instant}};
 
 use vbash_core::timeline::{Clip, Timeline, LANES};
 
@@ -19,6 +19,11 @@ const FIRST_LANE_STATUS: usize = 3;
 const MAX_SPEED: f64 = 4.0;
 /// The middle of a normal 0..1 control signal is unity.
 const UNITY_VOLTAGE: f64 = 0.5;
+/// How long playback waits for the first pictures and sound after a jump or an edit, before it goes on with what
+/// each lane has.
+const PREROLL_LIMIT: Duration = Duration::from_secs(3);
+/// How long a clip that failed to open or decode waits before it is opened again.
+const RETRY_AFTER: Duration = Duration::from_secs(3);
 
 fn lane_speed(master: f64, voltage: Option<f32>) -> f64 {
     voltage.map_or(master, |v| {
@@ -137,33 +142,133 @@ impl Span {
     }
 }
 
+/// The wait for the first pictures and sound after a jump or an edit. It ends when every selected clip is ready, or
+/// at [`PREROLL_LIMIT`] with whatever is ready by then. A recording held at its start keeps waiting past that: the
+/// recorder bounds that wait itself, and says why it gave up.
+#[derive(Clone, Copy, Default)]
+struct Preroll(Option<Instant>);
+
+impl Preroll {
+    fn active(self) -> bool { self.0.is_some() }
+
+    /// Starts waiting at `now`. A wait that is running keeps its start, so edits that follow cannot extend it.
+    fn begin(&mut self, now: Instant) { self.0.get_or_insert(now); }
+
+    fn clear(&mut self) { self.0 = None; }
+
+    /// After a frame: over once `ready`, or past its limit unless the recording is `held`; a held start that is not
+    /// ready waits.
+    fn settle(&mut self, ready: bool, held: bool, now: Instant) {
+        let expired = self.0.is_some_and(|since| now.saturating_duration_since(since) >= PREROLL_LIMIT);
+        if ready || (expired && !held) { self.clear(); } else { self.begin(now); }
+    }
+}
+
+/// How a clip's reader stands. The error of a failed clip stays reported while it is opened again, until the new
+/// reader has opened the file.
+#[derive(Default)]
+enum Health {
+    #[default]
+    Fine,
+    /// The last attempt failed at `since`.
+    Failed { error: String, since: Instant },
+    /// A new attempt is running.
+    Retrying { error: String },
+}
+
+impl Health {
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Fine => None,
+            Self::Failed { error, .. } | Self::Retrying { error } => Some(error),
+        }
+    }
+
+    fn failed(&self) -> bool { matches!(self, Self::Failed { .. }) }
+
+    fn retrying(&self) -> bool { matches!(self, Self::Retrying { .. }) }
+
+    fn fail(&mut self, error: String, now: Instant) { *self = Self::Failed { error, since: now }; }
+
+    /// Whether a failed attempt is old enough for the next one.
+    fn due(&self, now: Instant) -> bool {
+        matches!(self, Self::Failed { since, .. } if now.saturating_duration_since(*since) >= RETRY_AFTER)
+    }
+
+    /// The next attempt starts; the error stays.
+    fn retry(&mut self) {
+        if let Self::Failed { error, .. } = self { *self = Self::Retrying { error: std::mem::take(error) }; }
+    }
+
+    /// The attempt opened the file.
+    fn recover(&mut self) { *self = Self::Fine; }
+
+    /// The running attempt was dropped before it ended: it counts as failed now.
+    fn abandon(&mut self, now: Instant) {
+        if let Self::Retrying { error } = self { *self = Self::Failed { error: std::mem::take(error), since: now }; }
+    }
+}
+
 #[derive(Default)]
 struct ClipRead {
     worker: Option<Prefetcher>,
     offline: Option<Box<dyn MediaReader>>,
     info: Option<MediaInfo>,
-    error: Option<String>,
+    health: Health,
+    /// Why the sound does not play. The picture does.
+    sound_error: Option<String>,
     texture: Option<OutputTex>,
+    /// The `pts` of the frame the texture holds.
+    uploaded: Option<i64>,
     shown: Option<(i64, i64)>,
     asked: Option<i64>,
 }
 
 impl ClipRead {
-    fn activate(&mut self, path: &str, cache: &FrameCache, wanted: bool) {
+    fn activate(&mut self, path: &str, cache: &FrameCache, wanted: bool, now: Instant) {
         if !wanted {
             self.worker = None;
+            self.health.abandon(now);
             self.texture = None;
+            self.uploaded = None;
             self.invalidate_picture();
-        } else if self.worker.is_none() && self.error.is_none() {
+        } else if self.needs_worker(now) {
+            self.worker = None;
+            self.health.retry();
             match Prefetcher::spawn(Path::new(path), cache) {
                 Ok(worker) => self.worker = Some(worker),
-                Err(error) => self.error = Some(error),
+                Err(error) => self.health.fail(error, now),
             }
         }
+        let mut sound_error = None;
         if let Some(worker) = &self.worker {
             if self.info.is_none() { self.info = worker.info(); }
-            if self.error.is_none() { self.error = worker.error(); }
+            // A first attempt or a retry either fails or opens the file; a failed one waits for its next retry.
+            if !self.health.failed() {
+                match worker.error() {
+                    Some(error) => self.health.fail(error, now),
+                    None if self.health.retrying() && worker.info().is_some() => self.health.recover(),
+                    None => (),
+                }
+            }
+            if self.info.as_ref().is_some_and(|info| info.audio) { sound_error = worker.sound_error(); }
         }
+        if let Some(error) = sound_error { self.lose_sound(error); }
+    }
+
+    /// A clip with no reader needs one; a failed clip needs a new one once its back-off has passed.
+    fn needs_worker(&self, now: Instant) -> bool {
+        match self.health {
+            Health::Fine => self.worker.is_none(),
+            Health::Failed { .. } => self.health.due(now),
+            Health::Retrying { .. } => false,
+        }
+    }
+
+    /// The sound of the file cannot be read: the clip plays silent, and its picture goes on.
+    fn lose_sound(&mut self, error: String) {
+        if let Some(info) = &mut self.info { info.audio = false; }
+        self.sound_error = Some(error);
     }
 
     fn open_offline(&mut self, path: &str, cache: &FrameCache) -> Result<(), String> {
@@ -178,6 +283,7 @@ impl ClipRead {
     fn close_offline(&mut self) {
         if self.offline.take().is_some() {
             self.texture = None;
+            self.uploaded = None;
             self.invalidate_picture();
         }
     }
@@ -204,23 +310,23 @@ impl ClipRead {
     }
 
     /// Whether the requested picture has arrived, not just a hold of the last picture in the same clip.
-    fn picture(&mut self, gpu: &Gpu, position: f64, opacity: f32, allow_hold: bool) -> (Option<&OutputTex>, bool) {
-        let (Some(worker), Some(info)) = (&self.worker, &self.info) else { return (None, false) };
-        if info.video.is_none() || opacity == 0.0 { return (None, true); }
+    fn picture(&mut self, gpu: &Gpu, position: f64, opacity: f32, allow_hold: bool) -> Result<(Option<&OutputTex>, bool), String> {
+        let (Some(worker), Some(info)) = (&self.worker, &self.info) else { return Ok((None, false)) };
+        if info.video.is_none() || opacity == 0.0 { return Ok((None, true)); }
         let at = self.video_time(position);
         if self.shown.is_some_and(|(start, end)| (start..end).contains(&at)) {
             self.asked = Some(at);
-            return (self.texture.as_ref(), true);
+            return Ok((self.texture.as_ref(), true));
         }
         let hold = allow_hold && self.asked.is_some_and(|prev| at >= prev)
             && self.shown.is_some_and(|(_, end)| at.saturating_sub(end) <= ns(LOOKAHEAD));
         self.asked = Some(at);
         let Some(frame) = worker.frame(at) else {
             if !hold { self.shown = None; }
-            return (self.texture.as_ref().filter(|_| hold), false);
+            return Ok((self.texture.as_ref().filter(|_| hold), false));
         };
-        self.upload(gpu, &frame);
-        (self.texture.as_ref(), true)
+        self.upload(gpu, &frame, at)?;
+        Ok((self.texture.as_ref(), true))
     }
 
     fn offline_picture(&mut self, gpu: &Gpu, position: f64, opacity: f32) -> Result<Option<&OutputTex>, String> {
@@ -228,21 +334,43 @@ impl ClipRead {
         let at = self.video_time(position);
         if !self.shown.is_some_and(|(start, end)| (start..end).contains(&at)) {
             let frame = self.offline.as_mut().expect("active clip opened").frame_at(at)?;
-            self.upload(gpu, &frame);
+            self.upload(gpu, &frame, at)?;
         }
         Ok(self.texture.as_ref())
     }
 
-    fn upload(&mut self, gpu: &Gpu, frame: &VideoFrame) {
+    /// Puts `frame`, which the reader gave for the time `at`, on the GPU. The texture then stands for every time
+    /// from `frame` to `at`. A frame the texture already holds is not written again, so a playhead that has gone
+    /// past the last picture costs no upload per render frame.
+    fn upload(&mut self, gpu: &Gpu, frame: &VideoFrame, at: i64) -> Result<(), String> {
+        fits_texture(frame, gpu.device.limits().max_texture_dimension_2d)?;
         let size = [frame.width, frame.height];
-        if self.texture.as_ref().is_none_or(|t| t.size != size) { self.texture = Some(OutputTex::upload(&gpu.device, size)); }
-        if let Some(texture) = &self.texture { texture.write_rgba(&gpu.queue, &frame.rgba, frame.width * 4); }
-        self.shown = Some((frame.pts, frame.end()));
+        if self.texture.as_ref().is_none_or(|t| t.size != size) {
+            self.texture = Some(OutputTex::upload(&gpu.device, size));
+            self.uploaded = None;
+        }
+        if needs_write(self.uploaded, frame.pts) {
+            if let Some(texture) = &self.texture { texture.write_rgba(&gpu.queue, &frame.rgba, frame.width * 4); }
+            self.uploaded = Some(frame.pts);
+        }
+        self.shown = Some((frame.pts.min(at), frame.end().max(at.saturating_add(1))));
+        Ok(())
     }
 
     fn audio_ready(&self, position: f64) -> bool {
         self.info.as_ref().is_some_and(|i| !i.audio || self.worker.as_ref().is_some_and(|r| r.audio_ready(ns(position))))
     }
+}
+
+/// Whether a frame has to be written to a texture that holds the frame `uploaded` (by `pts`), if any.
+fn needs_write(uploaded: Option<i64>, pts: i64) -> bool { uploaded != Some(pts) }
+
+/// Refuses a picture the device cannot make a texture of: an invalid texture would not draw, and nothing would say why.
+fn fits_texture(frame: &VideoFrame, limit: u32) -> Result<(), String> {
+    if frame.width > limit || frame.height > limit {
+        return Err(format!("The picture is {}×{} pixels; the GPU takes at most {limit}×{limit}", frame.width, frame.height));
+    }
+    Ok(())
 }
 
 /// Warm just the next clip beyond the immediate audio span; dense edits don't open a worker for every future cut.
@@ -299,7 +427,7 @@ pub(super) struct Player {
     manual_play: bool,
     restart_held: bool,
     jump: Option<Jump>,
-    waiting: bool,
+    waiting: Preroll,
     scratch: Vec<[f32; 2]>,
     offline_error: Option<String>,
 }
@@ -309,7 +437,7 @@ impl Player {
         let mut player = Self {
             timeline: Timeline::default(), readers: std::array::from_fn(|_| Vec::new()), lanes: Default::default(),
             pos: 0.0, duration: None, markers: Range::default(), manual_play: true, restart_held: false,
-            jump: Some(Jump::Restart), waiting: false, scratch: Vec::new(),
+            jump: Some(Jump::Restart), waiting: Preroll::default(), scratch: Vec::new(),
             offline_error: None,
         };
         player.set_timeline(timeline);
@@ -318,9 +446,9 @@ impl Player {
 
     fn range(&self) -> Range { self.markers.within(self.duration) }
 
-    fn discontinuity(&mut self) {
+    fn discontinuity(&mut self, now: Instant) {
         for lane in &mut self.lanes { lane.active = None; }
-        self.waiting = true;
+        self.waiting.begin(now);
         for read in self.readers.iter_mut().flatten() { read.invalidate_picture(); }
     }
 
@@ -343,6 +471,7 @@ impl SourceModule for Player {
     fn prepare(&mut self, frame: &SourceFrame<'_>, encoder: &mut wgpu::CommandEncoder, values: &[f32],
         inputs: &[Option<f32>], out: &OutputTex, controls: &mut [f32]) -> Result<(), String> {
         let gpu = frame.gpu;
+        let now = Instant::now();
         controls.fill(0.0);
         clear(encoder, &out.view, 0.0);
         let gate = inputs[0].is_none_or(|input| input >= 0.5);
@@ -371,11 +500,11 @@ impl SourceModule for Player {
                 Jump::Seek(at) => self.duration.map_or(at, |d| at.min((d - 1e-9).max(0.0))),
             };
             self.align_lanes();
-            self.discontinuity();
+            self.discontinuity(now);
         }
         let mut play = markers;
         play.end = play.end.or(self.duration);
-        if master_speed > 0.0 && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(); }
+        if master_speed > 0.0 && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(now); }
 
         // Keep the current block's clips (including both sides of a wrap) and a bounded set of upcoming clips.
         let voltages: [Option<f32>; LANES] = std::array::from_fn(|k| inputs.get(FIRST_LANE_CONTROL + k).copied().flatten());
@@ -408,7 +537,7 @@ impl SourceModule for Player {
                 let span = Span::new(clip, read.info.as_ref(), frame.bpm);
                 let near = span.intersects(from, horizon.last) || Some(i) == next || Some(i) == on_wrap
                     || horizon.after_wrap.is_some_and(|(last, _)| span.intersects(play.start, last));
-                read.activate(&clip.path, frame.cache, near);
+                read.activate(&clip.path, frame.cache, near, now);
             }
         }
         self.duration = self.extent(frame.bpm);
@@ -426,8 +555,8 @@ impl SourceModule for Player {
             _ => (),
         }
         play = Range { start: updated.start, end: updated.end.or(self.duration) };
-        if master_speed > 0.0 && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(); }
-        if self.waiting && let Some(duration) = self.duration {
+        if master_speed > 0.0 && !play.contains(self.pos) { self.pos = play.start; self.discontinuity(now); }
+        if self.waiting.active() && let Some(duration) = self.duration {
             let end = (duration - 1e-9).max(0.0);
             if master_speed == 0.0 { self.pos = self.pos.min(end); }
             for (transport, speed) in self.lanes.iter_mut().zip(speeds) {
@@ -435,7 +564,7 @@ impl SourceModule for Player {
             }
         }
         let master_from = self.pos;
-        let can_advance = offline || (!frame.hold && !self.waiting);
+        let can_advance = offline || (!frame.hold && !self.waiting.active());
         if can_advance && master_speed > 0.0 {
             let (to, wrapped) = play.advance(master_from, distance(master_speed));
             self.pos = to;
@@ -443,7 +572,7 @@ impl SourceModule for Player {
         }
 
         let fit = Fit::from_choice(values[1]);
-        let checking_preroll = self.waiting || frame.hold;
+        let checking_preroll = self.waiting.active() || frame.hold;
         let mut ready = self.jump.is_none();
         let mut error = None;
         for (lane_n, (lane, reads)) in self.timeline.lanes.iter().zip(&mut self.readers).enumerate().rev() {
@@ -472,11 +601,7 @@ impl SourceModule for Player {
                     }
                 }
                 let span = Span::new(clip, read.info.as_ref(), frame.bpm);
-                if span.intersects(picture_at, picture_at)
-                    && selected.is_none_or(|(_, previous): (usize, Span)| span.start >= previous.start)
-                {
-                    selected = Some((i, span));
-                }
+                consider(&mut selected, i, span, picture_at);
                 if read.worker.is_none() { continue; }
                 let Some(horizon) = &horizon else { continue };
                 let loop_target = horizon.after_wrap.filter(|&(_, ahead)| span.intersects(play.start, ahead))
@@ -500,9 +625,8 @@ impl SourceModule for Player {
             transport.active = selected.map(|(i, _)| i);
             let Some((i, span)) = selected else { continue };
             let read = &mut reads[i];
-            if let Some(failure) = &read.error {
-                if error.is_none() { error = Some(failure.clone()); }
-                ready &= !frame.hold;
+            if let Some(failure) = read.health.error() {
+                if error.is_none() { error = Some(failure.to_owned()); }
                 continue;
             }
             if advancing && let Some(status) = controls.get_mut(FIRST_LANE_STATUS + lane_n) {
@@ -514,15 +638,25 @@ impl SourceModule for Player {
                     .map_err(|error| clip_error(lane_n, &lane.clips[i], &error))?;
                 if let Some(texture) = texture { gpu.blitter.layer(encoder, texture, out.target(), fit, opacity); }
             } else {
+                if let Some(failure) = &read.sound_error && error.is_none() {
+                    error = Some(clip_error(lane_n, &lane.clips[i], failure));
+                }
                 let audio_ready = !checking_preroll || read.audio_ready(source);
                 let continuous = !wrapped && previous == Some(i) && !span.crossed_source_loop(from, to);
-                let (texture, exact) = read.picture(gpu, source, opacity, continuous);
-                if let Some(texture) = texture { gpu.blitter.layer(encoder, texture, out.target(), fit, opacity); }
-                ready &= exact && audio_ready;
+                match read.picture(gpu, source, opacity, continuous) {
+                    Ok((texture, exact)) => {
+                        if let Some(texture) = texture { gpu.blitter.layer(encoder, texture, out.target(), fit, opacity); }
+                        ready &= exact && audio_ready;
+                    }
+                    // A picture the GPU cannot take counts as ready, like a failed clip: waiting would not help it.
+                    Err(failure) => {
+                        if error.is_none() { error = Some(clip_error(lane_n, &lane.clips[i], &failure)); }
+                    }
+                }
             }
         }
-        if offline { self.waiting = false; }
-        else if frame.hold || self.waiting { self.waiting = !ready; }
+        if offline { self.waiting.clear(); }
+        else if frame.hold || self.waiting.active() { self.waiting.settle(ready, frame.hold, now); }
         error.map_or(Ok(()), Err)
     }
 
@@ -561,7 +695,7 @@ impl SourceModule for Player {
 
     fn restart(&mut self) { self.manual_play = true; self.jump = Some(Jump::Restart); }
 
-    fn restarted(&self) -> bool { !self.waiting && self.jump.is_none() }
+    fn restarted(&self) -> bool { !self.waiting.active() && self.jump.is_none() }
 
     fn media_action(&mut self, action: MediaAction) {
         match action {
@@ -584,13 +718,10 @@ impl SourceModule for Player {
             let clips = timeline.lanes.get(k).map_or(&[][..], |lane| lane.clips.as_slice());
             let old = self.timeline.lanes.get(k).map_or(&[][..], |lane| lane.clips.as_slice());
             changed |= clips != old;
-            reads.resize_with(clips.len(), ClipRead::default);
-            for (i, (read, clip)) in reads.iter_mut().zip(clips).enumerate() {
-                if old.get(i).is_none_or(|old| old.path != clip.path) { *read = ClipRead::default(); }
-            }
+            *reads = match_readers(old, std::mem::take(reads), clips);
         }
         self.timeline = timeline;
-        if changed { self.discontinuity(); }
+        if changed { self.discontinuity(Instant::now()); }
     }
 
     fn media_state(&self) -> Option<MediaState> {
@@ -606,6 +737,26 @@ fn clip_error(lane: usize, clip: &Clip, error: &str) -> String {
     format!("Lane {} clip '{}': {error}", lane + 1, clip.path)
 }
 
+/// Last start wins: of the clips on the playhead at `at`, the one that starts last, and the later in the lane on a
+/// tie, as when a tempo change makes two beat-pinned placements overlap. Picture and sound both pick through this.
+fn consider(selected: &mut Option<(usize, Span)>, index: usize, span: Span, at: f64) {
+    if span.intersects(at, at) && selected.is_none_or(|(_, previous)| span.start >= previous.start) {
+        *selected = Some((index, span));
+    }
+}
+
+/// The readers of the `clips` out of `reads`, which belong to the `old` clips. A clip takes the first unused reader
+/// of a clip with the same file, so an edit that moves clips leaves the files that are still there open; a clip
+/// with a new file gets a new reader.
+fn match_readers<T: Default>(old: &[Clip], reads: Vec<T>, clips: &[Clip]) -> Vec<T> {
+    let mut unused: Vec<Option<T>> = reads.into_iter().map(Some).collect();
+    clips.iter().map(|clip| {
+        old.iter().zip(&mut unused)
+            .find_map(|(old, read)| if old.path == clip.path { read.take() } else { None })
+            .unwrap_or_default()
+    }).collect()
+}
+
 /// Visit contiguous spans of source samples on a lane, skipping gaps. Cut at every clip, trim or timeline wrap.
 fn audio_segments(clips: &[Clip], reads: &mut [ClipRead], block: Block, len: usize,
     mut visit: impl FnMut(std::ops::Range<usize>, usize, &mut ClipRead, f64, Span) -> Result<(), String>)
@@ -619,11 +770,9 @@ fn audio_segments(clips: &[Clip], reads: &mut [ClipRead], block: Block, len: usi
         for (i, (clip, read)) in clips.iter().zip(reads.iter()).enumerate() {
             let span = Span::new(clip, read.info.as_ref(), block.bpm);
             if at < span.start { until = until.min(span.start); }
-            else if span.intersects(at, at) && selected.is_none_or(|(old, _): (Span, usize)| span.start >= old.start) {
-                selected = Some((span, i));
-            }
+            else { consider(&mut selected, i, span, at); }
         }
-        if let Some((span, index)) = selected {
+        if let Some((index, span)) = selected {
             let source = span.source_at(at);
             until = until.min(span.active_end()).min(at + (span.source_out - source) / span.speed);
             let count = block_count(at, until, block.step, len - i);
@@ -740,6 +889,156 @@ mod tests {
         let mut out = [[0.0; 2]; 3];
         mix(&mut Vec::new(), &mut out, 0.25 / HZ, 3.0 / HZ, 1.0, ramp).unwrap();
         assert_eq!(out, [[0.25, -0.25], [1.25, -1.25], [2.0, -2.0]]);
+    }
+
+    use vbash_core::timeline::Lane;
+
+    fn timeline(files: &[&str]) -> Timeline {
+        Timeline { lanes: vec![Lane { clips: files.iter().map(|file| Clip::new((*file).into())).collect(), ..Lane::default() }] }
+    }
+
+    /// Gives each reader of the first lane a duration, 1, 2, 3 and so on, to tell the readers apart.
+    fn tag(player: &mut Player) {
+        for (tag, read) in (1..).zip(&mut player.readers[0]) {
+            read.info = Some(MediaInfo { duration: Some(tag), video: None, audio: false });
+        }
+    }
+
+    fn tags(player: &Player) -> Vec<Option<i64>> {
+        player.readers[0].iter().map(|read| read.info.as_ref().and_then(|info| info.duration)).collect()
+    }
+
+    #[test]
+    fn an_edit_resets_only_the_readers_of_clips_that_changed() {
+        let mut player = Player::new(timeline(&["a", "b", "c"]));
+        tag(&mut player);
+        // A clip in front of the playing one: the clips behind it keep their open readers.
+        player.set_timeline(timeline(&["x", "a", "b", "c"]));
+        assert_eq!(tags(&player), [None, Some(1), Some(2), Some(3)]);
+        player.set_timeline(timeline(&["x", "a", "c"]));
+        assert_eq!(tags(&player), [None, Some(1), Some(3)]);
+        // Another file in the same place is a new reader, and the rest stay.
+        player.set_timeline(timeline(&["x", "z", "c"]));
+        assert_eq!(tags(&player), [None, None, Some(3)]);
+        player.set_timeline(timeline(&[]));
+        assert_eq!(tags(&player), []);
+    }
+
+    #[test]
+    fn clips_of_one_file_take_their_readers_in_order() {
+        let mut player = Player::new(timeline(&["a", "a"]));
+        tag(&mut player);
+        player.set_timeline(timeline(&["a", "a", "a"]));
+        assert_eq!(tags(&player), [Some(1), Some(2), None]);
+        tag(&mut player);
+        player.set_timeline(timeline(&["a"]));
+        assert_eq!(tags(&player), [Some(1)]);
+    }
+
+    #[test]
+    fn of_the_clips_on_the_playhead_the_one_that_starts_last_wins() {
+        let placed = |start: f64| {
+            let mut clip = Clip::new("a".into());
+            clip.start = start;
+            clip.length = Some(10.0);
+            clip
+        };
+        let clips = [placed(0.0), placed(2.0), placed(2.0), placed(5.0)];
+        let pick = |at: f64| {
+            let mut selected = None;
+            for (index, clip) in clips.iter().enumerate() { consider(&mut selected, index, Span::new(clip, None, 120.0), at); }
+            selected.map(|(index, _)| index)
+        };
+        assert_eq!(pick(1.0), Some(0));
+        // Two that start together: the later in the lane.
+        assert_eq!(pick(3.0), Some(2));
+        assert_eq!(pick(6.0), Some(3));
+        assert_eq!(pick(20.0), None);
+    }
+
+    #[test]
+    fn a_failed_clip_is_opened_again_after_the_back_off_and_keeps_its_error_meanwhile() {
+        let t0 = Instant::now();
+        let early = |from: Instant| from + RETRY_AFTER - Duration::from_millis(1);
+        let mut read = ClipRead::default();
+        // A clip that never ran needs its reader at once.
+        assert!(read.needs_worker(t0));
+        read.health.fail("gone".into(), t0);
+        assert!(!read.needs_worker(t0) && !read.needs_worker(early(t0)));
+        assert!(read.needs_worker(t0 + RETRY_AFTER));
+        // The retry runs: the error stays reported, and no second retry starts however long it takes.
+        read.health.retry();
+        assert_eq!(read.health.error(), Some("gone"));
+        assert!(!read.needs_worker(t0 + 100 * RETRY_AFTER));
+        // When it fails too, the back-off starts over from that failure.
+        let t1 = t0 + 10 * RETRY_AFTER;
+        read.health.fail("still gone".into(), t1);
+        assert_eq!(read.health.error(), Some("still gone"));
+        assert!(!read.needs_worker(early(t1)));
+        assert!(read.needs_worker(t1 + RETRY_AFTER));
+        // A retry dropped before it ended, as the clip left the playhead, counts as failed from then on.
+        let t2 = t1 + RETRY_AFTER;
+        read.health.retry();
+        read.health.abandon(t2);
+        assert!(!read.needs_worker(early(t2)));
+        assert!(read.needs_worker(t2 + RETRY_AFTER));
+        // A retry that opened the file ends the error.
+        read.health.retry();
+        read.health.recover();
+        assert_eq!(read.health.error(), None);
+    }
+
+    #[test]
+    fn the_preroll_ends_when_ready_or_at_its_limit() {
+        let t0 = Instant::now();
+        let mut wait = Preroll::default();
+        wait.begin(t0);
+        // An edit later on does not push the end out.
+        wait.begin(t0 + Duration::from_secs(1));
+        wait.settle(false, false, t0 + PREROLL_LIMIT - Duration::from_millis(1));
+        assert!(wait.active());
+        wait.settle(false, false, t0 + PREROLL_LIMIT);
+        assert!(!wait.active());
+        wait.begin(t0);
+        wait.settle(true, false, t0);
+        assert!(!wait.active());
+        // A recording held at its start waits as long as it is not ready: the recorder gives up on its own.
+        let mut held = Preroll::default();
+        held.settle(false, true, t0);
+        held.settle(false, true, t0 + 10 * PREROLL_LIMIT);
+        assert!(held.active());
+        // When the hold ends that wait has run out long ago.
+        held.settle(false, false, t0 + 10 * PREROLL_LIMIT);
+        assert!(!held.active());
+    }
+
+    #[test]
+    fn a_clip_whose_sound_fails_is_not_waited_for_and_keeps_the_error() {
+        let info = MediaInfo { duration: Some(1_000_000_000), video: None, audio: true };
+        let mut read = ClipRead { info: Some(info), ..ClipRead::default() };
+        assert!(!read.audio_ready(0.0));
+        read.lose_sound("The file has no sound".into());
+        assert!(read.audio_ready(0.0));
+        assert!(read.info.as_ref().is_some_and(|info| !info.audio));
+        assert_eq!(read.sound_error.as_deref(), Some("The file has no sound"));
+    }
+
+    #[test]
+    fn a_picture_beyond_the_texture_limit_is_refused() {
+        let picture = |width, height| VideoFrame { pts: 0, duration: 1, width, height, rgba: Vec::new() };
+        assert!(fits_texture(&picture(8192, 4320), 8192).is_ok());
+        for (width, height) in [(8193, 10), (10, 8193)] {
+            let message = fits_texture(&picture(width, height), 8192).unwrap_err();
+            assert!(message.contains(&format!("{width}×{height}")), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_frame_already_in_the_texture_is_not_written_again() {
+        // Nothing uploaded yet, or another frame in the texture: write. The same frame again: skip.
+        assert!(needs_write(None, 0));
+        assert!(needs_write(Some(40), 80));
+        assert!(!needs_write(Some(80), 80));
     }
 
     fn ramp(at: i64, out: &mut [[f32; 2]]) -> Result<(), String> {

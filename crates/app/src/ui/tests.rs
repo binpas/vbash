@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     point, px, size, AnyWindowHandle, App, AppContext, Bounds, Entity, Point, ScrollDelta, TestAppContext, Window, WindowBounds,
@@ -8,14 +10,15 @@ use gpui_kit::{
 use vbash_core::{def::Family, patch::{Edit, MidiBinding, ModuleId, MORPH_SLOT, PATCH, VIDEO_INTO_CONTROL}};
 use vbash_engine::MidiEvent;
 
-use super::{bind_keys, controls::Owner, window::VbashWindow};
+use super::{bind_keys, controls::Owner, patch_view::GAP, window::{VbashWindow, GUTTER, NAV, RULER}};
 use crate::session::{Command, Session};
 
 fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<VbashWindow>) { open_width(cx, 1440.) }
 
 fn open_width(cx: &mut TestAppContext, width: f32) -> (AnyWindowHandle, Entity<VbashWindow>) {
-    let modules = std::env::temp_dir().join(format!("vbash-ui-test-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&modules);
+    // A folder that does not exist: the session finds no user modules, and nothing is left behind.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let modules = std::env::temp_dir().join(format!("vbash-ui-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     cx.update(|cx| {
         gpui_kit::init(cx);
         bind_keys(cx);
@@ -71,10 +74,10 @@ fn timeline_rack_drag_snaps_to_another_lane_and_is_undoable(cx: &mut TestAppCont
         window.render_frame(cx);
         let canvas = window.find("timeline-rack-canvas-1").bounds();
         // At the initial fit the canvas shows six seconds. Target just short of the other lane's start.
-        let left = canvas.left() + px(54.);
+        let left = canvas.left() + px(GUTTER);
         let scale = (canvas.right() - left) / 6.;
-        let row = (canvas.size.height - px(28. + 23.)) / LANES as f32;
-        let y = canvas.top() + px(28.);
+        let row = (canvas.size.height - px(RULER + NAV)) / LANES as f32;
+        let y = canvas.top() + px(RULER);
         window.drag(point(left + scale * 2., y + row * 0.5), point(left + scale * 4.96, y + row * 3.5), cx);
     });
     cx.run_until_parked();
@@ -154,7 +157,7 @@ fn rack_drag_snaps_rows_and_wheel_reveals_later_panels(cx: &mut TestAppContext) 
     act(cx, handle, |window, cx| {
         window.render_frame(cx);
         let before = window.find("module-panel-1").bounds();
-        let pitch = before.size.height + px(8.);
+        let pitch = before.size.height + px(GAP as f32);
         let grip = window.find("module-1").bounds().center();
         window.drag(grip, grip + point(px(0.), pitch), cx);
         let after = window.find("module-panel-1").bounds();
@@ -510,4 +513,27 @@ fn editing_an_outputs_warp_opens_its_window(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(cx.windows().len(), 2);
     assert_eq!(read(cx, &main, |s| (s.warp_edit, s.output_open)), (Some(ModuleId(1)), true));
+}
+
+#[gpui_kit::test]
+fn new_patch_asks_before_it_discards_unsaved_changes(cx: &mut TestAppContext) {
+    let (handle, main) = open(cx);
+    let ramps = read(cx, &main, |s| s.registry.get("ramps").unwrap());
+    send(cx, handle, &main, Command::Edit(Edit::Add { kind: ramps, position: None }));
+    assert!(read(cx, &main, |s| s.modified));
+    let ask = |cx: &mut TestAppContext, answer: &'static str| act(cx, handle, |window, cx| {
+        window.render_frame(cx);
+        // The click puts the keyboard focus into the window.
+        window.click_at("patch-board", point(px(4.), px(4.)), cx);
+        window.press(&command("n"), cx);
+        window.render_frame(cx);
+        window.click(answer, cx);
+    });
+    // Cancel leaves the patch as it was.
+    ask(cx, "unsaved-cancel");
+    assert_eq!(kinds(cx, &main), [(1, "ramps".to_owned())]);
+    // Don't Save goes on with New.
+    ask(cx, "unsaved-discard");
+    assert!(kinds(cx, &main).is_empty());
+    assert!(!read(cx, &main, |s| s.modified));
 }

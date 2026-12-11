@@ -28,7 +28,7 @@ use crate::{
     },
     readback::{tile_rect, Images, ReadbackSet, Request, ATLAS, MAIN_PREVIEW, TILE},
     reader::{FrameCache, DEFAULT_BUDGET},
-    record::Recorder,
+    record::{split_path, Recorder},
     shader::{self, AUDIO_SLOT, HISTORY_BINDING, JACK_SLOT, PARAM_SLOT, TEMPO_SLOT, TRIGGER_SLOT, UNIFORM_SLOTS},
     model::{ModelInst, ModelParams},
     text::{Fonts, TextInst, TextParams},
@@ -42,6 +42,20 @@ use export::OfflineJob;
 enum RenderStep {
     Live { hold: bool },
     Export { dt: f64, sample_offset: f64 },
+}
+
+/// The live recording: none, waiting for the movies to rewind, or running.
+enum Recording {
+    Idle,
+    /// A recording from the start: its path and when it was asked for.
+    Pending { path: std::path::PathBuf, asked: Instant },
+    Active(Recorder),
+}
+
+impl Recording {
+    fn active(&mut self) -> Option<&mut Recorder> {
+        match self { Self::Active(recorder) => Some(recorder), _ => None }
+    }
 }
 
 const MAIN: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -340,10 +354,10 @@ pub struct Renderer {
     show_main_preview: bool,
     readback: [ReadbackSet; 2],
     full_readback: bool,
-    recorder: Option<Recorder>,
+    recording: Recording,
+    /// Helper threads finishing the files of recordings that ended; `shutdown` waits for them.
+    finalizers: Vec<std::thread::JoinHandle<()>>,
     offline: bool,
-    /// A recording from the start, waiting for the movies to rewind: its path and when it was asked for.
-    pending_recording: Option<(std::path::PathBuf, Instant)>,
     /// The first frame the recorder takes: frames rendered earlier may still be on their way back from the GPU.
     record_from: u64,
     /// This frame's sound for the recorder, as interleaved stereo.
@@ -387,7 +401,7 @@ impl Renderer {
             prev: HashMap::new(), swatches: HashMap::new(), audio: None, output_sound: OutputSound::default(), speaker: None,
             sounds: HashMap::new(), sound_clock: 0.0, out_sound: Vec::new(), main, outputs: Vec::new(), warped: HashMap::new(),
             atlas: None, main_preview: None, module_previews: false, show_main_preview: true, readback,
-            full_readback: false, recorder: None, offline: false, pending_recording: None, record_from: 0, recorded_sound: Vec::new(), midi: Vec::new(),
+            full_readback: false, recording: Recording::Idle, finalizers: Vec::new(), offline: false, record_from: 0, recorded_sound: Vec::new(), midi: Vec::new(),
             osc: Vec::new(),
             events: Arc::default(), frame: 0, start: now,
             audio_device: SYSTEM_OUTPUT.to_owned(), shaders_hear: false, input_level: None, feed: AudioFeed::default(),
@@ -427,7 +441,9 @@ impl Renderer {
                     Ok(EngineMsg::Osc(message)) if export.is_some() => {
                         export.as_mut().expect("active export").osc(message);
                     }
-                    Ok(EngineMsg::StartRecording(_) | EngineMsg::StartRecordingFromStart(_)) if export.is_some() => (),
+                    Ok(EngineMsg::StartRecording(path) | EngineMsg::StartRecordingFromStart(path)) if export.is_some() => {
+                        self.push_event(EngineEvent::RecordingStopped { path, error: Some("An export is running".into()) });
+                    }
                     Ok(message) => self.handle(message),
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
@@ -474,7 +490,9 @@ impl Renderer {
     }
 
     fn shutdown(mut self) {
-        if let Some(recorder) = self.recorder.take() { recorder.finish(); }
+        if let Recording::Active(recorder) = std::mem::replace(&mut self.recording, Recording::Idle) { recorder.finish(); }
+        // A file that is still being finished must not be cut by the process exiting.
+        for thread in self.finalizers.drain(..) { let _ = thread.join(); }
     }
 
     fn handle(&mut self, message: EngineMsg) {
@@ -506,19 +524,8 @@ impl Renderer {
                 self.sync_audio();
             }
             EngineMsg::StartRecording(path) => self.start_recording(path),
-            EngineMsg::StartRecordingFromStart(path) => {
-                for slot in self.slots.values_mut() {
-                    if let Instance::Source { module, .. } = &mut slot.instance { module.restart(); }
-                }
-                self.pending_recording = Some((path, Instant::now()));
-            }
-            EngineMsg::StopRecording => {
-                let pending = self.pending_recording.take();
-                if let Some(recorder) = self.recorder.take() { recorder.stop(self.events.clone()); }
-                else if let Some((path, _)) = pending {
-                    self.push_event(EngineEvent::RecordingStopped { path, error: None });
-                }
-            }
+            EngineMsg::StartRecordingFromStart(path) => self.start_recording_from_start(path),
+            EngineMsg::StopRecording => self.stop_recording(),
             EngineMsg::Midi(event) => self.midi.push(event),
             EngineMsg::Osc(message) => self.osc.push(message),
             EngineMsg::SetTempo(tempo) => self.tempo = tempo,
@@ -528,8 +535,51 @@ impl Renderer {
     /// Bound the preroll wait without silently recording a missing first picture or sound block.
     const RESTART_WAIT: Duration = Duration::from_secs(5);
 
+    /// Finishes a recorder's file on a helper thread; `split` when the recording goes on in another file.
+    fn retire(&mut self, recorder: Recorder, split: bool) {
+        self.finalizers.retain(|thread| !thread.is_finished());
+        self.finalizers.extend(recorder.stop(self.events.clone(), split));
+    }
+
+    /// Ends what a new start replaces: a running file is finalized as a split, a waiting request is dropped.
+    fn supersede_recording(&mut self) {
+        if let Recording::Active(old) = std::mem::replace(&mut self.recording, Recording::Idle) { self.retire(old, true); }
+    }
+
     fn start_recording(&mut self, path: std::path::PathBuf) {
-        if let Some(old) = self.recorder.take() { old.stop(self.events.clone()); }
+        self.supersede_recording();
+        self.begin_recording(path);
+    }
+
+    fn start_recording_from_start(&mut self, path: std::path::PathBuf) {
+        self.supersede_recording();
+        for slot in self.slots.values_mut() {
+            if let Instance::Source { module, .. } = &mut slot.instance { module.restart(); }
+        }
+        self.recording = Recording::Pending { path, asked: Instant::now() };
+    }
+
+    fn stop_recording(&mut self) {
+        match std::mem::replace(&mut self.recording, Recording::Idle) {
+            Recording::Active(recorder) => self.retire(recorder, false),
+            Recording::Pending { .. } => self.push_event(EngineEvent::RecordingCancelled),
+            Recording::Idle => (),
+        }
+    }
+
+    /// The path of the recording waiting for the movies to rewind, which no longer waits.
+    fn take_pending(&mut self) -> Option<std::path::PathBuf> {
+        match std::mem::replace(&mut self.recording, Recording::Idle) {
+            Recording::Pending { path, .. } => Some(path),
+            other => {
+                self.recording = other;
+                None
+            }
+        }
+    }
+
+    /// Starts the recorder; the state before is `Idle`.
+    fn begin_recording(&mut self, path: std::path::PathBuf) {
         if let Some(source) = &mut self.audio { source.poll(); }
         let (audio_rate, waiting) = match &self.audio {
             None => (None, None),
@@ -539,7 +589,7 @@ impl Renderer {
         };
         match Recorder::start(&path, self.format, audio_rate) {
             Ok((recorder, note)) => {
-                self.recorder = Some(recorder);
+                self.recording = Recording::Active(recorder);
                 self.record_from = self.frame;
                 self.push_event(EngineEvent::Recording { path, note: waiting.or(note) });
             }
@@ -548,6 +598,7 @@ impl Renderer {
     }
 
     fn set_format(&mut self, format: Format) {
+        if format == self.format { return; }
         let resized = [format.width, format.height] != self.size();
         self.format = format;
         if resized {
@@ -579,10 +630,8 @@ impl Renderer {
             self.warped.clear();
             self.gpu.queue.submit([encoder.finish()]);
         }
-        if let Some(recorder) = self.recorder.take() {
-            let path = recorder.path.with_file_name(format!("{}-{}x{}.mp4",
-                recorder.path.file_stem().and_then(|s| s.to_str()).unwrap_or("vbash"), format.width, format.height));
-            recorder.stop(self.events.clone());
+        if let Recording::Active(recorder) = &self.recording {
+            let path = split_path(&recorder.path, format);
             self.start_recording(path);
         }
     }
@@ -837,7 +886,9 @@ impl Renderer {
             RenderStep::Export { dt, sample_offset } => (false, Some(dt), sample_offset),
         };
         let audio_error = if self.offline { None } else { self.audio.as_ref().and_then(AudioSource::error).map(str::to_owned) };
-        let recording = if self.recorder.is_some() { 1.0 } else { 0.0 };
+        let speaker_error = self.speaker.as_ref().and_then(Speaker::error);
+        let main_output = self.patch.outputs().first().copied();
+        let recording = if matches!(self.recording, Recording::Active(_)) { 1.0 } else { 0.0 };
         for slot in self.slots.values_mut() {
             if let Instance::Output { recording: rec, .. } = &mut slot.instance { *rec = recording; }
         }
@@ -859,13 +910,22 @@ impl Renderer {
                         .and_then(|j| match self.feeds.get(&(id, j as u8)) { Some(Feed::Sound(from)) => Some(*from), _ => None });
                     let heard = ear.map(|from| self.sounds.get(&from).map_or(&[][..], Vec::as_slice));
                     let slot = self.slots.get_mut(&id).expect("slot exists");
-                    if let Instance::Control { module, outputs } = &mut slot.instance {
+                    let error = if let Instance::Control { module, outputs } = &mut slot.instance {
                         module.hear(heard);
                         module.process(&frame_time, &values, &inputs, outputs);
-                    }
+                        module.error()
+                    } else { None };
                     // A patched audio jack does not need the audio input.
                     if def.native() == Some(Native::Audio) {
                         slot.report(id, audio_error.clone().filter(|_| heard.is_none()).map_or(Ok(()), Err), &mut events);
+                    } else if def.native().is_some() {
+                        slot.report(id, error.map_or(Ok(()), Err), &mut events);
+                    }
+                }
+                3 => {
+                    // The speakers play the main Output's sound.
+                    if main_output == Some(id) && let Some(slot) = self.slots.get_mut(&id) {
+                        slot.report(id, speaker_error.clone().map_or(Ok(()), Err), &mut events);
                     }
                 }
                 2 => {
@@ -925,7 +985,7 @@ impl Renderer {
         self.sound_clock -= block as f64;
         let size = self.size();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let recording_sound = self.recorder.as_ref().is_some_and(Recorder::records_audio);
+        let recording_sound = matches!(&self.recording, Recording::Active(recorder) if recorder.records_audio());
         let record_patch_sound = self.audio_device == OUTPUT;
         self.recorded_sound.clear();
         let mut input = self.audio.as_mut().and_then(|source| { source.poll(); source.input() });
@@ -933,40 +993,41 @@ impl Renderer {
         self.input_level = audio.as_ref().map(|levels| levels.level);
         let rate = input.as_ref().map(|input| input.sample_rate);
         if self.shaders_hear { self.feed.update(input.as_deref(), audio, dt, time, &self.gpu); }
-        if !record_patch_sound && let Some(recorder) = &mut self.recorder {
+        if !record_patch_sound && let Some(recorder) = self.recording.active() {
             recorder.push_audio(rate.map(|rate| (self.recorded_sound.as_slice(), rate)), now);
         }
         let frame_time = FrameTime { dt, time, audio, midi: std::mem::take(&mut self.midi), osc: std::mem::take(&mut self.osc),
             beats: self.beats, bpm: self.tempo.bpm };
-        let step = RenderStep::Live { hold: self.pending_recording.is_some() };
+        let step = RenderStep::Live { hold: matches!(self.recording, Recording::Pending { .. }) };
         let events = self.render_graph(&mut encoder, frame_time, block, step);
         // Patch audio already ends at this frame's picture. Recording the analyser's ring would add one frame of latency.
-        if record_patch_sound && recording_sound && let Some(recorder) = &mut self.recorder {
+        if record_patch_sound && recording_sound && let Some(recorder) = self.recording.active() {
             recorder.push_audio(Some((bytemuck::cast_slice(&self.out_sound), RATE)), now);
         }
         // Keep all sources at the start until both preroll and a first video readback slot are ready.
         let set = (self.frame % 2) as usize;
         let mut rendered = now;
-        if let Some((_, asked)) = &self.pending_recording {
+        if let Recording::Pending { asked, .. } = &self.recording {
+            let asked = *asked;
             let rewound = self.slots.values().all(|s| match &s.instance {
                 Instance::Source { module, .. } => module.restarted(), _ => true,
             });
             if rewound && !self.readback[set].busy() {
-                let (path, _) = self.pending_recording.take().expect("checked above");
-                self.start_recording(path);
-                if self.recorder.is_some() {
+                if let Some(path) = self.take_pending() { self.begin_recording(path); }
+                if matches!(self.recording, Recording::Active(_)) {
                     rendered = Instant::now();
                     self.last = rendered;
                     self.sound_clock = 0.0;
                 }
             } else if asked.elapsed() > Self::RESTART_WAIT {
-                let (path, _) = self.pending_recording.take().expect("checked above");
-                self.push_event(EngineEvent::RecordingStopped { path, error: Some("Timeline sources did not rewind in time".into()) });
+                if let Some(path) = self.take_pending() {
+                    self.push_event(EngineEvent::RecordingStopped { path, error: Some("Timeline sources did not rewind in time".into()) });
+                }
             }
         }
         self.finish_graph(&mut encoder);
         let preview_frame = self.frame % 2 == 0;
-        let recording = self.recorder.is_some();
+        let recording = matches!(self.recording, Recording::Active(_));
         let copied = if !self.readback[set].busy() && (preview_frame || recording || self.full_readback) {
             let tiles = if preview_frame && self.module_previews && !self.order.is_empty() {
                 self.draw_previews(&mut encoder)
@@ -1119,7 +1180,7 @@ impl Renderer {
             let (mode, constant, view) = self.jack((id, 0), 0.0);
             Some((id, mode, constant, view, [0, 1, 2].map(|p| self.modulated(id, &m.def, &m.values, p))))
         }).collect();
-        self.outputs.retain(|(id, _)| ids[1..].contains(id));
+        self.outputs.retain(|(id, _)| ids.get(1..).is_some_and(|rest| rest.contains(id)));
         for &id in ids.iter().skip(1) {
             if !self.outputs.iter().any(|(o, _)| *o == id) { self.outputs.push((id, main_texture(&self.gpu.device, size))); }
         }
@@ -1183,18 +1244,30 @@ impl Renderer {
             let Some(images) = self.readback[set].collect(self.module_previews, self.show_main_preview) else { continue };
             // The main output comes first; it is the one recorded, unwarped.
             let recorded = images.recorded.as_ref().or(images.outputs.first().map(|(_, image)| image));
-            if let (Some(recorder), Some(main), true) = (&mut self.recorder, recorded, images.frame >= self.record_from) {
+            let mut slow = None;
+            if let (Recording::Active(recorder), Some(main), true) = (&mut self.recording, recorded, images.frame >= self.record_from) {
                 if [main.width(), main.height()] == [recorder.format.width, recorder.format.height] {
-                    recorder.push_video(main.as_raw(), images.rendered);
+                    slow = recorder.push_video(main.as_raw(), images.rendered).map(|note| (recorder.path.clone(), note));
                 }
             }
-            if let Some(error) = self.recorder.as_ref().and_then(Recorder::error) {
-                let recorder = self.recorder.take().expect("checked above");
-                self.push_event(EngineEvent::RecordingStopped { path: recorder.path.clone(), error: Some(error) });
-                recorder.finish();
+            if let Some((path, note)) = slow {
+                self.push_event(EngineEvent::Recording { path, note: Some(note.into()) });
+            }
+            let failed = match &self.recording {
+                Recording::Active(recorder) => recorder.error().map(|error| (recorder.path.clone(), error)),
+                _ => None,
+            };
+            if let Some((path, error)) = failed {
+                // The pipeline has failed; finishing it would only wait for an end that never comes.
+                if let Recording::Active(recorder) = std::mem::replace(&mut self.recording, Recording::Idle) { recorder.abort(); }
+                self.push_event(EngineEvent::RecordingStopped { path, error: Some(error) });
             }
             self.send_bundle(frames, images);
         }
+        // Full-resolution buffers nothing asks for any more go; a set with copies in flight keeps them.
+        let recording = matches!(self.recording, Recording::Active(_));
+        let (outputs, record) = (self.full_readback || recording, recording && self.full_readback && !self.warped.is_empty());
+        for set in &mut self.readback { set.release(outputs, record); }
         // With no copies to wait for, keep the UI's usual every-other-frame cadence.
         if idle && self.frame % 2 == 0 {
             self.send_bundle(frames, Images {

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use notify::Watcher as _;
 
 /// The watcher must stay alive while the receiver is in use.
-pub fn watch(dir: &Path) -> Option<(notify::RecommendedWatcher, async_channel::Receiver<PathBuf>)> {
+pub fn watch(dir: &Path) -> notify::Result<(notify::RecommendedWatcher, async_channel::Receiver<PathBuf>)> {
     let (tx, rx) = async_channel::unbounded();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let Ok(event) = event else { return };
@@ -15,7 +15,7 @@ pub fn watch(dir: &Path) -> Option<(notify::RecommendedWatcher, async_channel::R
         for path in event.paths.into_iter().filter(|p| vbash_engine::registry::is_module_file(p)) {
             let _ = tx.try_send(path);
         }
-    }).ok()?;
-    watcher.watch(dir, notify::RecursiveMode::Recursive).ok()?;
-    Some((watcher, rx))
+    })?;
+    watcher.watch(dir, notify::RecursiveMode::Recursive)?;
+    Ok((watcher, rx))
 }

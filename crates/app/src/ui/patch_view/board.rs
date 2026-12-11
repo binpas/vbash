@@ -9,7 +9,7 @@ use vbash_core::patch::ModuleId;
 const FACE_HEIGHT: i32 = 336;
 pub(super) const PANEL_HEIGHT: Pixels = px(FACE_HEIGHT as f32);
 const PITCH: i32 = FACE_HEIGHT + GAP;
-const GAP: i32 = 8;
+pub(in crate::ui) const GAP: i32 = 8;
 const INSET: Pixels = px(8.);
 const MAX_ROWS: usize = 3;
 
@@ -151,10 +151,8 @@ impl Surface {
         let current = *g.layout.panels.iter().find(|p| p.id == id)?;
         let destination = propose(&g, mouse, Some(id), px(current.width as f32))?;
         if current.x == destination.x && current.row == destination.row { return None; }
-        g.layout.panels.iter().map(|p| {
-            let place = if p.id == id { destination } else { *p };
-            Some((p.id, place.position()?))
-        }).collect()
+        let moved = destination.position()?;
+        Some(g.layout.panels.iter().filter_map(|p| if p.id == id { Some((id, moved)) } else { Some((p.id, p.position()?)) }).collect())
     }
 
     /// When a crowded drop grows the rack, bring its new faceplate into view.
@@ -233,5 +231,51 @@ mod tests {
         assert_eq!(outline.origin, origin + inset() + point(px(x as f32), px(y as f32)));
         assert_eq!(outline.size, size(w, PANEL_HEIGHT));
         assert!(surface.outline(point(px(99.), px(75.)), None, w).is_none());
+    }
+
+    #[test]
+    fn row_count_stays_between_one_and_the_maximum() {
+        assert_eq!(row_count(px(0.)), 1);
+        assert_eq!(row_count(px(-50.)), 1);
+        assert_eq!(row_count(px(100_000.)), MAX_ROWS);
+    }
+
+    fn surface_with(modules: impl Iterator<Item = (ModuleId, Option<PanelPosition>, Pixels)> + Clone) -> Surface {
+        let surface = Surface::default();
+        surface.viewport(Bounds { origin: point(px(0.), px(0.)), size: size(px(1000.), px(400.)) });
+        surface.install(point(px(0.), px(0.)), Layout::new(1, modules));
+        surface
+    }
+
+    #[test]
+    fn move_panel_reports_the_panels_it_can_pin_even_when_one_is_past_the_file_format() {
+        // Panel 4 is pushed right of 65535 by panel 3, a position the patch file cannot hold.
+        let surface = surface_with([
+            (ModuleId(1), Some([0, 0]), px(200.)),
+            (ModuleId(2), Some([300, 0]), px(200.)),
+            (ModuleId(3), Some([65535, 0]), px(300.)),
+            (ModuleId(4), Some([65535, 0]), px(300.)),
+        ].into_iter());
+        let moved = surface.move_panel(ModuleId(1), point(px(708.), px(100.))).unwrap();
+        assert_eq!(moved, [(ModuleId(1), [700, 0]), (ModuleId(2), [300, 0]), (ModuleId(3), [65535, 0])]);
+    }
+
+    #[test]
+    fn move_panel_is_a_no_op_for_an_unmoved_or_unknown_panel() {
+        let surface = surface_with([(ModuleId(1), Some([0, 0]), px(200.))].into_iter());
+        assert_eq!(surface.move_panel(ModuleId(1), point(px(8.), px(100.))), None);
+        assert_eq!(surface.move_panel(ModuleId(9), point(px(400.), px(100.))), None);
+    }
+
+    #[test]
+    fn reveal_delta_scrolls_the_new_faceplate_into_the_viewport() {
+        let surface = Surface::default();
+        surface.viewport(Bounds { origin: point(px(100.), px(0.)), size: size(px(400.), px(300.)) });
+        surface.install(point(px(0.), px(0.)), Layout::new(1, [].into_iter()));
+        let w = px(100.);
+        assert_eq!(surface.reveal_delta([300, 0], w), px(0.), "already visible");
+        assert_eq!(surface.reveal_delta([50, 0], w), px(50.), "off the left edge");
+        assert_eq!(surface.reveal_delta([450, 0], w), px(-66.), "off the right edge");
+        assert_eq!(surface.reveal_delta([450, 0], px(400.)), px(-350.), "wider than the viewport: align its left edge");
     }
 }

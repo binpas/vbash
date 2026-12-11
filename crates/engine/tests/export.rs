@@ -2,16 +2,15 @@
 
 //! Offline export checks with the same encoders and GPU as `make test-media`.
 
-use std::{path::{Path, PathBuf}, process::{Command, Output}, sync::Arc, time::{Duration, Instant}};
+use std::{path::Path, process::{Command, Output}, sync::Arc};
 
-use vbash_core::{patch::{Edit, ModuleId, Patch}, timeline::{Clip, Lane, Timeline, LOOP_KEY, TIMELINE_KEY}};
-use vbash_engine::{registry::Registry, Engine, EngineEvent, EngineMsg, Format};
+use vbash_core::{patch::{ModuleId, Patch}, timeline::{Clip, Lane, Timeline, LOOP_KEY}, warp::WARP_KEY};
+use vbash_engine::{EngineEvent, EngineMsg, Format};
+
+mod common;
+use common::{media_dir, setting, start, still, timeline_patch, wait_until, Running};
 
 const FORMAT: Format = Format { width: 64, height: 36, fps: 59 };
-
-fn scratch() -> PathBuf {
-    std::env::var_os("VBASH_MEDIA_TEST_DIR").expect("Run through make test-media").into()
-}
 
 fn run(command: &mut Command) -> Output {
     let output = command.output().expect("start media tool");
@@ -19,47 +18,29 @@ fn run(command: &mut Command) -> Output {
     output
 }
 
-fn still(name: &str, rgba: [u8; 4]) -> String {
-    let path = scratch().join(name);
-    image::RgbaImage::from_pixel(8, 8, image::Rgba(rgba)).save(&path).unwrap();
-    path.to_str().unwrap().to_owned()
-}
-
-fn patch(lanes: Vec<Lane>, loop_range: &str, audio: bool) -> Patch {
-    let registry = Registry::builtins();
-    let mut patch = Patch::default();
-    for kind in ["timeline", "output"] { patch.apply(Edit::Add { kind: registry.get(kind).unwrap(), position: None }).unwrap(); }
-    let (source, out) = (ModuleId(1), ModuleId(2));
-    for (key, value) in [(TIMELINE_KEY, Timeline { lanes }.to_setting()), (LOOP_KEY, loop_range.into())] {
-        patch.apply(Edit::SetSetting { module: source, key: key.into(), value }).unwrap();
-    }
-    patch.apply(Edit::Connect { from: (source, 0), to: (out, 0) }).unwrap();
-    if audio { patch.apply(Edit::Connect { from: (source, 1), to: (out, 1) }).unwrap(); }
-    patch.apply(Edit::SetSetting { module: out, key: "warp".into(), value: "0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75".into() }).unwrap();
-    patch
+/// A Timeline of `lanes` into an Output with a display warp, so exports are seen to ignore it. Returns the patch and
+/// the Timeline's id.
+fn patch(lanes: Vec<Lane>, loop_range: &str, audio: bool) -> (Patch, ModuleId) {
+    let (mut patch, source, out) = timeline_patch(Timeline { lanes }, audio);
+    setting(&mut patch, source, LOOP_KEY, loop_range);
+    setting(&mut patch, out, WARP_KEY, "0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75");
+    (patch, source)
 }
 
 fn lane(clips: Vec<Clip>) -> Lane { Lane { clips, ..Lane::default() } }
 fn clip(path: String, start: f64, length: f64) -> Clip { Clip { start, length: Some(length), ..Clip::new(path) } }
 
-fn start(patch: Patch, path: &Path, loop_only: bool) -> Engine {
-    let engine = Engine::spawn(Format { fps: 30, ..FORMAT }).unwrap();
+/// Loads `patch` and asks for an export of its Timeline `source` to `path`.
+fn export(engine: &Running, patch: Patch, source: ModuleId, path: &Path, loop_only: bool) {
     engine.send(EngineMsg::Load(Arc::new(patch)));
-    engine.send(EngineMsg::Export { path: path.to_owned(), timeline: ModuleId(1), loop_only, format: FORMAT });
-    engine
+    engine.send(EngineMsg::Export { path: path.to_owned(), timeline: source, loop_only, format: FORMAT });
 }
 
-fn with_events(engine: &Engine, mut pred: impl FnMut(EngineEvent) -> bool) {
-    let rx = engine.frames();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline, "export event timed out");
-        let bundle = rx.recv_blocking().expect("export engine is still open");
-        if bundle.events.into_iter().any(&mut pred) { return; }
-    }
+fn with_events(engine: &Running, mut pred: impl FnMut(EngineEvent) -> bool) {
+    wait_until(engine, 10, "an export event", |bundle| bundle.events.iter().cloned().any(&mut pred));
 }
 
-fn finished(engine: &Engine, path: &Path) -> (Option<String>, bool) {
+fn finished(engine: &Running, path: &Path) -> (Option<String>, bool) {
     let mut result = None;
     with_events(engine, |event| match event {
         EngineEvent::ExportFinished { path: to, error, cancelled } => {
@@ -75,15 +56,17 @@ fn finished(engine: &Engine, path: &Path) -> (Option<String>, bool) {
 #[test]
 #[ignore = "needs GPU, ffmpeg/ffprobe and GStreamer encoders (make test-media)"]
 fn offline_export_renders_the_loop_on_an_exact_clock_with_unwarped_picture_and_mix() {
-    let red = still("export-red.png", [255, 0, 0, 255]);
-    let blue = still("export-blue.png", [0, 0, 255, 255]);
-    let tone = scratch().join("export-score.wav");
+    let dir = media_dir();
+    let red = still(&dir, "export-red.png", [255, 0, 0, 255]);
+    let blue = still(&dir, "export-blue.png", [0, 0, 255, 255]);
+    let tone = dir.join("export-score.wav");
     run(Command::new("ffmpeg").args(["-v", "error", "-y", "-f", "lavfi", "-i",
         "aevalsrc=if(gte(t\\,0.4)\\,0.5*sin(2*PI*440*t)\\,0):s=48000:d=1", "-ac", "2"]).arg(&tone));
-    let patch = patch(vec![lane(vec![clip(red, 0.0, 0.4), clip(blue, 0.4, 0.6)]),
+    let (patch, source) = patch(vec![lane(vec![clip(red, 0.0, 0.4), clip(blue, 0.4, 0.6)]),
         lane(vec![clip(tone.to_str().unwrap().into(), 0.0, 1.0)])], "0.25,0.86", true);
-    let path = scratch().join("offline-export.mp4");
-    let engine = start(patch, &path, true);
+    let path = dir.join("offline-export.mp4");
+    let engine = start(Format { fps: 30, ..FORMAT });
+    export(&engine, patch, source, &path, true);
     assert_eq!(finished(&engine, &path), (None, false));
 
     let probe = run(Command::new("ffprobe").args(["-v", "error", "-show_streams", "-show_frames", "-of", "json"]).arg(&path));
@@ -119,11 +102,14 @@ fn offline_export_renders_the_loop_on_an_exact_clock_with_unwarped_picture_and_m
 #[test]
 #[ignore = "needs GPU and GStreamer encoders (make test-media)"]
 fn offline_export_cancel_and_decode_failure_leave_existing_file_untouched() {
-    let path = scratch().join("export-keep.mp4");
+    let dir = media_dir();
+    let path = dir.join("export-keep.mp4");
     let old = b"previous file";
     std::fs::write(&path, old).unwrap();
-    let red = still("export-long.png", [255, 0, 0, 255]);
-    let engine = start(patch(vec![lane(vec![clip(red, 0.0, 30.0)])], "", false), &path, false);
+    let red = still(&dir, "export-long.png", [255, 0, 0, 255]);
+    let engine = start(Format { fps: 30, ..FORMAT });
+    let (long, source) = patch(vec![lane(vec![clip(red, 0.0, 30.0)])], "", false);
+    export(&engine, long, source, &path, false);
     with_events(&engine, |event| match event {
         EngineEvent::ExportProgress { completed, total } => completed < total,
         EngineEvent::ExportFinished { error, .. } => panic!("export ended before cancellation: {error:?}"),
@@ -132,11 +118,11 @@ fn offline_export_cancel_and_decode_failure_leave_existing_file_untouched() {
     engine.send(EngineMsg::CancelExport);
     assert_eq!(finished(&engine, &path), (None, true));
     assert_eq!(std::fs::read(&path).unwrap(), old);
-    let missing = scratch().join("no-such-export-input.png").to_string_lossy().into_owned();
-    engine.send(EngineMsg::Load(Arc::new(patch(vec![lane(vec![clip(missing, 0.0, 0.1)])], "", false))));
-    engine.send(EngineMsg::Export { path: path.clone(), timeline: ModuleId(1), loop_only: false, format: FORMAT });
+    let missing = dir.join("no-such-export-input.png").to_string_lossy().into_owned();
+    let (broken, source) = patch(vec![lane(vec![clip(missing, 0.0, 0.1)])], "", false);
+    export(&engine, broken, source, &path, false);
     let (error, cancelled) = finished(&engine, &path);
     assert!(!cancelled && error.is_some_and(|error| error.contains("no-such-export-input.png")));
     assert_eq!(std::fs::read(&path).unwrap(), old);
-    assert!(std::fs::read_dir(scratch()).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".vbash-export")));
+    assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains(".vbash-export")));
 }

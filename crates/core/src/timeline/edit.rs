@@ -15,6 +15,8 @@ pub enum TimelineEdit {
     Split { lane: usize, index: usize, at: f64, source_length: Option<f64> },
     Delete { lane: usize, index: usize },
     Insert { lane: usize, clip: Clip },
+    /// Replaces a clip with an edited copy of it, as the clip options dialog does.
+    SetClip { lane: usize, index: usize, clip: Clip },
 }
 
 impl TimelineEdit {
@@ -25,6 +27,7 @@ impl TimelineEdit {
             Self::Split { .. } => "Split clip",
             Self::Delete { .. } => "Delete clip",
             Self::Insert { .. } => "Insert clip",
+            Self::SetClip { .. } => "Edit clip",
         }
     }
 
@@ -98,16 +101,35 @@ impl TimelineEdit {
                 timeline.prune_empty_lanes();
             }
             Self::Insert { lane, clip } => {
-                check_time(clip.start_at(bpm))?;
-                if clip.path.is_empty() || clip.length.is_some_and(|len| !len.is_finite() || len <= EDGE_EPSILON) {
-                    return Err("The clip has no source or length".into());
-                }
+                check_clip(&clip, bpm)?;
                 check_clear(timeline, lane, &clip, None, bpm, lengths)?;
                 insert(timeline, lane, clip, bpm);
+            }
+            Self::SetClip { lane, index, clip } => {
+                get_clip(timeline, lane, index)?;
+                check_clip(&clip, bpm)?;
+                check_time(clip.start)?;
+                check_clear(timeline, lane, &clip, Some(index), bpm, lengths)?;
+                timeline.lanes[lane].clips[index] = clip;
+                sort(&mut timeline.lanes[lane], bpm);
             }
         }
         Ok(())
     }
+}
+
+/// Checks a clip that enters the Timeline: a source, a finite start and length, and finite source and speed fields.
+fn check_clip(clip: &Clip, bpm: f32) -> Result<(), String> {
+    check_time(clip.start_at(bpm))?;
+    if clip.path.is_empty() || clip.length.is_some_and(|len| !len.is_finite() || len <= EDGE_EPSILON) {
+        return Err("The clip has no source or length".into());
+    }
+    let non_negative = [Some(clip.offset), clip.source_out];
+    if !clip.loop_phase.is_finite() || non_negative.into_iter().flatten().any(|seconds| !seconds.is_finite() || seconds < 0.0) {
+        return Err("The clip's source range is invalid".into());
+    }
+    if !clip.speed.is_finite() || clip.speed <= 0.0 { return Err("The clip's speed must be above zero".into()); }
+    Ok(())
 }
 
 fn get_clip(timeline: &Timeline, lane: usize, index: usize) -> Result<&Clip, String> {
@@ -230,5 +252,120 @@ mod tests {
             .apply(&mut timeline, 120.0).unwrap();
         let clip = &timeline.lanes[0].clips[0];
         assert_eq!((clip.start_beat, clip.offset, clip.end_at(120.0)), (Some(5.0), 1.0, Some(4.0)));
+    }
+
+    fn clip_at(path: &str, start: f64, length: f64) -> Clip { Clip { start, length: Some(length), ..Clip::new(path.into()) } }
+
+    /// `a.mp4` at 0..2 trimmed to the first 2 s of its file, `b.mp4` at 4..6.
+    fn lane_of_two() -> Timeline {
+        let mut timeline = Timeline::default();
+        for clip in [Clip { source_out: Some(2.0), ..clip_at("a.mp4", 0.0, 2.0) }, clip_at("b.mp4", 4.0, 2.0)] {
+            TimelineEdit::Insert { lane: 0, clip }.apply(&mut timeline, 120.0).unwrap();
+        }
+        timeline
+    }
+
+    fn trim_out(timeline: &mut Timeline, at: f64, source_length: f64) -> Result<(), String> {
+        TimelineEdit::Trim { lane: 0, index: 0, edge: TrimEdge::Out, at, source_length: Some(source_length) }.apply(timeline, 120.0)
+    }
+
+    #[test]
+    fn trim_out_extends_into_the_file_but_not_past_it() {
+        let mut timeline = lane_of_two();
+        trim_out(&mut timeline, 3.5, 3.5).unwrap();
+        let clip = &timeline.lanes[0].clips[0];
+        assert_eq!((clip.length, clip.source_out), (Some(3.5), Some(3.5)));
+        let mut timeline = lane_of_two();
+        let old = timeline.clone();
+        assert_eq!(trim_out(&mut timeline, 3.6, 3.5).unwrap_err(), "Out is past the end of the source");
+        assert_eq!(timeline, old);
+        // A cut inside the trim leaves the trim alone.
+        trim_out(&mut timeline, 1.0, 3.5).unwrap();
+        let clip = &timeline.lanes[0].clips[0];
+        assert_eq!((clip.length, clip.source_out), (Some(1.0), Some(2.0)));
+    }
+
+    #[test]
+    fn trim_out_stays_after_in_and_clear_of_the_next_clip() {
+        let mut timeline = lane_of_two();
+        let old = timeline.clone();
+        assert_eq!(trim_out(&mut timeline, 0.0, 10.0).unwrap_err(), "Out must be after In");
+        assert_eq!(trim_out(&mut timeline, 5.0, 10.0).unwrap_err(), "Clips on the same lane cannot overlap");
+        assert_eq!(timeline, old);
+        trim_out(&mut timeline, 4.0, 10.0).unwrap();
+        assert_eq!(timeline.lanes[0].clips[0].length, Some(4.0));
+    }
+
+    #[test]
+    fn split_shifts_the_source_offset_of_a_non_looping_clip() {
+        let mut timeline = Timeline::default();
+        let clip = Clip { offset: 1.0, speed: 2.0, ..clip_at("a.mp4", 0.0, 4.0) };
+        TimelineEdit::Insert { lane: 0, clip }.apply(&mut timeline, 120.0).unwrap();
+        let split = |at| TimelineEdit::Split { lane: 0, index: 0, at, source_length: Some(20.0) };
+        let old = timeline.clone();
+        for at in [0.0, 4.0] {
+            assert_eq!(split(at).apply(&mut timeline, 120.0).unwrap_err(), "Put the playhead inside the clip to split it");
+        }
+        assert_eq!(timeline, old);
+        split(1.5).apply(&mut timeline, 120.0).unwrap();
+        let clips = &timeline.lanes[0].clips;
+        assert_eq!((clips[0].length, clips[0].offset), (Some(1.5), 1.0));
+        assert_eq!((clips[1].start, clips[1].length, clips[1].offset, clips[1].loop_phase), (1.5, Some(2.5), 4.0, 0.0));
+    }
+
+    #[test]
+    fn a_split_past_the_trimmed_source_is_refused_and_changes_nothing() {
+        let mut timeline = Timeline::default();
+        let clip = Clip { offset: 1.0, source_out: Some(3.0), ..clip_at("a.mp4", 0.0, 5.0) };
+        TimelineEdit::Insert { lane: 0, clip }.apply(&mut timeline, 120.0).unwrap();
+        let old = timeline.clone();
+        let split = TimelineEdit::Split { lane: 0, index: 0, at: 3.0, source_length: Some(20.0) };
+        assert_eq!(split.apply(&mut timeline, 120.0).unwrap_err(), "In is outside the source");
+        assert_eq!(timeline, old);
+    }
+
+    #[test]
+    fn insert_refuses_fields_that_would_not_survive_a_save() {
+        let mut timeline = Timeline::default();
+        let bad = [
+            Clip { offset: f64::NAN, ..clip_at("a.mp4", 0.0, 1.0) },
+            Clip { offset: -1.0, ..clip_at("a.mp4", 0.0, 1.0) },
+            Clip { source_out: Some(f64::INFINITY), ..clip_at("a.mp4", 0.0, 1.0) },
+            Clip { source_out: Some(-0.5), ..clip_at("a.mp4", 0.0, 1.0) },
+            Clip { loop_phase: f64::NAN, ..clip_at("a.mp4", 0.0, 1.0) },
+            Clip { speed: f64::NAN, ..clip_at("a.mp4", 0.0, 1.0) },
+            Clip { speed: 0.0, ..clip_at("a.mp4", 0.0, 1.0) },
+            Clip { speed: -1.0, ..clip_at("a.mp4", 0.0, 1.0) },
+        ];
+        for clip in bad {
+            assert!(TimelineEdit::Insert { lane: 0, clip: clip.clone() }.apply(&mut timeline, 120.0).is_err(), "{clip:?}");
+        }
+        assert_eq!(timeline, Timeline::default());
+        // A loop phase can be negative after an In trim of a looping clip with no known source end.
+        let fast = Clip { speed: 8.0, offset: 1.0, source_out: Some(9.0), loop_phase: -0.5, ..clip_at("a.mp4", 0.0, 1.0) };
+        TimelineEdit::Insert { lane: 0, clip: fast }.apply(&mut timeline, 120.0).unwrap();
+    }
+
+    #[test]
+    fn set_clip_replaces_the_clip_and_keeps_the_lane_in_time_order() {
+        let mut timeline = lane_of_two();
+        let moved = Clip { start: 8.0, speed: 2.0, ..clip_at("a.mp4", 0.0, 2.0) };
+        TimelineEdit::SetClip { lane: 0, index: 0, clip: moved }.apply(&mut timeline, 120.0).unwrap();
+        let clips = &timeline.lanes[0].clips;
+        assert_eq!(clips.iter().map(|c| (&*c.path, c.start, c.speed)).collect::<Vec<_>>(), [("b.mp4", 4.0, 1.0), ("a.mp4", 8.0, 2.0)]);
+        assert_eq!(TimelineEdit::SetClip { lane: 0, index: 0, clip: clip_at("x.mp4", 0.0, 1.0) }.label(), "Edit clip");
+    }
+
+    #[test]
+    fn a_set_clip_that_overlaps_or_is_invalid_leaves_the_timeline_as_it_was() {
+        let mut timeline = lane_of_two();
+        let old = timeline.clone();
+        let overlapping = Clip { source_out: None, ..clip_at("a.mp4", 0.0, 5.0) };
+        let edit = |index, clip| TimelineEdit::SetClip { lane: 0, index, clip };
+        assert_eq!(edit(0, overlapping).apply(&mut timeline, 120.0).unwrap_err(), "Clips on the same lane cannot overlap");
+        assert!(edit(0, Clip { speed: 0.0, ..clip_at("a.mp4", 0.0, 1.0) }).apply(&mut timeline, 120.0).is_err());
+        assert!(edit(0, Clip { start: f64::NAN, start_beat: Some(1.0), ..clip_at("a.mp4", 0.0, 1.0) }).apply(&mut timeline, 120.0).is_err());
+        assert_eq!(edit(5, clip_at("a.mp4", 0.0, 1.0)).apply(&mut timeline, 120.0).unwrap_err(), "The clip no longer exists");
+        assert_eq!(timeline, old);
     }
 }

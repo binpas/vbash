@@ -15,18 +15,35 @@ pub struct Plan {
     pub back_edges: Vec<usize>,
 }
 
+/// Whether `start` can reach itself through cables between `remaining` modules.
+fn on_cycle(patch: &Patch, remaining: &BTreeSet<ModuleId>, start: ModuleId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(id) = stack.pop() {
+        for c in patch.cables.iter().filter(|c| c.from.0 == id && remaining.contains(&c.to.0)) {
+            if c.to.0 == start { return true; }
+            if seen.insert(c.to.0) { stack.push(c.to.0); }
+        }
+    }
+    false
+}
+
 pub fn plan(patch: &Patch) -> Plan {
     let mut indegree: HashMap<ModuleId, usize> = patch.modules.iter().map(|m| (m.id, 0)).collect();
     for c in &patch.cables {
-        if let Some(d) = indegree.get_mut(&c.to.0) { *d += 1; }
+        if indegree.contains_key(&c.from.0) {
+            if let Some(d) = indegree.get_mut(&c.to.0) { *d += 1; }
+        }
     }
     let mut remaining: BTreeSet<ModuleId> = indegree.keys().copied().collect();
     let mut ready: BTreeSet<ModuleId> = indegree.iter().filter(|(_, d)| **d == 0).map(|(id, _)| *id).collect();
     let mut plan = Plan::default();
-    while let Some(&first) = remaining.first() {
+    while !remaining.is_empty() {
         let next = match ready.pop_first() {
             Some(id) => id,
             None => {
+                // Every remaining module waits on another remaining one, so some of them lie on a cycle.
+                let first = remaining.iter().copied().find(|&id| on_cycle(patch, &remaining, id)).expect("a stuck plan has a cycle");
                 for (k, c) in patch.cables.iter().enumerate() {
                     if c.to.0 == first && remaining.contains(&c.from.0) { plan.back_edges.push(k); }
                 }
@@ -76,5 +93,27 @@ mod tests {
         assert_eq!(p.back_edges, [1]);
         let p = plan(&patch(1, &[(1, 1)]));
         assert_eq!(p.back_edges, [0]);
+    }
+
+    #[test]
+    fn a_cycle_breaks_at_the_lowest_module_on_it_not_the_lowest_downstream() {
+        // 1 only hangs off the loop 2 <-> 3: it must run after both.
+        let p = plan(&patch(3, &[(2, 3), (3, 2), (3, 1)]));
+        assert_eq!(p.order, [ModuleId(2), ModuleId(3), ModuleId(1)]);
+        assert_eq!(p.back_edges, [1]);
+    }
+
+    #[test]
+    fn independent_loops_each_get_one_back_edge() {
+        let p = plan(&patch(4, &[(1, 2), (2, 1), (3, 4), (4, 3)]));
+        assert_eq!(p.order, [ModuleId(1), ModuleId(2), ModuleId(3), ModuleId(4)]);
+        assert_eq!(p.back_edges, [1, 3]);
+    }
+
+    #[test]
+    fn a_cable_from_a_missing_module_does_not_hold_its_target_back() {
+        let p = plan(&patch(2, &[(9, 1), (1, 2)]));
+        assert_eq!(p.order, [ModuleId(1), ModuleId(2)]);
+        assert!(p.back_edges.is_empty());
     }
 }

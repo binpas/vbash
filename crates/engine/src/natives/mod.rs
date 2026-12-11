@@ -53,6 +53,8 @@ pub trait ControlModule: Send {
     fn process(&mut self, t: &FrameTime, values: &[f32], inputs: &[Option<f32>], outputs: &mut [f32]);
     /// This frame's sound on the module's audio jack, `None` while it is unpatched; called before `process`.
     fn hear(&mut self, _sound: Option<&[[f32; 2]]>) {}
+    /// Why the module cannot work, if it found out after it was built; an error found while building comes with [`control`].
+    fn error(&self) -> Option<String> { None }
 }
 
 pub struct SourceFrame<'a> {

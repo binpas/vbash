@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use gpui_kit::{Action, KeyBinding, Menu, MenuItem};
 use vbash_engine::Format;
 
+use crate::session::RecordState;
+
 gpui_kit::actions!(vbash, [CancelLearn, ToggleFullscreen, LeaveFullscreen, NewPatch, OpenPatch, SavePatch, SavePatchAs, ExportPatch,
     CancelExport, Quit, ClearRecent, Undo, Redo, DuplicateModule, ResetModule, DeleteModule, ToggleCollapsed, FindModule, ToggleLibrary,
     ToggleInspector, ToggleMainPreview, ToggleTimeline, ToggleOutput, ToggleRecording, ToggleRecordFromStart, ToggleLearn, ToggleSceneStore,
@@ -129,7 +131,7 @@ pub(super) fn bind_keys(cx: &mut gpui_kit::App) {
 }
 
 /// Everything the menus show: they are built again when it changes.
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq)]
 pub(super) struct MenuState {
     pub recent: Vec<PathBuf>,
     pub examples: Vec<PathBuf>,
@@ -141,8 +143,7 @@ pub(super) struct MenuState {
     pub audio_inputs: Vec<String>,
     pub osc_port: u16,
     pub output: bool,
-    pub recording: bool,
-    pub finishing_recording: bool,
+    pub record: RecordState,
     pub exporting: bool,
     pub cancelling_export: bool,
     pub record_from_start: bool,
@@ -180,7 +181,7 @@ pub(super) fn menus(state: &MenuState) -> Vec<Menu> {
     file.extend([MenuItem::separator(), item("Save", SavePatch), item("Save As…", SavePatchAs)]);
     file.extend([
         MenuItem::separator(),
-        item("Export…", ExportPatch).disabled(state.recording || state.finishing_recording || state.exporting),
+        item("Export…", ExportPatch).disabled(state.record.busy() || state.exporting),
         item("Cancel Export", CancelExport).disabled(!state.exporting || state.cancelling_export),
     ]);
     if !cfg!(target_os = "macos") { file.extend([MenuItem::separator(), item("Quit", Quit)]); }
@@ -211,10 +212,10 @@ pub(super) fn menus(state: &MenuState) -> Vec<Menu> {
     let columns = (0..vbash_core::patch::COLUMNS).map(|k| item(format!("Column {}", k + 1), LaunchColumn(k))).collect::<Vec<_>>();
     let perform = vec![
         item("Output", ToggleOutput).checked(state.output),
-        item(if state.recording { "Stop Recording" } else { "Record" }, ToggleRecording).checked(state.recording)
-            .disabled(state.finishing_recording || state.exporting),
+        item(if state.record.active() { "Stop Recording" } else { "Record" }, ToggleRecording).checked(state.record.active())
+            .disabled(state.record == RecordState::Finishing || state.exporting),
         item("Record from Start", ToggleRecordFromStart).checked(state.record_from_start)
-            .disabled(state.recording || state.finishing_recording || state.exporting),
+            .disabled(state.record.busy() || state.exporting),
         MenuItem::separator(),
         item("MIDI Learn", ToggleLearn).checked(state.learning),
         MenuItem::separator(),

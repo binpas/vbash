@@ -72,6 +72,16 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_numbers_are_rejected_and_out_of_range_ones_clamp() {
+        for bad in ["nan 0 1 0 1 1 0 1", "0 0 inf 0 1 1 0 1", "0 0 1 0 1 1 0 -inf", "0 0 1 0 1 1 0 NaN"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+        let c = parse("-9 0 1 0 1 1 0 9").unwrap();
+        assert_eq!((c[0][0], c[3][1]), (-1.0, 2.0));
+        assert_eq!(parse("1e30 0 1 0 1 1 0 1").unwrap()[0][0], 2.0);
+    }
+
+    #[test]
     fn the_inverse_maps_the_quad_onto_the_square() {
         let m = quad_to_square(&IDENTITY).unwrap();
         let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];

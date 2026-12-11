@@ -62,4 +62,47 @@ mod tests {
         }).count();
         assert_eq!(triggers, 8);
     }
+
+    /// One frame of `dt` seconds with the settings `values` (rate, shape, phase, rate amount) and the rate input.
+    fn step(lfo: &mut Lfo, dt: f32, values: [f32; 4], rate_input: Option<f32>) -> f32 {
+        let t = FrameTime { dt, time: 0.0, audio: None, midi: Vec::new(), osc: Vec::new(), beats: 0.0, bpm: 120.0 };
+        let mut outputs = [0.0; 2];
+        lfo.process(&t, &values, &[rate_input], &mut outputs);
+        outputs[0]
+    }
+
+    #[test]
+    fn each_shape_follows_its_wave() {
+        // A quarter cycle per step: the phase is 0.25, 0.5, 0.75, then wraps to 0.
+        let waves = [[0.5, 1.0, 0.5, 0.0], [0.5, 1.0, 0.5, 0.0], [0.25, 0.5, 0.75, 0.0], [1.0, 0.0, 0.0, 1.0]];
+        for (shape, wave) in waves.iter().enumerate() {
+            let mut lfo = Lfo::default();
+            for (k, want) in wave.iter().enumerate() {
+                let out = step(&mut lfo, 1.0, [0.25, shape as f32, 0.0, 0.0], None);
+                assert!((out - want).abs() < 1e-6, "shape {shape} step {k}: {out} for {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_random_shape_holds_one_value_per_cycle() {
+        let mut probe = Lfo::default();
+        let (first, second) = (probe.next_random(), probe.next_random());
+        let mut lfo = Lfo::default();
+        let out: Vec<f32> = (0..8).map(|_| step(&mut lfo, 1.0, [0.25, 4.0, 0.0, 0.0], None)).collect();
+        // The start value holds until the first wrap; each wrap draws the next value.
+        assert_eq!(out, [0.5, 0.5, 0.5, first, first, first, first, second]);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn the_phase_knob_shifts_the_wave_and_the_rate_input_speeds_it_up() {
+        // Saw: the wave is the phase plus the Phase knob.
+        let out = step(&mut Lfo::default(), 1.0, [0.25, 2.0, 0.25, 0.0], None);
+        assert!((out - 0.5).abs() < 1e-6, "{out}");
+        // The rate is the knob plus amount × input × the rate range.
+        let out = step(&mut Lfo::default(), 0.01, [1.0, 2.0, 0.0, 1.0], Some(0.5));
+        let expected = (1.0 + 0.5 * (20.0 - 0.01)) * 0.01;
+        assert!((out - expected).abs() < 1e-5, "{out} for {expected}");
+    }
 }

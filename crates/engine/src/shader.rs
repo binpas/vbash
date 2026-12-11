@@ -26,6 +26,10 @@ pub const HISTORY_BINDING: u32 = 15;
 /// The audio texture in group 0: row 0 the waveform (r left, g right), row 1 the log spectrum.
 pub const AUDIO_BINDING: u32 = 2;
 
+// The jack slots and the param slots hold everything a module may declare.
+const _: () = assert!(JACK_SLOT + vbash_core::def::MAX_INPUT_JACKS <= PARAM_SLOT, "the jack slots overlap the param slots");
+const _: () = assert!(PARAM_SLOT + vbash_core::def::MAX_PARAMS <= AUDIO_SLOT, "the param slots overlap the audio slots");
+
 pub fn source(def: &ModuleDef) -> &str {
     match &def.body { Body::Shader(source) => source, Body::Translated(_) | Body::Native(_) => "" }
 }

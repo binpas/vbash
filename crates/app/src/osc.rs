@@ -3,6 +3,7 @@
 //! OSC messages from a UDP port, read on their own thread.
 
 use std::{
+    io::ErrorKind,
     net::UdpSocket,
     sync::{atomic::{AtomicBool, Ordering}, Arc},
     thread::JoinHandle,
@@ -28,7 +29,15 @@ impl OscListener {
         let thread = std::thread::Builder::new().name("vbash-osc".into()).spawn(move || {
             let mut buf = vec![0u8; 65536];
             while !stopped.load(Ordering::Relaxed) {
-                let Ok(n) = socket.recv(&mut buf) else { continue };
+                let n = match socket.recv(&mut buf) {
+                    Ok(n) => n,
+                    // The read timeout expiring.
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
+                    Err(e) => {
+                        eprintln!("OSC port {port}: listening stopped: {e}");
+                        return;
+                    }
+                };
                 for message in OscMessage::decode(&buf[..n]) {
                     if tx.try_send(message).is_err() { return; }
                 }

@@ -159,6 +159,11 @@ pub enum EngineEvent {
     /// `note` says why the recording has no sound, when an Audio module is open but cannot be recorded.
     Recording { path: PathBuf, note: Option<String> },
     RecordingStopped { path: PathBuf, error: Option<String> },
+    /// A file of a recording finished while the recording goes on in another file: the format changed, or a start
+    /// replaced a running recording. `RecordingStopped` does not follow for this file.
+    RecordingSplit { path: PathBuf, error: Option<String> },
+    /// A recording from the start was stopped before any file was written.
+    RecordingCancelled,
     ExportProgress { completed: u64, total: u64 },
     ExportFinished { path: PathBuf, error: Option<String>, cancelled: bool },
     Fatal(String),

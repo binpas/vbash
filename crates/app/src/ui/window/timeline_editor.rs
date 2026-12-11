@@ -28,11 +28,11 @@ use vbash_engine::{MediaAction, MediaState, reader::MediaInfo};
 use super::{MainWindow, Owner};
 use crate::{session::Command, ui::controls::button};
 use paint::Artwork;
-use viewport::{DEFAULT_SCALE, Snap, View, Zoom, beat_seconds, snap};
+use viewport::{DEFAULT_SCALE, Snap, View, Zoom, beat_seconds, snap, snap_bypassed};
 
-const GUTTER: f32 = 54.0;
-const RULER: f32 = 28.0;
-const NAV: f32 = 23.0;
+pub(crate) const GUTTER: f32 = 54.0;
+pub(crate) const RULER: f32 = 28.0;
+pub(crate) const NAV: f32 = 23.0;
 const CLIP_INSET: f32 = 3.0;
 const ZOOM_TIME: Duration = Duration::from_millis(150);
 const ACK_TIME: Duration = Duration::from_millis(450);
@@ -251,10 +251,13 @@ impl TimelineEditor {
             if !delete && !cancel { return; }
             let _ = view.update(cx, |this: &mut Self, cx| {
                 if this.module.is_none() { return; }
-                if delete { this.delete(cx); } else {
+                if delete { this.delete(cx); } else if this.gesture.is_some() || this.selected.is_some() {
                     this.cancel_gesture();
                     this.selected = None;
                     cx.notify();
+                } else {
+                    // Nothing to cancel here: Escape belongs to whoever else wants it, such as MIDI learn.
+                    return;
                 }
                 cx.stop_propagation();
             });
@@ -364,7 +367,7 @@ impl TimelineEditor {
     }
 
     fn snap(&self, at: f64, length: Option<f64>, skip: Option<ClipId>, magnet: Magnet, allowed: impl Fn(f64) -> bool) -> Snap {
-        if !self.magnetic || magnet.shift { return Snap { time: at.max(0.0), guide: None }; }
+        if snap_bypassed(self.magnetic, magnet.shift) { return Snap { time: at.max(0.0), guide: None }; }
         let art = self.artwork.borrow();
         let markers = self.state.into_iter().flat_map(|state| [Some(state.loop_start), state.loop_end.or(state.duration)].into_iter().flatten());
         let edges = self.doc.iter().filter(|(id, _)| Some(*id) != skip).flat_map(|(id, clip)| {
@@ -373,7 +376,7 @@ impl TimelineEditor {
         let beat = beat_seconds(self.bpm);
         let grid = self.bars.then_some(if beat * magnet.scale >= 16.0 { beat } else { beat * 4.0 })
             .filter(|step| step * magnet.scale >= 16.0);
-        snap(at, length, true, magnet.scale, grid, markers.chain(magnet.playhead.then(|| self.position())).chain(edges), allowed)
+        snap(at, length, magnet.scale, grid, markers.chain(magnet.playhead.then(|| self.position())).chain(edges), allowed)
     }
 
     fn send_media(&self, action: MediaAction, cx: &mut App) {
@@ -633,9 +636,13 @@ impl TimelineEditor {
     }
 }
 
+/// The longest timeline the editor lays out, in seconds: a clip near `f64::MAX` would make the scale zero and the ruler degenerate.
+const MAX_EXTENT: f64 = 1.0e9;
+
 fn extent(clip_end: f64, head: f64, width: f64, rack: bool) -> f64 {
-    if rack { (clip_end.max(head) * 1.15).max(6.0) }
-    else { (clip_end.max(head) + (clip_end * 0.05).max(4.0)).max(16.0).max(width / DEFAULT_SCALE) }
+    let extent = if rack { (clip_end.max(head) * 1.15).max(6.0) }
+        else { (clip_end.max(head) + (clip_end * 0.05).max(4.0)).max(16.0).max(width / DEFAULT_SCALE) };
+    extent.min(MAX_EXTENT)
 }
 
 fn fitted_view(view: View, width: f64, extent: f64, fit_all: bool) -> View {
@@ -819,5 +826,20 @@ impl Render for TimelineEditor {
                 })
                 .child(surface))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clip_that_ends_at_infinity_still_gives_a_finite_fit_with_a_nonzero_scale() {
+        for rack in [true, false] {
+            let extent = extent(f64::INFINITY, 0.0, 600.0, rack);
+            assert!(extent.is_finite());
+            let view = fitted_view(View::default(), 600.0, extent, true);
+            assert!(view.scale > 0.0 && view.scale.is_finite(), "rack {rack}: {view:?}");
+        }
     }
 }

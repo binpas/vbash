@@ -39,7 +39,8 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
 }
 "#;
 
-const SLOTS: u64 = 64;
+/// Draws per frame: every module may be a Text, and each draws once; the arena holds one uniform slot per draw.
+const SLOTS: u64 = vbash_core::patch::MAX_MODULES as u64;
 const SLOT: u64 = 256;
 const UNIFORM: u64 = 48;
 /// The largest bitmap side; bigger text rasterises smaller and scales up on the GPU.

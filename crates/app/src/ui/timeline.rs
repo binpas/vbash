@@ -5,7 +5,7 @@ use std::{cell::{Cell, RefCell}, path::Path, rc::Rc};
 use gpui_kit::{div, prelude::*, px, App, Entity, SharedString, Window};
 use gpui_kit::component::{button::ButtonVariants, checkbox::Checkbox, input::{Input, InputState},
     ActiveTheme, Sizable, WindowExt};
-use vbash_core::timeline::{Clip, Timeline, MAX_CLIP_SPEED, MIN_CLIP_SPEED};
+use vbash_core::timeline::{Clip, Timeline, TimelineEdit, MAX_CLIP_SPEED, MIN_CLIP_SPEED};
 
 use super::controls::{button, dim};
 
@@ -16,7 +16,7 @@ fn clip_label(clip: &Clip) -> SharedString {
 
 /// Clip options commit together so each Apply is one undo step.
 pub(super) fn clip_options(
-    timeline: Timeline, lane: usize, index: usize, window: &mut Window, cx: &mut App,
+    timeline: Timeline, lane: usize, index: usize, bpm: f32, window: &mut Window, cx: &mut App,
     commit: impl Fn(Timeline, &mut Window, &mut App) + 'static,
 ) {
     let Some(clip) = timeline.lanes.get(lane).and_then(|lane| lane.clips.get(index)) else { return };
@@ -40,7 +40,7 @@ pub(super) fn clip_options(
         let current_error = error.borrow().clone();
         let (commit, fields, error, timeline) = (commit.clone(), fields.clone(), error.clone(), timeline.clone());
         let apply = button("timeline-options-apply", "Apply").primary().on_click(move |_, window, cx| {
-            let result = edited_clip(&timeline, lane, index, &fields, repeat.get(), cx);
+            let result = edited_clip(&timeline, lane, index, bpm, &fields, repeat.get(), cx);
             match result {
                 Ok(edited) => {
                     window.close_dialog(cx);
@@ -62,7 +62,10 @@ pub(super) fn clip_options(
     });
 }
 
-fn edited_clip(timeline: &Timeline, lane: usize, index: usize, fields: &[Entity<InputState>; 6], repeat: bool, cx: &App)
+/// What the clip options dialog sets on one clip and its lane.
+struct ClipForm { offset: f64, source_out: Option<f64>, speed: f64, start_beat: Option<f64>, length: Option<f64>, opacity: f32, repeat: bool }
+
+fn edited_clip(timeline: &Timeline, lane: usize, index: usize, bpm: f32, fields: &[Entity<InputState>; 6], repeat: bool, cx: &App)
     -> Result<Timeline, String>
 {
     let number = |i: usize, label: &str, required: bool| {
@@ -81,18 +84,61 @@ fn edited_clip(timeline: &Timeline, lane: usize, index: usize, fields: &[Entity<
     let length = number(4, "Clip length", false)?;
     if length == Some(0.0) { return Err("Clip length must be greater than zero".into()); }
     let opacity = number(5, "Lane opacity", true)?.filter(|x| *x <= 1.0).ok_or("Lane opacity must be between 0 and 1")?;
-    let mut result = timeline.clone();
-    let lane = &mut result.lanes[lane];
-    lane.opacity = opacity as f32;
-    let clip = &mut lane.clips[index];
-    if clip.offset != offset || clip.source_out != source_out || clip.loop_source != repeat {
+    apply_form(timeline, lane, index, bpm, ClipForm { offset, source_out, speed, start_beat, length, opacity: opacity as f32, repeat })
+}
+
+/// The timeline with the form applied through the same validated edit as every other clip change: no overlap, lane in order.
+fn apply_form(timeline: &Timeline, lane: usize, index: usize, bpm: f32, form: ClipForm) -> Result<Timeline, String> {
+    let mut clip = timeline.lanes.get(lane).and_then(|lane| lane.clips.get(index)).ok_or("The clip no longer exists")?.clone();
+    if clip.offset != form.offset || clip.source_out != form.source_out || clip.loop_source != form.repeat {
         clip.loop_phase = 0.0;
     }
-    clip.offset = offset;
-    clip.source_out = source_out;
-    clip.speed = speed;
-    clip.start_beat = start_beat;
-    clip.length = length;
-    clip.loop_source = repeat;
+    clip.offset = form.offset;
+    clip.source_out = form.source_out;
+    clip.speed = form.speed;
+    clip.start_beat = form.start_beat;
+    clip.length = form.length;
+    clip.loop_source = form.repeat;
+    let mut result = timeline.clone();
+    TimelineEdit::SetClip { lane, index, clip }.apply(&mut result, bpm)?;
+    result.lanes[lane].opacity = form.opacity;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip(path: &str, start: f64) -> Clip { Clip { start, length: Some(2.0), ..Clip::new(path.into()) } }
+
+    /// `a.mp4` at 0 to 2 s and `b.mp4` at 4 to 6 s, at 120 BPM (half a second a beat).
+    fn lane() -> Timeline {
+        let mut timeline = Timeline::default();
+        for clip in [clip("a.mp4", 0.0), clip("b.mp4", 4.0)] {
+            TimelineEdit::Insert { lane: 0, clip }.apply(&mut timeline, 120.0).unwrap();
+        }
+        timeline
+    }
+
+    fn form(start_beat: Option<f64>) -> ClipForm {
+        ClipForm { offset: 0.0, source_out: None, speed: 1.0, start_beat, length: Some(2.0), opacity: 0.5, repeat: false }
+    }
+
+    #[test]
+    fn a_start_beat_that_lands_on_the_next_clip_is_refused() {
+        let timeline = lane();
+        // Beat 6 is 3 s: the clip would cover 3 to 5 s, over `b.mp4`.
+        assert_eq!(apply_form(&timeline, 0, 0, 120.0, form(Some(6.0))).unwrap_err(), "Clips on the same lane cannot overlap");
+    }
+
+    #[test]
+    fn an_accepted_edit_keeps_the_lane_sorted_and_sets_its_opacity() {
+        let timeline = lane();
+        // Beat 14 is 7 s: past `b.mp4`, so the edited clip moves to the end of the lane.
+        let edited = apply_form(&timeline, 0, 0, 120.0, form(Some(14.0))).unwrap();
+        let paths: Vec<_> = edited.lanes[0].clips.iter().map(|clip| clip.path.as_str()).collect();
+        assert_eq!(paths, ["b.mp4", "a.mp4"]);
+        assert_eq!(edited.lanes[0].opacity, 0.5);
+        assert_eq!(timeline.lanes[0].opacity, 1.0);
+    }
 }

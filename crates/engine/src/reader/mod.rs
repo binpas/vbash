@@ -13,7 +13,7 @@ mod gst_reader;
 mod prefetch;
 mod still;
 
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::{atomic::AtomicBool, Arc}};
 
 pub use cache::{FrameCache, SourceKey, DEFAULT_BUDGET};
 pub use prefetch::Prefetcher;
@@ -84,21 +84,28 @@ pub fn is_still(path: &Path) -> bool {
 
 /// A reader for `path` whose frames go into `cache`.
 pub fn open(path: &Path, cache: &FrameCache) -> Result<Box<dyn MediaReader>, String> {
-    open_key(path, cache, SourceKey::of(path)?)
+    open_key(path, cache, SourceKey::of(path)?, Arc::default())
 }
 
-fn open_key(path: &Path, cache: &FrameCache, key: SourceKey) -> Result<Box<dyn MediaReader>, String> {
+/// As [`open`]; a reader of a video file stops waiting for its decoder once `stop` is set.
+fn open_key(path: &Path, cache: &FrameCache, key: SourceKey, stop: Arc<AtomicBool>) -> Result<Box<dyn MediaReader>, String> {
     if is_still(path) {
         Ok(Box::new(still::StillReader::open(path, cache.clone(), key)?))
     } else {
-        Ok(Box::new(gst_reader::GstReader::open(path, cache.clone(), key)?))
+        Ok(Box::new(gst_reader::GstReader::open(path, cache.clone(), key, stop)?))
     }
 }
 
 /// Probes the file's duration in seconds for a new Timeline clip. Blocks while opening the source.
 pub fn clip_length(path: &Path) -> Result<f64, String> {
+    // A still lasts the same whatever it holds, so it is not decoded; reading its header tells it is an image.
+    if is_still(path) {
+        image::ImageReader::open(path).and_then(|reader| reader.with_guessed_format()).map_err(|e| e.to_string())
+            .and_then(|reader| reader.into_dimensions().map_err(|e| e.to_string()))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(vbash_core::timeline::STILL_LENGTH);
+    }
     let reader = open(path, &FrameCache::new(0))?;
-    if is_still(path) { return Ok(vbash_core::timeline::STILL_LENGTH); }
     reader.info().duration.filter(|&ns| ns > 0).map(|ns| ns as f64 / 1e9)
         .ok_or_else(|| format!("{}: no duration reported", path.display()))
 }
@@ -106,4 +113,25 @@ pub fn clip_length(path: &Path) -> Result<f64, String> {
 /// Nanoseconds as frames at [`crate::natives::audio::RATE`], to the nearest frame.
 fn frames_at(ns: i64) -> i64 {
     ((i128::from(ns) * i128::from(crate::natives::audio::RATE) + 500_000_000) / 1_000_000_000) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_still_has_its_length_once_its_header_reads_and_is_not_decoded() {
+        let dir = std::env::temp_dir().join(format!("vbash-clip-length-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.png");
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([255, 0, 0, 255])).save(&real).unwrap();
+        let fake = dir.join("not-an-image.png");
+        std::fs::write(&fake, b"plain text").unwrap();
+        let (real_length, fake_length) = (clip_length(&real), clip_length(&fake));
+        let missing = clip_length(&dir.join("missing.png"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(real_length, Ok(vbash_core::timeline::STILL_LENGTH));
+        assert!(fake_length.is_err_and(|e| e.contains("not-an-image.png")));
+        assert!(missing.is_err());
+    }
 }

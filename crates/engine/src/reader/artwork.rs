@@ -314,7 +314,7 @@ fn process(job: Job, cache: &FrameCache, readers: &mut Readers) {
             let reader: Option<Box<dyn MediaReader>> = if is_still(path) {
                 StillReader::open_size(path, cache.clone(), key, true).ok().map(|r| Box::new(r) as _)
             } else {
-                GstReader::open_size(path, cache.clone(), key, true).ok().map(|r| Box::new(r) as _)
+                GstReader::open_size(path, cache.clone(), key, true, Arc::default()).ok().map(|r| Box::new(r) as _)
             };
             (key, reader)
         });

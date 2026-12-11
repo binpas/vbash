@@ -48,7 +48,9 @@ fn pick(uv: vec2f) -> vec3f {
 
 /// The most halvings; each one doubles the reach.
 pub const LEVELS: usize = 6;
-const SLOTS: u64 = 64;
+/// Draws per frame: every module may be a Blur, and a blur at the largest radius takes `LEVELS` downs, `LEVELS` ups (the last into the
+/// full-size result) and one compose (`2 · LEVELS + 1`); the arena holds one uniform slot per draw.
+const SLOTS: u64 = (vbash_core::patch::MAX_MODULES * (2 * LEVELS + 1)) as u64;
 const SLOT: u64 = 256;
 
 /// What one blur does.

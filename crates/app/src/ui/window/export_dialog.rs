@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::{cell::Cell, mem, path::Path, rc::Rc};
+use std::{cell::Cell, path::Path, rc::Rc};
 
 use gpui_kit::{div, prelude::*, px, AnyElement, App, Context, Entity, SharedString, TestSupportExt as _, Window};
 use gpui_kit::component::{
@@ -46,7 +46,7 @@ fn row<T: Copy + PartialEq + 'static>(id: &'static str, label: &'static str, sta
 
 impl VbashWindow {
     pub(super) fn export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.choosing { return; }
+        if self.dialog_busy(cx) { return; }
         if let Some(message) = self.session.export_blocker() {
             self.session.status = message.into();
             cx.notify();
@@ -121,7 +121,7 @@ impl VbashWindow {
     }
 
     fn export_save_dialog(&mut self, timeline: ModuleId, loop_only: bool, format: Format, window: &mut Window, cx: &mut Context<Self>) {
-        if mem::replace(&mut self.choosing, true) { return; }
+        if !self.claim_dialog(cx) { return; }
         let session = &self.session;
         let mut name = session.path.as_deref().and_then(Path::file_name).map(Path::new)
             .or_else(|| session.example.as_deref().map(Path::new)).unwrap_or_else(|| Path::new("Untitled")).to_path_buf();
@@ -142,7 +142,7 @@ impl VbashWindow {
                 path = None;
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                this.choosing = false;
+                this.file_dialog = false;
                 if let Some(path) = path {
                     if this.patch_epoch != epoch {
                         this.session.status = "The patch changed while choosing an export file; open Export again".into();

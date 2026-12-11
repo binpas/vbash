@@ -24,6 +24,8 @@ struct Warp { m0: vec4f, m1: vec4f, m2: vec4f }
 }
 "#);
 
+/// Draws per frame: one for each Output, at most `MAX_OUTPUTS`; the arena holds one uniform slot per draw.
+const SLOTS: u64 = MAX_OUTPUTS as u64;
 const SLOT: u64 = 256;
 /// Three padded rows of the 3×3 map.
 const UNIFORM: u64 = 48;
@@ -61,7 +63,7 @@ impl Warper {
         });
         let pipeline = render_pipeline(device, &pipeline_layout, &module, ("vs", "fs"), &[wgpu::TextureFormat::Bgra8Unorm], None, "warp");
         let arena = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("warp uniforms"), size: MAX_OUTPUTS as u64 * SLOT,
+            label: Some("warp uniforms"), size: SLOTS * SLOT,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         Self { device: device.clone(), queue: queue.clone(), layout, pipeline, sampler: sampler.clone(), arena, cursor: Cell::new(0) }
@@ -72,7 +74,7 @@ impl Warper {
     /// Covers `dst` with `src` mapped through `m`, the row-major map from window UV to image UV; black outside the quad.
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, src: &wgpu::TextureView, dst: Target<'_>, m: [[f32; 3]; 3]) {
         let offset = self.cursor.get();
-        if offset >= MAX_OUTPUTS as u64 * SLOT { return; }
+        if offset >= SLOTS * SLOT { return; }
         self.cursor.set(offset + SLOT);
         let rows: [f32; 12] = [m[0][0], m[0][1], m[0][2], 0.0, m[1][0], m[1][1], m[1][2], 0.0, m[2][0], m[2][1], m[2][2], 0.0];
         self.queue.write_buffer(&self.arena, offset, bytemuck::cast_slice(&rows));

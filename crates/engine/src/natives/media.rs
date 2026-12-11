@@ -2,6 +2,8 @@
 
 //! Camera capture through a GStreamer appsink.
 
+use std::sync::mpsc;
+
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
@@ -62,13 +64,26 @@ impl Drop for Video {
     fn drop(&mut self) { let _ = self.pipeline.set_state(gst::State::Null); }
 }
 
+/// Where a camera is: opening on its own thread, showing frames, or broken until its settings change.
+enum State {
+    Opening(mpsc::Receiver<Result<Video, String>>),
+    Running(Video),
+    Failed(String),
+}
+
 /// Slots: fit.
 pub struct Camera {
-    video: Result<Video, String>,
+    state: State,
 }
 
 impl Camera {
-    pub fn new(name: &str) -> Self { Self { video: Self::open(name) } }
+    /// Opens `name` on its own thread: starting a camera can take seconds, which must not stall the picture.
+    pub fn new(name: &str) -> Self {
+        let (sender, opened) = mpsc::channel();
+        let name = name.to_owned();
+        let spawned = std::thread::Builder::new().name("vbash-camera".into()).spawn(move || { let _ = sender.send(Self::open(&name)); });
+        Self { state: match spawned { Ok(_) => State::Opening(opened), Err(error) => State::Failed(error.to_string()) } }
+    }
 
     fn open(name: &str) -> Result<Video, String> {
         let device = camera_devices().into_iter().find(|d| name.is_empty() || d.display_name() == name)
@@ -90,16 +105,33 @@ impl SourceModule for Camera {
     fn prepare(&mut self, frame: &SourceFrame<'_>, encoder: &mut wgpu::CommandEncoder, values: &[f32], _: &[Option<f32>],
         out: &OutputTex, _: &mut [f32]) -> Result<(), String> {
         let gpu = frame.gpu;
-        let result = self.video.as_mut().map_err(|e| e.clone()).and_then(|video| {
-            video.poll_bus()?;
-            video.pull(gpu);
-            Ok(video.frame.as_ref())
-        });
-        if let Ok(Some(frame)) = result {
-            gpu.blitter.blit(encoder, &frame.view, frame.size, out.target(), None, Fit::from_choice(values[0]));
-        } else {
-            clear(encoder, &out.view, 0.0);
+        if let State::Opening(opened) = &self.state {
+            match opened.try_recv() {
+                Ok(Ok(video)) => self.state = State::Running(video),
+                Ok(Err(error)) => self.state = State::Failed(error),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.state = State::Failed("The camera thread stopped".into()),
+            }
         }
-        result.map(|_| ())
+        // A pipeline error (an unplugged camera) ends the stream for good: the module keeps the error until it is rebuilt.
+        if let State::Running(video) = &self.state && let Err(error) = video.poll_bus() { self.state = State::Failed(error); }
+        match &mut self.state {
+            State::Running(video) => {
+                video.pull(gpu);
+                match &video.frame {
+                    Some(frame) => gpu.blitter.blit(encoder, &frame.view, frame.size, out.target(), None, Fit::from_choice(values[0])),
+                    None => clear(encoder, &out.view, 0.0),
+                }
+                Ok(())
+            }
+            State::Opening(_) => {
+                clear(encoder, &out.view, 0.0);
+                Ok(())
+            }
+            State::Failed(error) => {
+                clear(encoder, &out.view, 0.0);
+                Err(error.clone())
+            }
+        }
     }
 }

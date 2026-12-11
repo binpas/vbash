@@ -5,7 +5,7 @@
 use std::{
     collections::VecDeque,
     path::Path,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Condvar, Mutex, MutexGuard},
 };
 
 use super::{FrameCache, MediaInfo, SourceKey, VideoFrame, frames_at};
@@ -52,16 +52,39 @@ impl Sound {
     }
 }
 
+/// The first and last pictures of the file, as far as the decoder has shown them. A time outside every decoded
+/// frame shows the nearer end, the way [`super::MediaReader::frame_at`] answers it, for any time and not just
+/// the one that was asked when the decoder found out.
+#[derive(Default)]
+struct Edges {
+    first: Option<Arc<VideoFrame>>,
+    last: Option<Arc<VideoFrame>>,
+}
+
+impl Edges {
+    /// Takes in `frame`, which the reader gave for `at` without showing it: `at` lies before the picture starts or
+    /// after it ends.
+    fn note(&mut self, at: i64, frame: &Arc<VideoFrame>) {
+        if at < frame.pts { self.first = Some(frame.clone()); }
+        else if at >= frame.end() { self.last = Some(frame.clone()); }
+    }
+
+    /// The end picture standing in for `at`: the last from its start on, the first before its start.
+    fn at(&self, at: i64) -> Option<&Arc<VideoFrame>> {
+        self.last.as_ref().filter(|last| at >= last.pts).or_else(|| self.first.as_ref().filter(|first| at < first.pts))
+    }
+}
+
 #[derive(Default)]
 struct State {
     want: Option<(i64, i64)>,
     prime_video: Option<i64>,
-    stop: bool,
     key: Option<SourceKey>,
     info: Option<MediaInfo>,
     error: Option<String>,
-    /// Nearest picture for a request just outside the available video timestamps.
-    edge: Option<(i64, Arc<VideoFrame>)>,
+    /// Why the sound failed; the picture goes on without it, and `info` says the file has none.
+    sound_error: Option<String>,
+    edges: Edges,
     sound: Option<Sound>,
     prime: Option<Sound>,
     next_id: u64,
@@ -78,6 +101,8 @@ impl State {
 struct Shared {
     state: Mutex<State>,
     wake: Condvar,
+    /// Set when the Prefetcher goes. The decoder's waits read it too, so it lives outside the lock.
+    stop: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -96,11 +121,8 @@ impl Prefetcher {
         let shared = Arc::new(Shared::default());
         let (path, worker_cache, worker_shared) = (path.to_owned(), cache.clone(), shared.clone());
         std::thread::Builder::new().name("vbash-reader".into())
-            .spawn(move || {
-                if let Err(error) = run(&path, &worker_cache, &worker_shared) {
-                    worker_shared.lock().error = Some(error);
-                }
-            }).map_err(|e| e.to_string())?;
+            .spawn(move || end_of(&worker_shared, || run(&path, &worker_cache, &worker_shared)))
+            .map_err(|e| e.to_string())?;
         Ok(Self { shared, cache: cache.clone() })
     }
 
@@ -119,11 +141,8 @@ impl Prefetcher {
 
     /// The frame shown at `at`, if it is decoded; never waits for the decoder.
     pub fn frame(&self, at: i64) -> Option<Arc<VideoFrame>> {
-        let state = self.shared.lock();
-        let key = state.key?;
-        let edge = state.edge.as_ref().filter(|(asked, _)| *asked == at).map(|(_, frame)| frame.clone());
-        drop(state);
-        self.cache.covering(key, at).or(edge)
+        let key = self.shared.lock().key?;
+        self.cache.covering(key, at).or_else(|| self.shared.lock().edges.at(at).cloned())
     }
 
     /// Keep a rolling window of sound ahead of this file position (nanoseconds).
@@ -193,11 +212,15 @@ impl Prefetcher {
 
     /// Why the file could not be opened or read.
     pub fn error(&self) -> Option<String> { self.shared.lock().error.clone() }
+
+    /// Why the sound could not be read. The picture goes on without it, and [`Self::info`] then says the file has none.
+    pub fn sound_error(&self) -> Option<String> { self.shared.lock().sound_error.clone() }
 }
 
 impl Drop for Prefetcher {
     fn drop(&mut self) {
-        self.shared.lock().stop = true;
+        // Set under the lock, so a worker between its check and its wait cannot miss the wake.
+        { let _state = self.shared.lock(); self.shared.stop.store(true, Ordering::Release); }
         self.shared.wake.notify_one();
         // A worker can be inside a GStreamer call. Let it shut itself down off the render thread.
     }
@@ -245,8 +268,8 @@ fn video_request(window: &mut Option<VideoWindow>, cache: &FrameCache, key: Sour
 
 fn run(path: &Path, cache: &FrameCache, shared: &Shared) -> Result<(), String> {
     let key = SourceKey::of(path)?;
-    if shared.lock().stop { return Ok(()); }
-    let mut reader = super::open_key(path, cache, key)?;
+    if shared.stop.load(Ordering::Acquire) { return Ok(()); }
+    let mut reader = super::open_key(path, cache, key, shared.stop.clone())?;
     let info = reader.info().clone();
     {
         let mut state = shared.lock();
@@ -255,12 +278,13 @@ fn run(path: &Path, cache: &FrameCache, shared: &Shared) -> Result<(), String> {
     }
     let mut video: Option<VideoWindow> = None;
     let mut prime_video = None;
+    let mut has_sound = info.audio;
     let mut samples = Vec::new();
     loop {
         let work = {
             let mut state = shared.lock();
             loop {
-                if state.stop { return Ok(()); }
+                if shared.stop.load(Ordering::Acquire) { return Ok(()); }
                 if let Some((at, end)) = state.want.take().filter(|_| info.video.is_some()) {
                     video_request(&mut video, cache, key, at, end);
                 }
@@ -271,9 +295,9 @@ fn run(path: &Path, cache: &FrameCache, shared: &Shared) -> Result<(), String> {
                 if let Some(at) = video.and_then(|v| v.next.filter(|&next| next == v.start)) {
                     break Work::Video { at, prime: false };
                 }
-                if info.audio && let Some(work) = sound_work(state.sound.as_mut(), true) { break work; }
+                if has_sound && let Some(work) = sound_work(state.sound.as_mut(), true) { break work; }
                 if let Some(at) = video.and_then(|v| v.next) { break Work::Video { at, prime: false }; }
-                if info.audio && let Some(work) = sound_work(state.sound.as_mut(), false)
+                if has_sound && let Some(work) = sound_work(state.sound.as_mut(), false)
                     .or_else(|| audio_work(state.prime.as_ref(), MAX_LEAD)) { break work; }
                 if let Some(at) = prime_video.and_then(|v| v.next) { break Work::Video { at, prime: true }; }
                 state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -284,20 +308,203 @@ fn run(path: &Path, cache: &FrameCache, shared: &Shared) -> Result<(), String> {
                 let frame = reader.frame_at(at)?;
                 let window = if prime { &mut prime_video } else { &mut video };
                 let window = window.as_mut().expect("video work has a window");
-                if !prime && at == window.start && !frame.shows(at) { shared.lock().edge = Some((at, frame.clone())); }
+                if !frame.shows(at) { shared.lock().edges.note(at, &frame); }
                 let end = frame.end();
                 window.next = (end > at && end <= window.end).then_some(end);
             }
             Work::Audio { id, at, len } => {
                 samples.resize(len, [0.0; 2]);
                 let ns = (i128::from(at) * 1_000_000_000 / i128::from(RATE)) as i64;
-                reader.audio(ns, &mut samples)?;
-                let mut state = shared.lock();
-                let State { sound, prime, .. } = &mut *state;
-                if let Some(target) = [sound, prime].into_iter().flatten().find(|s| s.id == id) {
-                    target.frames.extend(samples.iter().copied());
+                match reader.audio(ns, &mut samples) {
+                    Ok(()) => {
+                        let mut state = shared.lock();
+                        let State { sound, prime, .. } = &mut *state;
+                        if let Some(target) = [sound, prime].into_iter().flatten().find(|s| s.id == id) {
+                            target.frames.extend(samples.iter().copied());
+                        }
+                    }
+                    // The picture does not need the sound: say so, stop decoding it, and go on with the video.
+                    Err(error) => {
+                        has_sound = false;
+                        let mut state = shared.lock();
+                        state.sound = None;
+                        state.prime = None;
+                        if let Some(info) = &mut state.info { info.audio = false; }
+                        state.sound_error = Some(error);
+                    }
                 }
             }
         }
+    }
+}
+
+/// Runs the worker's `job`. However it ends, with an error or a panic, the reason is left in `shared` for the
+/// render loop to read; without it a worker that dies would leave its clip waiting for ever.
+fn end_of(shared: &Shared, job: impl FnOnce() -> Result<(), String>) {
+    let error = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error,
+        Err(panic) => {
+            let reason = panic.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| panic.downcast_ref::<String>().cloned());
+            format!("The reader stopped: {}", reason.unwrap_or_else(|| "unknown error".into()))
+        }
+    };
+    shared.lock().error = Some(error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(pts: i64, duration: i64) -> Arc<VideoFrame> {
+        Arc::new(VideoFrame { pts, duration, width: 1, height: 1, rgba: vec![0; 4] })
+    }
+
+    /// Any file that exists will do for a key; nothing reads it.
+    fn key() -> SourceKey { SourceKey::of(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap() }
+
+    /// Sound starting at frame `head` whose every sample is its own frame number.
+    fn sound(head: i64, len: usize) -> Sound {
+        Sound { head, frames: (0..len).map(|k| [(head + k as i64) as f32; 2]).collect(), ..Sound::default() }
+    }
+
+    fn window(window: Option<VideoWindow>) -> Option<(i64, i64, Option<i64>)> { window.map(|v| (v.start, v.end, v.next)) }
+
+    #[test]
+    fn the_end_pictures_stand_in_for_any_time_outside_the_decoded_frames() {
+        let (first, last) = (frame(100, 40), frame(900, 40));
+        let mut edges = Edges::default();
+        assert!(edges.at(0).is_none() && edges.at(5000).is_none());
+        // A frame that shows the asked time is not an edge.
+        edges.note(120, &first);
+        assert!(edges.at(0).is_none());
+        // The reader gave the first picture for a time before it and the last for a time after it.
+        edges.note(10, &first);
+        edges.note(2000, &last);
+        for at in [0, 10, 99] { assert_eq!(edges.at(at).map(|f| f.pts), Some(100), "at {at}"); }
+        for at in [900, 939, 940, 5000] { assert_eq!(edges.at(at).map(|f| f.pts), Some(900), "at {at}"); }
+        // Between them is the cache's business.
+        for at in [100, 500, 899] { assert!(edges.at(at).is_none(), "at {at}"); }
+    }
+
+    #[test]
+    fn sound_covers_what_it_holds_and_the_point_it_ends_at() {
+        let held = sound(1000, 100);
+        assert!(held.covers(1000, 100) && held.covers(1099, 1));
+        assert!(!held.covers(999, 1) && !held.covers(1000, 101) && !held.covers(1100, 1));
+        // A zero-length read asks whether the position is in the window, its end included.
+        assert!(held.covers(1100, 0) && !held.covers(1101, 0));
+    }
+
+    #[test]
+    fn peek_copies_only_the_overlap() {
+        let held = sound(1000, 100);
+        let mut out = [[-1.0; 2]; 8];
+        held.peek(996, &mut out);
+        assert_eq!(out.map(|s| s[0]), [-1.0, -1.0, -1.0, -1.0, 1000.0, 1001.0, 1002.0, 1003.0]);
+        let mut out = [[-1.0; 2]; 8];
+        held.peek(1096, &mut out);
+        assert_eq!(out.map(|s| s[1]), [1096.0, 1097.0, 1098.0, 1099.0, -1.0, -1.0, -1.0, -1.0]);
+        for at in [0, 1100, 5000] {
+            let mut out = [[-1.0; 2]; 8];
+            held.peek(at, &mut out);
+            assert_eq!(out, [[-1.0; 2]; 8], "at {at}");
+        }
+        // Peeking consumes nothing.
+        assert_eq!((held.head, held.frames.len()), (1000, 100));
+    }
+
+    #[test]
+    fn advancing_keeps_a_margin_behind_the_wanted_position() {
+        let mut held = sound(1000, CHUNK * 3);
+        held.advance(1000 + KEEP as i64);
+        assert_eq!((held.head, held.frames.len(), held.want), (1000, CHUNK * 3, 1000 + KEEP as i64));
+        held.advance(1000 + KEEP as i64 + 500);
+        assert_eq!((held.head, held.frames.len()), (1500, CHUNK * 3 - 500));
+        assert_eq!(held.frames.front(), Some(&[1500.0; 2]));
+        // Behind the window nothing goes, and the wanted position is still noted.
+        held.advance(10);
+        assert_eq!((held.head, held.want), (1500, 10));
+        // Far past the end everything goes, and the window ends where the sound did.
+        held.advance(1_000_000);
+        assert_eq!((held.head, held.tail(), held.want), (1000 + CHUNK as i64 * 3, 1000 + CHUNK as i64 * 3, 1_000_000));
+    }
+
+    #[test]
+    fn sound_is_asked_for_in_chunks_up_to_the_lead() {
+        let mut held = Sound { id: 7, lead: LEAD, ..sound(0, CHUNK * 2) };
+        // Short of the lead: the next chunk, from where the queue ends.
+        assert!(matches!(audio_work(Some(&held), CHUNK), Some(Work::Audio { id: 7, at, len }) if at == CHUNK as i64 * 2 && len == CHUNK));
+        // Close to the lead the request shrinks to what is left.
+        held.want = 10 - (LEAD as i64 - CHUNK as i64 * 2);
+        assert!(matches!(audio_work(Some(&held), CHUNK), Some(Work::Audio { len: 10, .. })));
+        held.want -= 10;
+        assert!(audio_work(Some(&held), CHUNK).is_none());
+        assert!(audio_work(None, CHUNK).is_none());
+    }
+
+    #[test]
+    fn sound_refills_from_half_the_lead_and_stops_at_the_lead() {
+        let ahead = |frames: usize, filling: bool, urgent: bool| {
+            let mut held = Sound { lead: LEAD, filling, ..sound(0, frames) };
+            let work = sound_work(Some(&mut held), urgent).is_some();
+            (work, held.filling)
+        };
+        // Below half the lead it starts filling; the pass that comes before video lookahead asks only when less than a chunk is queued.
+        assert_eq!(ahead(LEAD / 2 - 1, false, false), (true, true));
+        assert_eq!(ahead(LEAD / 2 - 1, false, true), (false, true));
+        assert_eq!(ahead(CHUNK - 1, false, true), (true, true));
+        // In between it carries on as it was: no refill when idle, more when filling.
+        assert_eq!(ahead(LEAD - CHUNK, false, false), (false, false));
+        assert_eq!(ahead(LEAD - CHUNK, true, false), (true, true));
+        // At the lead it stops.
+        assert_eq!(ahead(LEAD, true, false), (false, false));
+    }
+
+    #[test]
+    fn a_request_continues_the_video_window_only_where_the_picture_is_decoded() {
+        let (cache, key) = (FrameCache::new(1 << 20), key());
+        // No window yet: decode from the asked time.
+        let mut current = None;
+        video_request(&mut current, &cache, key, 50, 150);
+        assert_eq!(window(current), Some((50, 150, Some(50))));
+        // The picture at the new time is not decoded: start over from it, inside the old window or not.
+        let mut current = Some(VideoWindow { start: 0, end: 100, next: None });
+        video_request(&mut current, &cache, key, 50, 150);
+        assert_eq!(window(current), Some((50, 150, Some(50))));
+        cache.insert(key, frame(0, 50));
+        cache.insert(key, frame(50, 50));
+        // Decoded, and the old window is done: carry on from where it ended.
+        let mut current = Some(VideoWindow { start: 0, end: 100, next: None });
+        video_request(&mut current, &cache, key, 50, 150);
+        assert_eq!(window(current), Some((50, 150, Some(100))));
+        // An unfinished window keeps its own next frame, if the new end still takes it.
+        let mut current = Some(VideoWindow { start: 0, end: 100, next: Some(70) });
+        video_request(&mut current, &cache, key, 50, 150);
+        assert_eq!(window(current), Some((50, 150, Some(70))));
+        video_request(&mut current, &cache, key, 50, 60);
+        assert_eq!(window(current), Some((50, 60, None)));
+        // A time outside the old window starts over even where it is decoded.
+        let mut current = Some(VideoWindow { start: 0, end: 40, next: None });
+        video_request(&mut current, &cache, key, 50, 150);
+        assert_eq!(window(current), Some((50, 150, Some(50))));
+        // Where the old window ended the next frame is decoded already: the one after it is next.
+        cache.insert(key, frame(100, 60));
+        let mut current = Some(VideoWindow { start: 0, end: 100, next: None });
+        video_request(&mut current, &cache, key, 50, 170);
+        assert_eq!(window(current), Some((50, 170, Some(160))));
+    }
+
+    #[test]
+    fn a_worker_that_fails_or_panics_leaves_its_reason() {
+        let shared = Shared::default();
+        end_of(&shared, || Ok(()));
+        assert_eq!(shared.lock().error, None);
+        end_of(&shared, || Err("no such file".into()));
+        assert_eq!(shared.lock().error.as_deref(), Some("no such file"));
+        end_of(&shared, || panic!("decoder broke"));
+        assert!(shared.lock().error.as_deref().is_some_and(|e| e.contains("decoder broke")));
+        end_of(&shared, || panic!("{}", String::from("formatted break")));
+        assert!(shared.lock().error.as_deref().is_some_and(|e| e.contains("formatted break")));
     }
 }

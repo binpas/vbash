@@ -61,15 +61,17 @@ pub fn run(patch: Option<PathBuf>) {
             ..Default::default()
         };
         let opened = gpui_kit::open_window(options, cx, |window, cx| {
-            window.on_window_should_close(cx, |_, cx| {
-                cx.quit();
-                true
-            });
-            cx.new(|cx| {
+            let main = cx.new(|cx| {
                 let mut main = VbashWindow::new(session, window, cx);
                 main.start(window, cx);
                 main
-            })
+            });
+            // Closing the window quits, once unsaved changes were dealt with.
+            let view = main.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                view.update(cx, |main, cx| main.close_requested(window, cx)).unwrap_or(true)
+            });
+            main
         });
         if let Err(error) = opened {
             eprintln!("vbash: cannot open the main window: {error}");

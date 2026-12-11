@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 use vbash_core::{patch::{Edit, ModuleId}, warp::{self, Corners, WARP_KEY}};
 
-use super::{palette, window::MainWindow, LeaveFullscreen, ToggleFullscreen};
+use super::{images::Shown, palette, window::MainWindow, LeaveFullscreen, ToggleFullscreen};
 use crate::session::Command;
 
 /// A connected display: its key for the Output `display` setting, its label, and the display.
@@ -41,12 +41,29 @@ struct WarpEdit {
     dragging: Option<usize>,
 }
 
+/// The image on screen and the replaced ones whose textures the next frame frees. A replaced image that was never
+/// painted (the window is hidden or minimized) has no texture and is dropped at once.
+#[derive(Default)]
+struct Frames {
+    shown: Shown,
+    retired: Vec<Arc<RenderImage>>,
+}
+
+impl Frames {
+    fn show(&mut self, image: Arc<RenderImage>) { self.retired.extend(self.shown.replace(image)); }
+
+    /// Hands the retired images to `free`, and returns the image the frame now rendering draws.
+    fn paint(&mut self, free: impl FnMut(Arc<RenderImage>)) -> Option<Arc<RenderImage>> {
+        self.retired.drain(..).for_each(free);
+        self.shown.paint()
+    }
+}
+
 pub(super) struct OutputWindow {
     /// The Output module the window shows.
     module: ModuleId,
     main: MainWindow,
-    image: Option<Arc<RenderImage>>,
-    retired: Vec<Arc<RenderImage>>,
+    frames: Frames,
     focus: FocusHandle,
     warp: Option<WarpEdit>,
 }
@@ -62,11 +79,11 @@ impl OutputWindow {
     pub fn new(module: ModuleId, main: MainWindow, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self { module, main, image: None, retired: Vec::new(), focus, warp: None }
+        Self { module, main, frames: Frames::default(), focus, warp: None }
     }
 
     pub fn show(&mut self, image: Arc<RenderImage>, cx: &mut Context<Self>) {
-        if let Some(old) = self.image.replace(image) { self.retired.push(old); }
+        self.frames.show(image);
         cx.notify();
     }
 
@@ -134,7 +151,7 @@ impl OutputWindow {
 
 impl Render for OutputWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        for image in self.retired.drain(..) { let _ = window.drop_image(image); }
+        let image = self.frames.paint(|old| { let _ = window.drop_image(old); });
         let overlay = self.warp.as_ref().map(|warp| self.warp_overlay(warp, window, cx));
         div().id("output-window").track_focus(&self.focus).key_context("OutputWindow").relative()
             .on_action(cx.listener(|_, _: &ToggleFullscreen, window, _| window.toggle_fullscreen()))
@@ -147,7 +164,30 @@ impl Render for OutputWindow {
                 if let Some(warp) = &mut this.warp && warp.dragging.take().is_some() { cx.notify(); }
             }))
             .size_full().bg(rgb(0x000000))
-            .children(self.image.clone().map(|image| img(image).size_full().object_fit(ObjectFit::Contain)))
+            .children(image.map(|image| img(image).size_full().object_fit(ObjectFit::Contain)))
             .children(overlay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame() -> Arc<RenderImage> { crate::ui::images::convert(image::RgbaImage::new(2, 2)) }
+
+    #[test]
+    fn a_window_that_is_not_drawn_keeps_no_replaced_frames() {
+        let mut frames = Frames::default();
+        for _ in 0..100 { frames.show(frame()); }
+        assert!(frames.retired.is_empty());
+
+        let mut freed = 0;
+        assert!(frames.paint(|_| freed += 1).is_some());
+        assert_eq!(freed, 0);
+        // The frame that was painted has a texture; each frame replaced after it, before the next render, has none.
+        for _ in 0..100 { frames.show(frame()); }
+        assert_eq!(frames.retired.len(), 1);
+        frames.paint(|_| freed += 1);
+        assert_eq!(freed, 1);
     }
 }

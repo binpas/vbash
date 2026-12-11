@@ -5,7 +5,7 @@
 
 use std::{cell::{Cell, RefCell}, rc::Rc};
 
-use gpui_kit::TestSupportExt as _;
+use gpui_kit::{Focusable as _, TestSupportExt as _};
 use gpui_kit::{
     anchored, canvas, deferred, div, fill, point, prelude::*, px, rgb, AnyElement, Bounds, ClickEvent, Context, Div, DragMoveEvent, Entity,
     FocusHandle, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, ScrollEvent, SharedString,
@@ -59,6 +59,15 @@ impl Choice {
         Self { id: id.into(), current: current.into(), options, tip: None }
     }
 
+    /// A dropdown that builds its options only while it is the owner's open choice.
+    pub fn lazy(id: impl Into<SharedString>, current: impl Into<SharedString>, open: &Option<SharedString>,
+        options: impl FnOnce() -> Vec<SharedString>) -> Self
+    {
+        let id = id.into();
+        let options = if open.as_ref() == Some(&id) { options() } else { Vec::new() };
+        Self::new(id, current, options)
+    }
+
     pub fn tooltip(mut self, tip: impl Into<SharedString>) -> Self {
         self.tip = Some(tip.into());
         self
@@ -83,10 +92,15 @@ impl Choice {
         };
         let button = Button::new(id.clone()).tooltip(tip.unwrap_or_else(|| current.clone())).label(current).dropdown_caret(true)
             .xsmall().w_full().selected(open).on_click(toggle);
-        let mut root = div().relative().w_full().child(button);
+        let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+        let measure = bounds.clone();
+        let mut root = div().relative().w_full().child(button)
+            .child(canvas(move |area, _, _| measure.set(area), |_, (), _, _| ()).absolute().size_full());
         if open {
             let pick = Rc::new(pick);
-            let close = cx.listener(|this: &mut V, _: &MouseDownEvent, _, cx| {
+            // A press on the button is its own toggle: closing here too would let the click open the menu again.
+            let close = cx.listener(move |this: &mut V, event: &MouseDownEvent, _, cx| {
+                if bounds.get().contains(&event.position) { return; }
                 *this.open_choice() = None;
                 cx.notify();
             });
@@ -444,9 +458,11 @@ enum FieldState {
 }
 
 /// A text setting. One line commits on Enter; several lines commit on Ctrl+Enter (Cmd+Enter on macOS).
-/// Both commit when they lose focus, and only when the text changed.
+/// Both commit when they lose focus, and only when the text differs from the patch's.
 pub(super) struct TextField {
     state: FieldState,
+    /// The text the patch had when `sync` last saw it; a commit counts only once the patch shows it.
+    last: Rc<RefCell<String>>,
     _subscription: Subscription,
 }
 
@@ -455,11 +471,8 @@ impl TextField {
         commit: impl Fn(&mut V, String, &mut Window, &mut Context<V>) + 'static) -> Self
     {
         let last = Rc::new(RefCell::new(value.to_owned()));
-        let changed = move |text: String| {
-            if *last.borrow() == text { return None; }
-            *last.borrow_mut() = text.clone();
-            Some(text)
-        };
+        let known = last.clone();
+        let changed = move |text: String| (*known.borrow() != text).then_some(text);
         let value = value.to_owned();
         if lines {
             // Scroll within the editor rather than letting long text push the faceplate's controls out of reach.
@@ -469,7 +482,7 @@ impl TextField {
                     if let Some(text) = changed(state.read(cx).value().to_string()) { commit(this, text, window, cx); }
                 }
             });
-            Self { state: FieldState::Lines(state), _subscription: subscription }
+            Self { state: FieldState::Lines(state), last, _subscription: subscription }
         } else {
             let state = cx.new(|cx| InputState::new(window, cx).default_value(value));
             let subscription = cx.subscribe_in(&state, window, move |this, state, event: &InputEvent, window, cx| {
@@ -477,7 +490,25 @@ impl TextField {
                     if let Some(text) = changed(state.read(cx).value().to_string()) { commit(this, text, window, cx); }
                 }
             });
-            Self { state: FieldState::Line(state), _subscription: subscription }
+            Self { state: FieldState::Line(state), last, _subscription: subscription }
+        }
+    }
+
+    /// Follows the patch: when its text for this setting changed (Undo, Redo, Open), an unfocused field shows it.
+    pub fn sync(&self, value: &str, window: &mut Window, cx: &mut gpui_kit::App) {
+        if *self.last.borrow() == value { return; }
+        *self.last.borrow_mut() = value.to_owned();
+        match &self.state {
+            FieldState::Line(state) => {
+                if !state.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                    state.update(cx, |state, cx| state.set_value(value.to_owned(), window, cx));
+                }
+            }
+            FieldState::Lines(state) => {
+                if !state.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                    state.update(cx, |state, cx| state.set_value(value.to_owned(), window, cx));
+                }
+            }
         }
     }
 
@@ -487,5 +518,43 @@ impl TextField {
             FieldState::Line(state) => field.child(Input::new(state).small()).into_any_element(),
             FieldState::Lines(state) => field.child(Textarea::new(state).small()).into_any_element(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONTINUOUS: KnobRange = KnobRange { min: -1.0, max: 3.0, step: 0.0 };
+    const STEPPED: KnobRange = KnobRange { min: 1.0, max: 9.0, step: 2.0 };
+
+    #[test]
+    fn snap_rounds_to_steps_from_the_minimum_and_clamps() {
+        assert_eq!(STEPPED.snap(3.9), 3.0);
+        assert_eq!(STEPPED.snap(4.1), 5.0);
+        assert_eq!(STEPPED.snap(100.0), 9.0);
+        assert_eq!(STEPPED.snap(-100.0), 1.0);
+        assert_eq!(CONTINUOUS.snap(0.123), 0.123);
+        assert_eq!(CONTINUOUS.snap(7.0), 3.0);
+    }
+
+    #[test]
+    fn nudge_and_wheel_move_by_the_documented_amounts() {
+        // Continuous: 1% of the range for keys, 2% (0.4% with Shift) per wheel notch.
+        assert!((CONTINUOUS.nudge(0.0, 1.0) - 0.04).abs() < 1e-12);
+        assert!((CONTINUOUS.wheel(0.0, -1.0, false) + 0.08).abs() < 1e-12);
+        assert!((CONTINUOUS.wheel(0.0, 1.0, true) - 0.016).abs() < 1e-12);
+        // A stepped knob moves one step; its step wins over 1% of the range.
+        assert_eq!(STEPPED.nudge(3.0, 1.0), 5.0);
+        assert_eq!(STEPPED.wheel(3.0, -1.0, true), 1.0);
+        assert_eq!(STEPPED.wheel(9.0, 1.0, false), 9.0);
+    }
+
+    #[test]
+    fn fraction_is_clamped_and_zero_for_an_empty_range() {
+        assert_eq!(CONTINUOUS.fraction(1.0), 0.5);
+        assert_eq!(CONTINUOUS.fraction(-5.0), 0.0);
+        assert_eq!(CONTINUOUS.fraction(5.0), 1.0);
+        assert_eq!(KnobRange { min: 2.0, max: 2.0, step: 0.0 }.fraction(2.0), 0.0);
     }
 }

@@ -133,14 +133,43 @@ fn contiguous_sound_reads_match_one_long_read() {
         reader.audio(SECOND / 2 + k as i64 * SECOND / 10, chunk).unwrap();
     }
     assert_eq!(reader.stats().seeks, 1, "only the first read seeks");
-    // Two seeks to the same time can resample from a slightly different phase (well under a sample), and the
-    // resampler rings for a few samples after a seek, so past those the two agree to within what the 440 Hz tone
-    // moves in one sample; a dropped or inserted sample at a seam would be far larger.
+    // Two decodes of the same file, each after its own seek, can start a few samples apart: the reader takes buffer
+    // times within its 1 ms jitter (48 samples) as they come, and the resampler starts from a slightly different
+    // phase. That offset is the same all the way through. A sample dropped or inserted where one read ends and the
+    // next begins moves the pieces a whole sample against the long read from there on. So measure the offset over
+    // each read on its own, to a fraction of a sample, and require one offset throughout.
+    const READ: usize = 4_800;
+    const JITTER: usize = 48;
+    let lags: Vec<(f32, f32)> = (0..whole.len() / READ).map(|k| lag(&whole, &pieces, k * READ..(k + 1) * READ, JITTER)).collect();
+    let offsets = lags.iter().map(|(lag, _)| *lag);
+    let spread = offsets.clone().fold(f32::MIN, f32::max) - offsets.fold(f32::MAX, f32::min);
+    assert!(spread < 0.5, "the pieces drift against the long read; (lag in samples, difference) per read: {lags:?}");
+    // Lined up, the two are the same tone: what is left is the phase within a sample and coding noise.
+    assert!(lags.iter().all(|(_, residual)| *residual < 0.03), "the pieces differ from the long read: {lags:?}");
+    // Past the few samples the resampler rings after a seek, the pieces have no click.
     const SETTLE: usize = 16;
-    let worst = whole.iter().zip(&pieces).skip(SETTLE).map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs())).fold(0.0, f32::max);
-    assert!(worst < 0.04, "largest difference {worst}");
     let step = pieces[SETTLE..].windows(2).map(|w| (w[1][0] - w[0][0]).abs()).fold(0.0, f32::max);
     assert!(step < 0.04, "a jump of {step} between samples");
+}
+
+/// How many samples `b` runs behind `a` over `range`, within `±max_lag`, and the RMS difference left at the nearest
+/// whole lag. The lag is the one with the least squared difference, refined between samples by the parabola through
+/// it and its neighbours.
+fn lag(a: &[[f32; 2]], b: &[[f32; 2]], range: std::ops::Range<usize>, max_lag: usize) -> (f32, f32) {
+    let inner = range.start.max(max_lag)..range.end.min(a.len().min(b.len()) - max_lag);
+    let error = |lag: isize| inner.clone().map(|i| {
+        let (x, y) = (a[i], b[(i as isize + lag) as usize]);
+        (x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2)
+    }).sum::<f32>();
+    let max = max_lag as isize;
+    let errors: Vec<f32> = (-max..=max).map(error).collect();
+    let k = (0..errors.len()).min_by(|&x, &y| errors[x].total_cmp(&errors[y])).expect("a lag");
+    let fine = if k == 0 || k == errors.len() - 1 { 0.0 } else {
+        let (before, at, after) = (errors[k - 1], errors[k], errors[k + 1]);
+        let curve = before - 2.0 * at + after;
+        if curve > 0.0 { 0.5 * (before - after) / curve } else { 0.0 }
+    };
+    ((k as isize - max) as f32 + fine, (errors[k] / inner.len() as f32).sqrt())
 }
 
 #[test]

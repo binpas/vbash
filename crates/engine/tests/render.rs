@@ -531,6 +531,22 @@ fn every_program_runs_fed_by_ramps() {
 }
 
 #[test]
+fn kifs_draws_over_the_whole_fold_range() {
+    let registry = Registry::builtins();
+    let engine = engine();
+    let mut patch = Patch::default();
+    let kifs = add(&mut patch, &registry, "gen_kifs");
+    let output = add(&mut patch, &registry, "output");
+    connect(&mut patch, (kifs, "out"), (output, "in"));
+    // Past a certain fold angle the shape is empty: no knob position may reach it.
+    for fold in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        set(&mut patch, kifs, "a", fold);
+        load(&engine, &patch);
+        assert!(!flat(&later(&engine, 5).outputs[0].1), "Fold {fold} draws nothing");
+    }
+}
+
+#[test]
 fn bundled_isf_shaders_run_and_draw() {
     let registry = Registry::builtins();
     let engine = engine();

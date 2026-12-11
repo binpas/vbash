@@ -2,7 +2,7 @@
 //! id = "gen_kifs"
 //! name = "KIFS"
 //! category = "generator"
-//! description = "A folded Sierpinski tetrahedron that turns as it folds, raymarched as the camera circles it."
+//! description = "A Sierpinski tetrahedron that folds and sways, raymarched as the camera circles it."
 //! family = "gen"
 //! labels = ["Fold", "Zoom", "Hue"]
 //! [[params]]
@@ -36,6 +36,10 @@
 
 const TAU: f32 = 6.283185307179586;
 const STEPS: i32 = 80;
+/// How far Fold turns the shape between its halvings, in turns, and how far time sways it on top. Past about a
+/// fifth of a turn every point escapes the folds and nothing is left to draw, so the two stay short of that.
+const FOLD: f32 = 0.15;
+const SWAY: f32 = 0.03;
 
 fn sdf_normal(p: vec3f, k: f32, eps: f32) -> vec3f {
     let e = vec2f(1.0, -1.0);
@@ -98,7 +102,8 @@ fn sdf_de(p: vec3f, angle: f32) -> vec2f {
 
 fn render(uv: vec2f) -> Out {
     let ro = sdf_orbit(uv, mix(4.0, 1.8, p_b(uv)));
-    let angle = p_a(uv) * TAU + vb_time() * p_speed(uv) * 0.1;
+    let sway = 0.5 - 0.5 * cos(vb_time() * p_speed(uv) * 0.5);
+    let angle = -(p_a(uv) * FOLD + sway * SWAY) * TAU;
     var o: Out;
     o.out = sdf_shade(uv, ro, sdf_ray(uv, ro, vec3f(0.0), 50.0), angle);
     return o;

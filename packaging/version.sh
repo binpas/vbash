@@ -7,6 +7,10 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -1)
 case ${GITHUB_REF:-} in
     refs/tags/v*)
         tag=${GITHUB_REF#refs/tags/v}
+        if ! printf '%s\n' "$tag" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "The tag v$tag is not a release tag of the form vN.N.N; pre-release tags are not published" >&2
+            exit 1
+        fi
         if [ "$tag" != "$version" ]; then
             echo "The tag v$tag does not match the version $version in crates/app/Cargo.toml" >&2
             exit 1

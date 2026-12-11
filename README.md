@@ -280,7 +280,8 @@ make test     # every crate's tests; the GPU tests need a Vulkan driver (Mesa's 
 ```
 
 On Linux, `make smoke` captures an isolated Xvfb screenshot (Python Xlib and ImageMagick). `make test-media`
-generates fixtures and routes playback to a temporary PulseAudio/PipeWire null sink.
+generates fixtures and routes playback to a temporary PulseAudio/PipeWire null sink; `make test-reader` runs only the
+media reader tests, which need no sound server.
 
 Installers are built by [`.github/workflows/build.yml`](.github/workflows/build.yml) with the scripts in
 [`packaging`](packaging).

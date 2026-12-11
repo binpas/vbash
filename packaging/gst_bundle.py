@@ -129,6 +129,8 @@ SYSTEM = re.compile(r"^(linux-vdso|ld-linux.*|libc|libm|libmvec|libdl|libpthread
 def ldd(path: Path) -> dict[str, Path]:
     found = {}
     for line in subprocess.run(["ldd", str(path)], capture_output=True, text=True, check=True).stdout.splitlines():
+        if line.rstrip().endswith("=> not found"):
+            sys.exit(f"{path}: {line.split()[0]} not found")
         match = re.match(r"\s*(\S+) => (/\S+)", line)
         # Some distributions name the loader by its path: compare file names.
         name = match and Path(match.group(1)).name
@@ -281,6 +283,8 @@ def main() -> None:
     if args.list:
         print("\n".join(f"lib/gstreamer-1.0/{plugin_file(args.os, p)}" for p in PLUGINS + [CAMERA[args.os]]))
         return
+    if args.os != "linux" and args.gst is None:
+        parser.error(f"--gst is required for {args.os}")
     if args.exe is None or not args.exe.is_file():
         sys.exit(f"{args.exe} does not exist")
     if args.os == "windows":

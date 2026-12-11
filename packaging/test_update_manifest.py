@@ -25,8 +25,8 @@ class UpdateManifestTest(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.dist = Path(scratch.name)
 
-    def generate(self, *flags):
-        return subprocess.run([sys.executable, str(SCRIPT), *flags, VERSION, str(self.dist), DOWNLOAD + "/", NOTES],
+    def generate(self):
+        return subprocess.run([sys.executable, str(SCRIPT), VERSION, str(self.dist), DOWNLOAD + "/", NOTES],
                               capture_output=True, text=True, timeout=5)
 
     def installer(self, platform):
@@ -37,7 +37,7 @@ class UpdateManifestTest(unittest.TestCase):
 
     def test_complete_release_keeps_the_updater_contract(self):
         expected = {platform: self.installer(platform) for platform in NAMES}
-        result = self.generate("--require-all")
+        result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"version": VERSION, "notes": NOTES, "files": expected})
 
@@ -54,17 +54,9 @@ class UpdateManifestTest(unittest.TestCase):
                     elif kind == "directory":
                         path.unlink()
                         path.mkdir()
-                    result = self.generate("--require-all")
+                    result = self.generate()
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
                     self.assertIn(name, result.stderr)
             path.rmdir()
             self.installer(platform)
-
-    def test_default_mode_still_emits_a_partial_manifest(self):
-        expected = {"linux-x86_64": self.installer("linux-x86_64")}
-        result = self.generate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"version": VERSION, "notes": NOTES, "files": expected})
-        self.assertIn(NAMES["windows-x64"], result.stderr)
-        self.assertIn(NAMES["macos-arm64"], result.stderr)

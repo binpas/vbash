@@ -22,6 +22,7 @@ for size in 16 32 128 256 512; do
         sips -z $((size * 2)) $((size * 2)) packaging/vbash.png --out "build/vbash.iconset/icon_${size}x${size}@2x.png" >/dev/null
     fi
 done
+iconutil -c icns build/vbash.iconset -o "$app/Contents/Resources/vbash.icns"
 cp -r examples LICENSE "$app/Contents/Resources/"
 python3 packaging/gst_bundle.py macos "$app/Contents/MacOS/vbash" --gst "$gst"
 # Signs vbash and seals the app, after the bundler signed every library, plugin and the scanner.

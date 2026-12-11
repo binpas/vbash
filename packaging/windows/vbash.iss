@@ -43,8 +43,10 @@ Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm
 Name: association; Description: "Open .vbash patches with vbash"; GroupDescription: "File types:"
 
 [InstallDelete]
-; An upgrade replaces the plugins, so none from an older version lingers.
+; An upgrade replaces the plugins, the libraries beside vbash.exe and the licence texts, so none from an older version lingers.
 Type: filesandordirs; Name: "{app}\lib"
+Type: files; Name: "{app}\*.dll"
+Type: filesandordirs; Name: "{app}\licenses"
 
 [Files]
 Source: "{#Source}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion

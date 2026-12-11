@@ -14,7 +14,10 @@ tarball=$VM_DIR/src.tar
 if [ $# -gt 0 ]; then
     git archive --format=tar -o "$tarball" "$1"
 else
-    git ls-files -z -co --exclude-standard | tar --null -T - -cf "$tarball"
+    # A tracked file deleted from the working tree is still in the index; tar would fail on it.
+    git ls-files -z -co --exclude-standard | while IFS= read -r -d '' file; do
+        if [ -e "$file" ] || [ -L "$file" ]; then printf '%s\0' "$file"; fi
+    done | tar --null -T - -cf "$tarball"
 fi
 vm_scp "$tarball" "$VM_USER@127.0.0.1:C:/vbash/src.tar"
 vm_ssh 'Remove-Item -Recurse -Force C:\vbash\src -ErrorAction SilentlyContinue
@@ -61,7 +64,11 @@ rm -f "$out.tmp.zip"
 mv -f "$out.tmp.zip" "$out.zip"
 # vm/smoke.sh runs this bundle from C:\vbash\bundle.
 vm_scp "$out.zip" "$VM_USER@127.0.0.1:C:/vbash/bundle.zip"
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -1)
+if [ $# -gt 0 ]; then
+    version=$(tar -xOf "$tarball" crates/app/Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+else
+    version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml | head -1)
+fi
 setup=vbash-$version-windows-x64-setup.exe
 vm_ssh "Remove-Item -Recurse -Force C:\\vbash\\bundle, C:\\vbash\\$setup -ErrorAction SilentlyContinue
 Expand-Archive C:\\vbash\\bundle.zip C:\\vbash\\bundle

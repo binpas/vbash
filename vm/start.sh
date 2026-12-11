@@ -10,8 +10,7 @@ if vm_running; then echo "The VM is already running"; exit 0; fi
 [ -e "$VM_DIR/disk.qcow2" ] || { echo "No VM in $VM_DIR: run vm/create.sh first" >&2; exit 1; }
 # Helpers left by a VM that stopped without vm/stop.sh (a crash, a QMP quit) would hold the SSH port.
 for helper in swtpm passt; do
-    [ -e "$VM_DIR/$helper.pid" ] && kill "$(cat "$VM_DIR/$helper.pid")" 2>/dev/null || true
-    rm -f "$VM_DIR/$helper.pid"
+    vm_kill_helper "$helper"
 done
 rm -f "$VM_DIR"/{swtpm,passt,qmp}.sock
 

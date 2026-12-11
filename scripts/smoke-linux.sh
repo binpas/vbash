@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 set -euo pipefail
+cd "$(dirname "$0")/.."
 patch=${1:-examples/structure-gen.vbash}
 image=${2:-build/smoke.png}
 scratch=$(mktemp -d)
@@ -24,7 +25,9 @@ with subprocess.Popen(["./build/vbash", sys.argv[1]]) as app:
             for window in root.query_tree().children:
                 if (window.get_wm_name() or "").startswith("vbash") and window.get_attributes().map_state == X.IsViewable:
                     pixels = window.get_image(0, 0, 64, 64, X.ZPixmap, 0xffffffff)
-                    if len(set(pixels.data)) > 2:
+                    data = pixels.data
+                    # Distinct 4-byte pixels: a window cleared to one colour has one.
+                    if len({data[i:i + 4] for i in range(0, len(data), 4)}) > 8:
                         subprocess.run(["import", "-window", "root", sys.argv[2]], check=True)
                         sys.exit(0)
             time.sleep(0.1)

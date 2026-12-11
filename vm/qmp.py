@@ -15,7 +15,7 @@ import socket
 import sys
 import time
 
-SOCKET = os.path.join(os.environ.get("VBASH_VM_DIR", os.path.expanduser("~/vm/vbash-win")), "qmp.sock")
+SOCKET = os.environ.get("VM_QMP") or os.path.join(os.environ.get("VBASH_VM_DIR") or os.path.expanduser("~/vm/vbash-win"), "qmp.sock")
 
 SHIFTED = {'!': '1', '@': '2', '#': '3', '$': '4', '%': '5', '^': '6', '&': '7', '*': '8', '(': '9', ')': '0',
            '_': 'minus', '+': 'equal', '{': 'bracket_left', '}': 'bracket_right', ':': 'semicolon', '"': 'apostrophe',
@@ -27,14 +27,22 @@ PLAIN = {' ': 'spc', '-': 'minus', '=': 'equal', '[': 'bracket_left', ']': 'brac
 class Qmp:
     def __init__(self, path):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect(path)
-        self.file = self.sock.makefile("rw")
-        self.read()  # greeting
-        self.run("qmp_capabilities")
+        self.sock.settimeout(5)
+        try:
+            self.sock.connect(path)
+            self.file = self.sock.makefile("rw")
+            self.read()  # greeting
+            self.run("qmp_capabilities")
+        except TimeoutError:
+            raise SystemExit(f"{path}: no answer within 5 seconds")
 
     def read(self):
         while True:
-            message = json.loads(self.file.readline())
+            try:
+                line = self.file.readline()
+            except TimeoutError:
+                raise SystemExit("QMP: no answer within 5 seconds")
+            message = json.loads(line)
             if "event" not in message:
                 return message
 
